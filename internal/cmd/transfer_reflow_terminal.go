@@ -154,6 +154,12 @@ type reflowTerminalState struct {
 	emitted bool
 	dryRun  bool
 
+	// setupFailed records that connecting to a source or destination provider
+	// failed before the run header was written. Such a failure is a provider
+	// outcome (for example expired credentials at startup), not a refused
+	// configuration, so it also ends with a terminal record.
+	setupFailed bool
+
 	// interruptedAt is when an external interruption (signal, parent
 	// deadline) was first observed.
 	interruptedAt time.Time
@@ -209,6 +215,16 @@ func (st *reflowTerminalState) markHeaderWritten() {
 	st.started = true
 }
 
+// markProviderSetupFailed records a provider connection failure before the run
+// header. It is a no-op once the run has started.
+func (st *reflowTerminalState) markProviderSetupFailed() {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if !st.started {
+		st.setupFailed = true
+	}
+}
+
 func (st *reflowTerminalState) noteInterrupted(at time.Time) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -249,10 +265,11 @@ func (st *reflowTerminalState) flushPending(out io.Writer) {
 }
 
 // emit writes the terminal record once. It is a no-op for dry runs, before the
-// run has started, or after a record was already written.
+// run has started (unless a provider connection failed during setup), or after
+// a record was already written.
 func (st *reflowTerminalState) emit(out io.Writer, class opcheckpoint.ErrorClass, cause *opcheckpoint.ErrorCause, progress map[string]int64, detectedAt time.Time, withResume bool) error {
 	st.mu.Lock()
-	if !st.started || st.emitted || st.dryRun || st.runID == "" {
+	if (!st.started && !st.setupFailed) || st.emitted || st.dryRun || st.runID == "" {
 		st.mu.Unlock()
 		return nil
 	}
@@ -262,9 +279,10 @@ func (st *reflowTerminalState) emit(out io.Writer, class opcheckpoint.ErrorClass
 	return emitTerminalOperationErrorRecord(json.NewEncoder(out), operationTransferReflow, runID, class, cause, progress, detectedAt, withResume)
 }
 
-// emitFallback covers non-zero exits after the run started that did not
-// produce a terminal record on their own path (for example a post-run
-// bookkeeping failure). The cause is derived from the error's typed code.
+// emitFallback covers non-zero exits that did not produce a terminal record on
+// their own path: failures after the run started (for example a post-run
+// bookkeeping failure) and provider connection failures during setup. The
+// cause is derived from the error's typed code.
 func (st *reflowTerminalState) emitFallback(out io.Writer, err error) {
 	if err == nil {
 		return

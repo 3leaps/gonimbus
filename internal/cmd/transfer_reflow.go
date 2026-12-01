@@ -412,6 +412,9 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	if jobID == "" {
 		jobID = uuid.New().String()
 	}
+	// The run identity is known from here, so a provider connection failure
+	// during setup can still end with a terminal record.
+	term.prepare(jobID, reflowDryRun)
 	w := output.NewJSONLWriter(cmd.OutOrStdout(), jobID, destSpec.Provider)
 	defer func() { _ = w.Close() }()
 	if err := emitReflowConcurrencyClampWarning(ctx, w, cmd.ErrOrStderr(), concurrencyCfg); err != nil {
@@ -444,6 +447,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	)
 	dstProv, err = newDestProvider(ctx, destSpec, metaCfg, concurrencyCfg)
 	if err != nil {
+		term.markProviderSetupFailed()
 		return exitError(foundry.ExitExternalServiceUnavailable, "Failed to connect to destination provider", err)
 	}
 	defer func() {
@@ -491,7 +495,6 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	if enginePlan.enabled {
 		// The engine writes the run header through its event sink, which marks
 		// the run as started for the terminal record contract.
-		term.prepare(jobID, reflowDryRun)
 		engineErr := runEnabledTransferReflowEngine(ctx, enginePlan, runTransferReflowViaEngine, w, checkpointPath, reflowResume, provCfg, metaCfg)
 		// Sterile checkpoint-writer diagnostics after engine summary (checkpoint measure).
 		emitCheckpointWriterStatsIfPresent(context.Background(), w, state)
@@ -534,6 +537,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 			}
 			pNew, pErr := newSourceProvider(ctx, preflightURI, concurrencyCfg)
 			if pErr != nil {
+				term.markProviderSetupFailed()
 				return exitError(foundry.ExitExternalServiceUnavailable, "Failed to connect to source provider", pErr)
 			}
 			if _, ok := pNew.(provider.RevisionGetter); !ok {

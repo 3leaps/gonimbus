@@ -578,9 +578,12 @@ Once the run header record (`gonimbus.reflow.run.v1`) has been written, every
 non-zero exit of `transfer reflow` ends with exactly one
 `gonimbus.operation.error.v1` record. It is the last line on stdout. This holds
 on both execution paths (`engine` and `cli-pool`). A successful run emits none,
-and a `--dry-run` never emits one. Failures before the run header (flag and
-configuration errors, unsupported input format, checkpoint open failures) report
-a `gonimbus.error.v1` record and an exit code only.
+and a `--dry-run` never emits one. A failure to connect to the source or
+destination provider during setup also ends with the record, even though it
+happens before the run header (for example credentials that expired before the
+run started). Other failures before the run header (flag and configuration
+errors, read-only refusals, unsupported input format, checkpoint open failures)
+report a `gonimbus.error.v1` record or an error message and an exit code only.
 
 The record is the contract for classifying a failed run. Classify on
 `data.error_class` and `data.cause.code`. `data.cause.message` and stderr text
@@ -642,11 +645,9 @@ on message text:
 | `CREDENTIALS_REFRESH_DISABLED` | `credentials_refresh_failed` | A refresh was needed but refreshing was disabled for the run (`cause.reason` `token_refresh_needed`)      |
 | `ACCESS_DENIED`                | `auth_denied`                | Access was denied (`cause.reason` `access_denied`) or the credentials are invalid (`invalid_credentials`) |
 
-A failure that aborts the run on one execution path can be a per-object
-failure on the other. For example, a credential refresh failure while reading
-one object ends a `cli-pool` run (`aborted_*`), while the `engine` path records
-it against that object and finishes its input (`completed_with_errors`). The
-`error_class` and `cause.code` are the same on both paths.
+Both execution paths abort on the same failures. For example, a credential
+refresh failure while reading or copying one object ends the run on either path
+(`aborted_*`) instead of being recorded against every remaining object.
 
 When a run completes with per-object errors, `error_class` is the most severe
 class among them, in the fixed order `auth_denied`,

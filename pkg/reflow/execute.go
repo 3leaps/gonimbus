@@ -1398,7 +1398,7 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 				}
 			case ctx.Err() != nil:
 				return nil
-			case isFatalSourceHeadError(err):
+			case isFatalWorkerError(err):
 				return err
 			default:
 				var sourceMatch *SourceMatchInfo
@@ -1438,7 +1438,7 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 			}
 		case ctx.Err() != nil:
 			return nil
-		case isFatalSourceHeadError(err):
+		case isFatalWorkerError(err):
 			return err
 		case mandatorySourceHead:
 			return r.recordObjectError(ctx, stats, in, destURI, destKey, "source metadata read failed", err, map[string]any{"source_uri": sourceURI, "dest_uri": destURI}, nil)
@@ -1497,6 +1497,16 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 	var receipt transfer.CopyReceipt
 	bytes, putResult, collision, status, reason, err := r.copyWithCollision(ctx, sourceProvider, layout, stats, stages, capability, limiter, arbiter, copyInput, destKey, putOptions, heldGate, &receipt)
 	if err != nil {
+		// A run-fatal failure during the copy (for example credentials that can
+		// no longer be refreshed) aborts the run, as it does on the metadata
+		// read above and on the CLI pool path, instead of being recorded against
+		// every remaining object.
+		switch {
+		case ctx.Err() != nil:
+			return nil
+		case isFatalWorkerError(err):
+			return err
+		}
 		details := map[string]any{"source_uri": sourceURI, "dest_uri": destURI}
 		msg := "copy failed"
 		if collision != nil {
@@ -1932,7 +1942,9 @@ func (r *Runner) emitCheckpointWriteWarning(ctx context.Context, code, destKey, 
 	})
 }
 
-func isFatalSourceHeadError(err error) bool {
+// isFatalWorkerError reports whether a worker error ends the whole run rather
+// than one object. It uses the same classification as the CLI pool path.
+func isFatalWorkerError(err error) bool {
 	if err == nil {
 		return false
 	}

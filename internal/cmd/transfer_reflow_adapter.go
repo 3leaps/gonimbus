@@ -143,6 +143,9 @@ func planTransferReflowEngineAdapter(ctx context.Context, input io.Reader, first
 		}
 		p, err := newSourceProvider(ctx, parsed, concurrencyCfg)
 		if err != nil {
+			// Before the run header this is the engine's source preflight
+			// connect; afterwards the failure is handled per object.
+			reflowTerminalStateFrom(ctx).markProviderSetupFailed()
 			return nil, err
 		}
 		srcProv = p

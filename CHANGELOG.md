@@ -17,7 +17,7 @@ changes.
 
 ### Added
 
-- `transfer reflow` emits exactly one terminal `gonimbus.operation.error.v1` record, as the last stdout line, on every non-zero exit after the run header (`gonimbus.reflow.run.v1`) is written, on both the `engine` and `cli-pool` execution paths. That includes `--stdin` runs, runs whose checkpoint write fails, non-resumable classes, setup failures after the header, and runs that complete with per-object errors or invalid inputs. Exit codes are unchanged. Successful runs and `--dry-run` emit no record.
+- `transfer reflow` emits exactly one terminal `gonimbus.operation.error.v1` record, as the last stdout line, on every non-zero exit after the run header (`gonimbus.reflow.run.v1`) is written, on both the `engine` and `cli-pool` execution paths, and when connecting to the source or destination provider fails during setup. That includes `--stdin` runs, runs whose checkpoint write fails, non-resumable classes, setup failures after the header, and runs that complete with per-object errors or invalid inputs. Exit codes are unchanged. Successful runs and `--dry-run` emit no record.
 - `content probe` emits exactly one terminal `gonimbus.operation.error.v1` record (operation `content-probe`, `run_id` equal to the job ID) immediately before its summary on every non-zero exit, with the run-level `error_class` and a stable `cause.code`. A `transfer reflow --stdin` consumer counts the record as an invalid input, as it does upstream `gonimbus.error.v1` records; pipelines that filter upstream error records before a mover must also filter `gonimbus.operation.error.v1`. Older gonimbus builds that consume newer output reject the new credential codes as unknown upstream codes; upgrade producer and consumer together.
 - `cause.disposition` values `aborted_no_checkpoint` and `completed_with_errors`. For runs that complete with errors, `error_class` is the most severe class derived from per-object error codes, in a fixed order (`auth_denied`, `credentials_refresh_failed`, `runtime_failure`).
 - JSON Schema `schemas/gonimbus/v1.0.0/operation-error.v1.schema.json` for the record, and a reference section in the reflow user guide.
@@ -32,6 +32,7 @@ changes.
 - `cause.resumable` on reflow records is `true` only when a resumable checkpoint was written, and `resume_command` is present only then.
 - Credential refresh failures in `transfer reflow` and `content probe` are coded `CREDENTIALS_*` instead of `INTERNAL`, and invalid credentials are coded `ACCESS_DENIED` (reason `invalid_credentials`) instead of `INTERNAL`.
 - Cause messages redact local credential and token-cache file paths.
+- The `pkg/reflow` engine aborts the run on a run-fatal failure during an object copy (for example a credential refresh failure), as it already did when reading source metadata and as the CLI worker pool does, instead of recording the failure against every remaining object.
 
 ### Fixed
 
@@ -40,6 +41,11 @@ changes.
 ### Dependencies
 
 - Refreshed Go module dependencies to cooled releases, and pinned `modernc.org/libc` to `v1.80.1` to match `modernc.org/sqlite`.
+
+### Library API
+
+- Additive, Stable: `provider.ErrCredentialsExpired` and `provider.ErrCredentialsRefreshDisabled` (both match `provider.ErrCredentialsRefreshFailed` under `errors.Is`), with `provider.IsCredentialsExpired` and `provider.IsCredentialsRefreshDisabled`. `pkg/provider/s3` returns errors matching `provider.ErrCredentialsExpired` for expired credentials and server-side `ExpiredToken`, `ExpiredTokenException` and `TokenRefreshRequired` responses. No breaking changes to the Stable embedded library API.
+- Additive, Experimental: `opcheckpoint.NewErrorRecordWithoutResume`; `output.ErrCodeCredentialsExpired`, `output.ErrCodeCredentialsRefreshFailed` and `output.ErrCodeCredentialsRefreshDisabled`; `reflow.FailureDetectedAt` and `reflow.ErrCodeCredentialsExpired`, `reflow.ErrCodeCredentialsRefreshFailed` and `reflow.ErrCodeCredentialsRefreshDisabled`.
 
 ## [0.5.1] - 2026-11-20
 
