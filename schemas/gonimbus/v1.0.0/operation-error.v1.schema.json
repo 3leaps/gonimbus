@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "gonimbus/v1.0.0/operation-error.v1",
+  "title": "Gonimbus Operation Error Record",
+  "description": "Terminal gonimbus.operation.error.v1 record. Once a run exists, every non-zero exit of a supported operation emits exactly one of these records; a successful run or a dry run emits none. Callers classify the failure on data.error_class and data.cause.code only; cause.message and stderr text are informational and are not a contract.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "type",
+    "ts",
+    "data"
+  ],
+  "properties": {
+    "type": {
+      "const": "gonimbus.operation.error.v1"
+    },
+    "ts": {
+      "type": "string",
+      "format": "date-time",
+      "description": "The instant the fatal error was detected (RFC 3339, UTC), not the time the record was written."
+    },
+    "data": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "run_id",
+        "error_class"
+      ],
+      "properties": {
+        "operation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$",
+          "description": "Operation that failed, for example transfer-reflow."
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+$"
+        },
+        "error_class": {
+          "type": "string",
+          "enum": [
+            "auth_denied",
+            "credentials_refresh_failed",
+            "interrupted",
+            "transient_retry_exhausted",
+            "runtime_failure"
+          ]
+        },
+        "cause": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "reason",
+            "message",
+            "resumable",
+            "disposition"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "pattern": "^[A-Z][A-Z0-9_]*$",
+              "description": "Stable machine-readable cause code, from the same vocabulary as gonimbus.error.v1 codes."
+            },
+            "reason": {
+              "type": "string",
+              "description": "Finer-grained, stable snake_case reason."
+            },
+            "message": {
+              "type": "string",
+              "description": "Redacted human-readable message. Informational only; do not parse."
+            },
+            "resumable": {
+              "type": "boolean",
+              "description": "True only when a resumable checkpoint was written for this run, so --resume-run is possible."
+            },
+            "disposition": {
+              "type": "string",
+              "enum": [
+                "aborted_resumable_checkpoint",
+                "aborted_no_checkpoint",
+                "completed_with_errors"
+              ]
+            }
+          }
+        },
+        "progress": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "resume_command": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "cause"
+            ],
+            "properties": {
+              "cause": {
+                "properties": {
+                  "resumable": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "resume_command"
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "cause"
+            ],
+            "properties": {
+              "cause": {
+                "properties": {
+                  "resumable": {
+                    "const": false
+                  }
+                }
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "resume_command"
+              ]
+            }
+          }
+        }
+      ],
+      "description": "When cause is present, resume_command is present if and only if cause.resumable is true. Records without cause (index operations) may carry resume_command."
+    }
+  }
+}

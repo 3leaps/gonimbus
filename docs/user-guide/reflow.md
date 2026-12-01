@@ -564,12 +564,83 @@ It is not a product default and is not a recommended operator setting for
 production reflow; leave it unset unless you are running an explicit experiment.
 Resume skips completed objects and picks up where it left off.
 
-If a fatal interruption is resumable, Gonimbus also emits a
-`gonimbus.operation.error.v1` record with `run_id`, `error_class`, progress
-counters, and a `gonimbus transfer reflow --resume-run <run_id>` hint. The
-`--resume-run` form resumes from checkpointed config and does not require
-repeating the original source or destination arguments. Runtime failure stderr
-uses the same redacted summary fields and does not print command help.
+If a fatal interruption is resumable and a checkpoint was written, the
+terminal `gonimbus.operation.error.v1` record (see
+[Fatal-exit error record](#fatal-exit-error-record)) carries a
+`gonimbus transfer reflow --resume-run <run_id>` hint. The `--resume-run` form
+resumes from checkpointed config and does not require repeating the original
+source or destination arguments. Runtime failure stderr uses the same redacted
+summary fields and does not print command help.
+
+### Fatal-exit error record
+
+Once a run has started, every non-zero exit of `transfer reflow` ends with
+exactly one `gonimbus.operation.error.v1` record. It is the last line on stdout.
+A successful run emits none, and a `--dry-run` never emits one. Failures that
+happen before a run starts (flag and configuration errors, unsupported input
+format, `--require-source-match` preflight) report a `gonimbus.error.v1` record
+and an exit code only.
+
+The record is the contract for classifying a failed run. Classify on
+`data.error_class` and `data.cause.code`. `data.cause.message` and stderr text
+are informational and may change; do not parse them. Exit codes are unchanged
+by this record.
+
+```json
+{
+  "type": "gonimbus.operation.error.v1",
+  "ts": "2026-01-02T03:04:05.123Z",
+  "data": {
+    "operation": "transfer-reflow",
+    "run_id": "<run_id>",
+    "error_class": "auth_denied",
+    "cause": {
+      "code": "ACCESS_DENIED",
+      "reason": "access_denied",
+      "message": "<redacted>",
+      "resumable": false,
+      "disposition": "completed_with_errors"
+    },
+    "progress": { "errors": 1 }
+  }
+}
+```
+
+| Field               | Meaning                                                                                                                          |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `ts`                | The instant the failure was **detected**, not when the record was written                                                        |
+| `error_class`       | One of the classes below                                                                                                         |
+| `cause.code`        | Stable code from the `gonimbus.error.v1` code vocabulary (for example `ACCESS_DENIED`, `THROTTLED`, `INVALID_INPUT`, `INTERNAL`) |
+| `cause.reason`      | Finer-grained, stable snake_case reason                                                                                          |
+| `cause.resumable`   | `true` only when a resumable checkpoint was written, so `--resume-run` is possible                                               |
+| `cause.disposition` | How the run ended (below)                                                                                                        |
+| `resume_command`    | Present if and only if `cause.resumable` is `true`                                                                               |
+| `progress`          | Counters such as `errors` and `invalid_inputs`                                                                                   |
+
+| `error_class`                | Meaning                                          | Can be resumable       |
+| ---------------------------- | ------------------------------------------------ | ---------------------- |
+| `auth_denied`                | Access was denied or credentials are invalid     | No                     |
+| `interrupted`                | The run was cancelled or hit a deadline          | Yes, with a checkpoint |
+| `credentials_refresh_failed` | Credentials could not be refreshed               | Yes, with a checkpoint |
+| `transient_retry_exhausted`  | Retries for a transient condition were exhausted | Yes, with a checkpoint |
+| `runtime_failure`            | Any other failure                                | No                     |
+
+| `cause.disposition`            | When                                                                                               |
+| ------------------------------ | -------------------------------------------------------------------------------------------------- |
+| `aborted_resumable_checkpoint` | The run aborted and wrote a resumable checkpoint                                                   |
+| `aborted_no_checkpoint`        | The run aborted without a checkpoint (for example `--stdin` input, or the checkpoint write failed) |
+| `completed_with_errors`        | The run processed its input but some objects failed or some inputs were invalid                    |
+
+When a run completes with per-object errors, `error_class` is the most severe
+class among them, in the fixed order `auth_denied`, `interrupted`,
+`credentials_refresh_failed`, `transient_retry_exhausted`, `runtime_failure`, so
+the result does not depend on scheduling. `ts` is the detection time of the
+first error of that class. A run with only invalid inputs reports
+`runtime_failure` with `cause.code` `INVALID_INPUT`.
+
+The record is redacted like other output: it never contains credentials,
+tokens, or object keys. Schema:
+`schemas/gonimbus/v1.0.0/operation-error.v1.schema.json`.
 
 ## End-to-End Example
 

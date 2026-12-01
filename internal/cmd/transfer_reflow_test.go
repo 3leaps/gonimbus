@@ -692,6 +692,9 @@ func TestTransferReflowCredentialRefreshFailureWritesOperationCheckpoint(t *test
 	require.NotContains(t, stderr.String(), "Usage:")
 
 	record := requireRecord(t, stdout.String(), opcheckpoint.ErrorRecordType, "")
+	terminal := requireTerminalOperationError(t, stdout.String())
+	require.True(t, terminal.Data.Cause.Resumable)
+	require.NotEmpty(t, terminal.Data.ResumeCommand)
 	var opErr opcheckpoint.ErrorRecordData
 	require.NoError(t, json.Unmarshal(record.Data, &opErr))
 	require.Equal(t, operationTransferReflow, opErr.Operation)
@@ -841,7 +844,8 @@ func TestTransferReflowPerObjectErrorRedactsSensitiveProviderError(t *testing.T)
 		require.NotContains(t, text, "token@example.invalid")
 		require.NotContains(t, text, "AKIASECRET")
 	}
-	require.NotContains(t, stdout.String(), opcheckpoint.ErrorRecordType)
+	terminal := requireTerminalOperationError(t, stdout.String())
+	require.Equal(t, "completed_with_errors", terminal.Data.Cause.Disposition)
 
 	errData := requireErrorData(t, stdout.String())
 	require.Equal(t, output.ErrCodeInternal, errData.Code)
@@ -929,7 +933,9 @@ func TestTransferReflowCredentialRefreshWordingWithoutProfileIsNotResumable(t *t
 	err := cmd.Execute()
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "reflow completed with errors")
-	require.NotContains(t, stdout.String(), opcheckpoint.ErrorRecordType)
+	terminal := requireTerminalOperationError(t, stdout.String())
+	require.Equal(t, opcheckpoint.ErrorClassRuntimeFailure, terminal.Data.ErrorClass)
+	require.Equal(t, "completed_with_errors", terminal.Data.Cause.Disposition)
 }
 
 func TestTransferReflowLegacyCredentialRefreshTextWithProfileIsNotResumable(t *testing.T) {
@@ -960,7 +966,9 @@ func TestTransferReflowLegacyCredentialRefreshTextWithProfileIsNotResumable(t *t
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "reflow completed with errors")
 	require.NotContains(t, err.Error(), "reflow failed resumable")
-	require.NotContains(t, stdout.String(), opcheckpoint.ErrorRecordType)
+	terminal := requireTerminalOperationError(t, stdout.String())
+	require.Equal(t, opcheckpoint.ErrorClassRuntimeFailure, terminal.Data.ErrorClass)
+	require.Equal(t, "completed_with_errors", terminal.Data.Cause.Disposition)
 }
 
 func TestTransferReflowStdinCredentialRefreshFailureIsNotAdvertisedResumable(t *testing.T) {
@@ -2903,7 +2911,31 @@ func TestTransferReflowCommand_ProbeThrottleExhaustionFailsObjectNonResumable(t 
 	require.Zero(t, summary.Statuses["complete"])
 	errRecord := requireErrorData(t, stdout)
 	require.Equal(t, output.ErrCodeThrottled, errRecord.Code)
-	require.NotContains(t, stdout, opcheckpoint.ErrorRecordType)
+	terminal := requireTerminalOperationError(t, stdout)
+	require.Equal(t, opcheckpoint.ErrorClassRuntimeFailure, terminal.Data.ErrorClass)
+	require.Equal(t, output.ErrCodeThrottled, terminal.Data.Cause.Code)
+	require.Equal(t, "completed_with_errors", terminal.Data.Cause.Disposition)
+}
+
+// requireTerminalOperationError asserts that stdout carries exactly one
+// operation error record, that it is the last line, and that a non-resumable
+// terminal record has no resume command.
+func requireTerminalOperationError(t *testing.T, stdout string) opcheckpoint.ErrorRecord {
+	t.Helper()
+	require.Equal(t, 1, strings.Count(stdout, opcheckpoint.ErrorRecordType), "exactly one terminal operation error record")
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	last := lines[len(lines)-1]
+	var rec opcheckpoint.ErrorRecord
+	require.NoError(t, json.Unmarshal([]byte(last), &rec))
+	require.Equal(t, opcheckpoint.ErrorRecordType, rec.Type, "terminal record must be the last stdout line")
+	requireValidOperationErrorRecord(t, []byte(last))
+	require.NotNil(t, rec.Data.Cause)
+	if !rec.Data.Cause.Resumable {
+		require.Empty(t, rec.Data.ResumeCommand)
+	}
+	_, err := time.Parse(time.RFC3339Nano, rec.TS)
+	require.NoError(t, err)
+	return rec
 }
 
 func TestTransferReflowCommand_BodyCompareThrottleRetriesAndFindsDuplicate(t *testing.T) {

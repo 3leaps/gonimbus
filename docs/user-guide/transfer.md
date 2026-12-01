@@ -1041,9 +1041,12 @@ gonimbus transfer reflow 's3://source/' \
   --resume
 ```
 
-For resumable fatal interruptions, Gonimbus also writes an operation checkpoint
-and emits a redacted `gonimbus.operation.error.v1` record with `run_id`,
-`error_class`, progress counters, and a safe command:
+Every non-zero exit of a started reflow run ends with one redacted
+`gonimbus.operation.error.v1` record on stdout; see
+[Fatal-exit error record](reflow.md#fatal-exit-error-record) for the contract.
+For resumable fatal interruptions, Gonimbus also writes an operation checkpoint,
+and the record includes `run_id`, `error_class`, progress counters, and a safe
+command:
 
 ```bash
 gonimbus transfer reflow --resume-run <run_id>
