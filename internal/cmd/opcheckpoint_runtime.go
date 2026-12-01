@@ -344,6 +344,26 @@ func emitOperationErrorRecordWithCause(ctx context.Context, cmdOut jsonEncoder, 
 	return cmdOut.Encode(rec)
 }
 
+// emitTerminalOperationErrorRecord writes the single terminal
+// operation.error.v1 record for a fatal exit. detectedAt is the instant the
+// fatal error was detected, not the emit time. resume_command is included only
+// when withResume is true (a resumable checkpoint was written).
+func emitTerminalOperationErrorRecord(cmdOut jsonEncoder, operation, runID string, class opcheckpoint.ErrorClass, cause *opcheckpoint.ErrorCause, progress map[string]int64, detectedAt time.Time, withResume bool) error {
+	var (
+		rec opcheckpoint.ErrorRecord
+		err error
+	)
+	if withResume {
+		rec, err = opcheckpoint.NewErrorRecordWithCause(operation, runID, class, cause, progress, detectedAt)
+	} else {
+		rec, err = opcheckpoint.NewErrorRecordWithoutResume(operation, runID, class, cause, progress, detectedAt)
+	}
+	if err != nil {
+		return err
+	}
+	return cmdOut.Encode(rec)
+}
+
 func writeOperationErrorSummary(w io.Writer, title, operation, runID string, class opcheckpoint.ErrorClass, progress map[string]int64) {
 	writeOperationErrorSummaryWithCause(w, title, operation, runID, class, nil, progress)
 }

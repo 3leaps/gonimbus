@@ -550,11 +550,32 @@ func classifyTransferReflowRunErrorWithConfig(err error, _ transferReflowCheckpo
 }
 
 type reflowFatalRunError struct {
-	err   error
-	cause *opcheckpoint.ErrorCause
+	err        error
+	cause      *opcheckpoint.ErrorCause
+	detectedAt time.Time
 }
 
-const reflowOperationCauseDisposition = "aborted_resumable_checkpoint"
+const (
+	reflowOperationCauseDisposition          = "aborted_resumable_checkpoint"
+	reflowOperationCauseDispositionNoCheckpt = "aborted_no_checkpoint"
+)
+
+// reflowTerminalCause returns the cause as it should appear on the terminal
+// record: resumable only when a resumable checkpoint was actually written.
+func reflowTerminalCause(cause *opcheckpoint.ErrorCause, checkpointWritten bool) *opcheckpoint.ErrorCause {
+	if cause == nil {
+		return nil
+	}
+	out := *cause
+	if checkpointWritten {
+		out.Resumable = true
+		out.Disposition = reflowOperationCauseDisposition
+		return &out
+	}
+	out.Resumable = false
+	out.Disposition = reflowOperationCauseDispositionNoCheckpt
+	return &out
+}
 
 func reflowOperationErrorCause(err error, classification opcheckpoint.Classification) *opcheckpoint.ErrorCause {
 	if err == nil {

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/fulmenhq/gofulmen/foundry"
 	"github.com/google/uuid"
@@ -285,6 +286,14 @@ func runTransferReflow(cmd *cobra.Command, args []string) error {
 func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string) error {
 	ctx, cancelWork := context.WithCancel(cmd.Context())
 	defer cancelWork()
+	// Record when an external interruption (signal, parent deadline) was first
+	// observed, so the terminal error record carries detection time.
+	var interruptedAt atomic.Pointer[time.Time]
+	stopInterruptClock := context.AfterFunc(cmd.Context(), func() {
+		at := time.Now().UTC()
+		interruptedAt.Store(&at)
+	})
+	defer stopInterruptClock()
 	if reflowParallel < 1 {
 		return exitError(foundry.ExitInvalidArgument, "Invalid --parallel value", fmt.Errorf("parallel must be >= 1"))
 	}
@@ -697,8 +706,9 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 		defer fatalMu.Unlock()
 		if fatalRun == nil {
 			fatalRun = &reflowFatalRunError{
-				err:   err,
-				cause: reflowOperationErrorCause(err, classification),
+				err:        err,
+				cause:      reflowOperationErrorCause(err, classification),
+				detectedAt: time.Now().UTC(),
 			}
 			cancelWork()
 		}
@@ -1606,12 +1616,17 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	if fatalRunErr != nil || ctx.Err() != nil {
 		var cause *opcheckpoint.ErrorCause
 		classifyErr := error(nil)
+		var detectedAt time.Time
 		if fatalRunErr != nil {
 			classifyErr = fatalRunErr.err
 			cause = fatalRunErr.cause
+			detectedAt = fatalRunErr.detectedAt
 		}
 		if classifyErr == nil {
 			classifyErr = ctx.Err()
+			if at := interruptedAt.Load(); at != nil {
+				detectedAt = *at
+			}
 		}
 		classification := classifyTransferReflowRunErrorWithConfig(classifyErr, checkpointCfg)
 		if cause == nil {
@@ -1622,25 +1637,34 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 			reportErr = errors.New(cause.Message)
 		}
 		checkpointWritten := false
+		finalErr := reportErr
+		progress := transferReflowProgress(invalidCount.Load(), errorCount.Load())
 		if classification.Resumable && transferReflowCheckpointEligible(checkpointCfg) {
-			progress := transferReflowProgress(invalidCount.Load(), errorCount.Load())
+			heartbeatErr := error(nil)
 			if heartbeat := resumeLeaseHeartbeatFromContext(ctx); heartbeat != nil {
-				if err := stopResumeLeaseHeartbeatBeforeFailedResumableCheckpoint(heartbeat); err != nil {
-					return exitError(transferReflowFatalExitCode(classification), transferReflowFatalExitMessage(classification, checkpointWritten), err)
-				}
+				heartbeatErr = stopResumeLeaseHeartbeatBeforeFailedResumableCheckpoint(heartbeat)
 			}
-			if checkpointErr := writeFailedResumableTransferReflowCheckpoint(context.Background(), state, jobID, checkpointCfg, classification.Class, progress); checkpointErr == nil {
-				checkpointWritten = true
-				writeOperationErrorSummaryWithCause(cmd.ErrOrStderr(), "Transfer reflow failed with resumable checkpoint", operationTransferReflow, jobID, classification.Class, cause, progress)
-				enc := json.NewEncoder(cmd.OutOrStdout())
-				if emitErr := emitOperationErrorRecordWithCause(context.Background(), enc, operationTransferReflow, jobID, classification.Class, cause, progress); emitErr != nil {
-					return exitError(transferReflowFatalExitCode(classification), transferReflowFatalExitMessage(classification, checkpointWritten), fmt.Errorf("%w; write operation error record: %v", reportErr, emitErr))
+			switch {
+			case heartbeatErr != nil:
+				finalErr = heartbeatErr
+			default:
+				if checkpointErr := writeFailedResumableTransferReflowCheckpoint(context.Background(), state, jobID, checkpointCfg, classification.Class, progress); checkpointErr == nil {
+					checkpointWritten = true
+				} else {
+					finalErr = fmt.Errorf("%w; write operation checkpoint: %v", reportErr, checkpointErr)
 				}
-			} else {
-				return exitError(transferReflowFatalExitCode(classification), transferReflowFatalExitMessage(classification, checkpointWritten), fmt.Errorf("%w; write operation checkpoint: %v", reportErr, checkpointErr))
 			}
 		}
-		return exitError(transferReflowFatalExitCode(classification), transferReflowFatalExitMessage(classification, checkpointWritten), reportErr)
+		terminalCause := reflowTerminalCause(cause, checkpointWritten)
+		if checkpointWritten {
+			writeOperationErrorSummaryWithCause(cmd.ErrOrStderr(), "Transfer reflow failed with resumable checkpoint", operationTransferReflow, jobID, classification.Class, terminalCause, progress)
+		}
+		// The terminal operation.error.v1 record is emitted on every fatal exit,
+		// with or without a checkpoint, as the last stdout line.
+		if emitErr := emitTerminalOperationErrorRecord(json.NewEncoder(cmd.OutOrStdout()), operationTransferReflow, jobID, classification.Class, terminalCause, progress, detectedAt, checkpointWritten); emitErr != nil {
+			finalErr = fmt.Errorf("%w; write operation error record: %v", finalErr, emitErr)
+		}
+		return exitError(transferReflowFatalExitCode(classification), transferReflowFatalExitMessage(classification, checkpointWritten), finalErr)
 	}
 	if inputErr != nil {
 		return exitError(foundry.ExitInvalidArgument, "Failed to read input", inputErr)

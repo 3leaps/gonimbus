@@ -992,7 +992,23 @@ func TestTransferReflowStdinCredentialRefreshFailureIsNotAdvertisedResumable(t *
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "reflow failed")
 	require.NotContains(t, err.Error(), "reflow failed resumable")
-	require.NotContains(t, stdout.String(), opcheckpoint.ErrorRecordType)
+
+	// A stdin run cannot write a resumable checkpoint, but every fatal exit
+	// still ends with exactly one terminal operation error record.
+	require.Equal(t, 1, strings.Count(stdout.String(), opcheckpoint.ErrorRecordType))
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	last := lines[len(lines)-1]
+	require.Contains(t, last, opcheckpoint.ErrorRecordType)
+	var rec opcheckpoint.ErrorRecord
+	require.NoError(t, json.Unmarshal([]byte(last), &rec))
+	require.Equal(t, operationTransferReflow, rec.Data.Operation)
+	require.Equal(t, opcheckpoint.ErrorClassCredentialsRefreshFailed, rec.Data.ErrorClass)
+	require.Empty(t, rec.Data.ResumeCommand)
+	require.NotNil(t, rec.Data.Cause)
+	require.False(t, rec.Data.Cause.Resumable)
+	require.Equal(t, "aborted_no_checkpoint", rec.Data.Cause.Disposition)
+	_, perr := time.Parse(time.RFC3339Nano, rec.TS)
+	require.NoError(t, perr)
 }
 
 type cancelingGetProvider struct {
