@@ -28,6 +28,16 @@ var (
 	// token provider could not refresh credentials for the operation.
 	ErrCredentialsRefreshFailed = errors.New("credentials refresh failed")
 
+	// ErrCredentialsExpired indicates the credentials or cached token had
+	// expired and no refresh was attempted or possible. It matches
+	// ErrCredentialsRefreshFailed under errors.Is.
+	ErrCredentialsExpired error = &credentialRefreshSentinel{msg: "credentials expired"}
+
+	// ErrCredentialsRefreshDisabled indicates the credentials needed a refresh
+	// but refreshing was disabled for this run. It matches
+	// ErrCredentialsRefreshFailed under errors.Is.
+	ErrCredentialsRefreshDisabled error = &credentialRefreshSentinel{msg: "credentials refresh disabled"}
+
 	// ErrProviderUnavailable indicates the provider service is unavailable.
 	ErrProviderUnavailable = errors.New("provider unavailable")
 
@@ -111,6 +121,28 @@ func IsBucketNotFound(err error) bool {
 // IsInvalidCredentials returns true if the error indicates authentication failed.
 func IsInvalidCredentials(err error) bool {
 	return errors.Is(err, ErrInvalidCredentials)
+}
+
+// credentialRefreshSentinel is a distinct credential failure that is also a
+// refresh failure, so existing IsCredentialsRefreshFailed callers keep working.
+type credentialRefreshSentinel struct{ msg string }
+
+func (e *credentialRefreshSentinel) Error() string { return e.msg }
+
+func (e *credentialRefreshSentinel) Is(target error) bool {
+	return target == ErrCredentialsRefreshFailed
+}
+
+// IsCredentialsExpired returns true if the error indicates expired credentials
+// that were not refreshed.
+func IsCredentialsExpired(err error) bool {
+	return errors.Is(err, ErrCredentialsExpired)
+}
+
+// IsCredentialsRefreshDisabled returns true if the error indicates a needed
+// credential refresh was refused because refreshing was disabled.
+func IsCredentialsRefreshDisabled(err error) bool {
+	return errors.Is(err, ErrCredentialsRefreshDisabled)
 }
 
 // IsCredentialsRefreshFailed returns true if the error indicates a provider-side

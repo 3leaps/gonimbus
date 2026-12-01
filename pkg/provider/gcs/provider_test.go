@@ -286,6 +286,8 @@ func TestWrapGCSErrorMapsGoogleAPICodes(t *testing.T) {
 		{name: "throttled", err: &googleapi.Error{Code: http.StatusTooManyRequests}, want: provider.ErrThrottled},
 		{name: "unavailable", err: &googleapi.Error{Code: http.StatusServiceUnavailable}, want: provider.ErrProviderUnavailable},
 		{name: "credentials refresh", err: errors.New("failed to refresh credential token"), want: provider.ErrCredentialsRefreshFailed},
+		{name: "credentials expired without refresh token", err: errors.New("failed to refresh credential: oauth2: token expired and refresh token is not set"), want: provider.ErrCredentialsExpired},
+		{name: "credentials refresh disabled", err: fmt.Errorf("failed to refresh credential: %w", provider.ErrCredentialsRefreshDisabled), want: provider.ErrCredentialsRefreshDisabled},
 	}
 
 	for _, tt := range tests {
@@ -691,4 +693,15 @@ func TestGetObjectRevisionGCSMediaIgnoresGenerationFailsClosed(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, provider.IsReplayUnverifiable(err), "transparently decompressed response must fail closed with ErrReplayUnverifiable, got %v", err)
 	})
+}
+
+func TestWrapGCSErrorExpiredIsNotGenericRefreshCode(t *testing.T) {
+	err := wrapGCSError("Head", "bucket", "key", errors.New("failed to refresh credential: oauth2: token expired and refresh token is not set"))
+	require.True(t, provider.IsCredentialsExpired(err))
+	require.True(t, provider.IsCredentialsRefreshFailed(err))
+	require.False(t, provider.IsCredentialsRefreshDisabled(err))
+
+	err = wrapGCSError("Head", "bucket", "key", errors.New("failed to refresh credential: oauth2: \"invalid_grant\""))
+	require.False(t, provider.IsCredentialsExpired(err))
+	require.True(t, provider.IsCredentialsRefreshFailed(err))
 }

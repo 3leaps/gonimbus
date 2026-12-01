@@ -21,11 +21,15 @@ changes.
 - `cause.disposition` values `aborted_no_checkpoint` and `completed_with_errors`. For runs that complete with errors, `error_class` is the most severe per-object class in a fixed order (`auth_denied`, `interrupted`, `credentials_refresh_failed`, `transient_retry_exhausted`, `runtime_failure`).
 - JSON Schema `schemas/gonimbus/v1.0.0/operation-error.v1.schema.json` for the record, and a reference section in the reflow user guide.
 - `opcheckpoint.NewErrorRecordWithoutResume` for records without a `resume_command`.
+- Distinct, stable credential failure codes `CREDENTIALS_EXPIRED`, `CREDENTIALS_REFRESH_FAILED` and `CREDENTIALS_REFRESH_DISABLED` (error class `credentials_refresh_failed`) in `gonimbus.error.v1` records, `cause.code` of `gonimbus.operation.error.v1`, and the content probe summary `errors_by_code`. Provider sentinels `provider.ErrCredentialsExpired` and `provider.ErrCredentialsRefreshDisabled` (both match `provider.ErrCredentialsRefreshFailed` under `errors.Is`). The S3 provider maps server-side `ExpiredToken`, `ExpiredTokenException` and `TokenRefreshRequired` responses to `ErrCredentialsExpired`.
+- `content-probe-summary.v1` schema: `errors_by_code` accepts the three credential codes, which are run-fatal (never counted under `completed_with_errors`). Keys are only present when non-zero, so runs without credential failures still validate against older copies of the schema.
 
 ### Changed
 
 - The `ts` of `gonimbus.operation.error.v1` from `transfer reflow` is now the instant the failure was detected rather than the time the record was written. Other fields of the existing checkpointed record are unchanged.
 - `cause.resumable` on reflow records is `true` only when a resumable checkpoint was written, and `resume_command` is present only then.
+- Credential refresh failures in `transfer reflow` and `content probe` are coded `CREDENTIALS_*` instead of `INTERNAL`, and invalid credentials are coded `ACCESS_DENIED` (reason `invalid_credentials`) instead of `INTERNAL`.
+- Cause messages redact local credential and token-cache file paths.
 
 ### Dependencies
 

@@ -224,6 +224,18 @@ const (
 
 	// ErrCodeInvalidInput indicates malformed or unsupported input data.
 	ErrCodeInvalidInput = "INVALID_INPUT"
+
+	// ErrCodeCredentialsExpired indicates credentials or a cached token had
+	// expired and were not refreshed.
+	ErrCodeCredentialsExpired = "CREDENTIALS_EXPIRED"
+
+	// ErrCodeCredentialsRefreshFailed indicates a credential refresh was
+	// attempted and failed.
+	ErrCodeCredentialsRefreshFailed = "CREDENTIALS_REFRESH_FAILED"
+
+	// ErrCodeCredentialsRefreshDisabled indicates credentials needed a refresh
+	// but refreshing was disabled for the run.
+	ErrCodeCredentialsRefreshDisabled = "CREDENTIALS_REFRESH_DISABLED"
 )
 
 // ProgressRecord is the data payload for progress updates.

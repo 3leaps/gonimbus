@@ -100,6 +100,15 @@
         },
         "INVALID_INPUT": {
           "$ref": "#/$defs/counter"
+        },
+        "CREDENTIALS_EXPIRED": {
+          "$ref": "#/$defs/counter"
+        },
+        "CREDENTIALS_REFRESH_FAILED": {
+          "$ref": "#/$defs/counter"
+        },
+        "CREDENTIALS_REFRESH_DISABLED": {
+          "$ref": "#/$defs/counter"
         }
       }
     },
@@ -184,6 +193,15 @@
                 "const": 0
               },
               "INVALID_INPUT": {
+                "const": 0
+              },
+              "CREDENTIALS_EXPIRED": {
+                "const": 0
+              },
+              "CREDENTIALS_REFRESH_FAILED": {
+                "const": 0
+              },
+              "CREDENTIALS_REFRESH_DISABLED": {
                 "const": 0
               }
             }

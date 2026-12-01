@@ -850,8 +850,10 @@ func contentProbeErrCode(err error) string {
 		code = output.ErrCodeTimeout
 	case provider.IsNotFound(err):
 		code = output.ErrCodeNotFound
-	case provider.IsAccessDenied(err):
+	case provider.IsAccessDenied(err), provider.IsInvalidCredentials(err):
 		code = output.ErrCodeAccessDenied
+	case credentialErrCode(err) != "":
+		code = credentialErrCode(err)
 	case provider.IsThrottled(err):
 		code = output.ErrCodeThrottled
 	case provider.IsProviderUnavailable(err):

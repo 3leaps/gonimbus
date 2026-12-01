@@ -44,7 +44,8 @@ func KnownErrorCode(code string) bool {
 	switch code {
 	case output.ErrCodeAccessDenied, output.ErrCodeNotFound, output.ErrCodeTimeout,
 		output.ErrCodeThrottled, output.ErrCodeInternal, output.ErrCodeProviderUnavailable,
-		output.ErrCodeTransient, output.ErrCodeAlreadyExists, output.ErrCodeInvalidInput:
+		output.ErrCodeTransient, output.ErrCodeAlreadyExists, output.ErrCodeInvalidInput,
+		output.ErrCodeCredentialsExpired, output.ErrCodeCredentialsRefreshFailed, output.ErrCodeCredentialsRefreshDisabled:
 		return true
 	default:
 		return false
@@ -119,7 +120,8 @@ func (s Summary) Validate() error {
 		if count > 0 && (s.Termination == "completed" || s.Termination == "completed_with_errors") {
 			switch code {
 			case output.ErrCodeAccessDenied, output.ErrCodeTimeout, output.ErrCodeThrottled,
-				output.ErrCodeTransient, output.ErrCodeProviderUnavailable, output.ErrCodeInvalidInput:
+				output.ErrCodeTransient, output.ErrCodeProviderUnavailable, output.ErrCodeInvalidInput,
+				output.ErrCodeCredentialsExpired, output.ErrCodeCredentialsRefreshFailed, output.ErrCodeCredentialsRefreshDisabled:
 				return fmt.Errorf("inconsistent probe summary error classification")
 			}
 		}

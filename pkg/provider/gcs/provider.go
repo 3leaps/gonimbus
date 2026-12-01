@@ -724,7 +724,7 @@ func wrapGCSError(op, bucket, key string, err error) error {
 		wrapped.Err = provider.ErrBucketNotFound
 		return wrapped
 	case isGCSCredentialRefreshFailure(err):
-		wrapped.Err = errors.Join(provider.ErrCredentialsRefreshFailed, err)
+		wrapped.Err = errors.Join(gcsCredentialFailureSentinel(err), err)
 		return wrapped
 	}
 
@@ -758,7 +758,7 @@ func wrapGCSError(op, bucket, key string, err error) error {
 	msg := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(msg, "credential") && (strings.Contains(msg, "refresh") || strings.Contains(msg, "token")):
-		wrapped.Err = errors.Join(provider.ErrCredentialsRefreshFailed, err)
+		wrapped.Err = errors.Join(gcsCredentialFailureSentinel(err), err)
 	case strings.Contains(msg, "access denied") || strings.Contains(msg, "forbidden") || strings.Contains(msg, "permission") || strings.Contains(msg, " 403"):
 		wrapped.Err = provider.ErrAccessDenied
 	case strings.Contains(msg, "unauthorized") || strings.Contains(msg, " 401"):
@@ -776,6 +776,21 @@ func wrapGCSError(op, bucket, key string, err error) error {
 	}
 
 	return wrapped
+}
+
+// gcsCredentialFailureSentinel distinguishes an expired token that could not
+// be refreshed (no refresh token) from a refresh that was attempted and failed.
+func gcsCredentialFailureSentinel(err error) error {
+	switch {
+	case provider.IsCredentialsRefreshDisabled(err):
+		return provider.ErrCredentialsRefreshDisabled
+	case provider.IsCredentialsExpired(err):
+		return provider.ErrCredentialsExpired
+	case strings.Contains(strings.ToLower(err.Error()), "token expired and refresh token is not set"):
+		return provider.ErrCredentialsExpired
+	default:
+		return provider.ErrCredentialsRefreshFailed
+	}
 }
 
 func isGCSCredentialRefreshFailure(err error) bool {

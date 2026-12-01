@@ -38,7 +38,7 @@ func SanitizeOperationCauseMessage(err error) string {
 	}
 	if operationCauseContainsCredentialMaterial(raw) {
 		if root := operationCauseRootMessage(err); root != "" {
-			return compactOperationErrorMessage(root)
+			return compactOperationErrorMessage(redactLocalCredentialPaths(root))
 		}
 		return "provider error redacted"
 	}
@@ -57,9 +57,13 @@ func FormatErrorMessage(prefix string, err error) string {
 }
 
 var (
-	operationCauseURLPattern                 = regexp.MustCompile(`https?://[^\s"'<>]+`)
-	operationCauseBearerPattern              = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[^,\s;]+`)
-	operationCauseKeyValuePattern            = regexp.MustCompile(`(?i)\b(x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token|aws_secret_access_key|aws_session_token|access_token|refresh_token|sessiontoken|authtoken|client_secret|sig|token)\s*[:=]\s*[^,\s;&]+`)
+	operationCauseURLPattern      = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	operationCauseBearerPattern   = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[^,\s;]+`)
+	operationCauseKeyValuePattern = regexp.MustCompile(`(?i)\b(x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token|aws_secret_access_key|aws_session_token|access_token|refresh_token|sessiontoken|authtoken|client_secret|sig|token)\s*[:=]\s*[^,\s;&]+`)
+	// operationCauseLocalCredentialPathPattern matches local credential and
+	// token-cache file paths (for example an SSO token cache file), which
+	// would otherwise disclose a home directory.
+	operationCauseLocalCredentialPathPattern = regexp.MustCompile(`[^\s,;"'()]*\.(?:aws|config[/\\]gcloud)[/\\][^\s,;"'()]*`)
 	operationCauseServiceAccountEmailPattern = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.gserviceaccount\.com\b`)
 	operationCauseSensitiveNeedles           = []string{
 		"x-amz-signature=",
@@ -144,7 +148,12 @@ func operationCauseURLContainsCredentialMaterial(raw string) bool {
 	return false
 }
 
+func redactLocalCredentialPaths(message string) string {
+	return operationCauseLocalCredentialPathPattern.ReplaceAllString(message, "<local-credential-path>")
+}
+
 func redactOperationCauseMessage(message string) string {
+	message = redactLocalCredentialPaths(message)
 	message = operationCauseBearerPattern.ReplaceAllString(message, "${1}<redacted>")
 	message = operationCauseKeyValuePattern.ReplaceAllStringFunc(message, func(match string) string {
 		for i, r := range match {

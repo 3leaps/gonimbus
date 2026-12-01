@@ -631,6 +631,16 @@ by this record.
 | `aborted_no_checkpoint`        | The run aborted without a checkpoint (for example `--stdin` input, or the checkpoint write failed) |
 | `completed_with_errors`        | The run processed its input but some objects failed or some inputs were invalid                    |
 
+Credential failures use distinct, stable codes. Classify on these codes, not
+on message text:
+
+| `cause.code`                   | `error_class`                | Meaning                                                                                                   |
+| ------------------------------ | ---------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `CREDENTIALS_EXPIRED`          | `credentials_refresh_failed` | Credentials or a cached sign-in token had expired and no refresh was possible                             |
+| `CREDENTIALS_REFRESH_FAILED`   | `credentials_refresh_failed` | A credential refresh was attempted and failed                                                             |
+| `CREDENTIALS_REFRESH_DISABLED` | `credentials_refresh_failed` | A refresh was needed but refreshing was disabled for the run (`cause.reason` `token_refresh_needed`)      |
+| `ACCESS_DENIED`                | `auth_denied`                | Access was denied (`cause.reason` `access_denied`) or the credentials are invalid (`invalid_credentials`) |
+
 When a run completes with per-object errors, `error_class` is the most severe
 class among them, in the fixed order `auth_denied`, `interrupted`,
 `credentials_refresh_failed`, `transient_retry_exhausted`, `runtime_failure`, so
@@ -638,8 +648,9 @@ the result does not depend on scheduling. `ts` is the detection time of the
 first error of that class. A run with only invalid inputs reports
 `runtime_failure` with `cause.code` `INVALID_INPUT`.
 
-The record is redacted like other output: it never contains credentials,
-tokens, or object keys. Schema:
+The record is redacted like other output: `cause.message` never contains
+credentials, tokens, or local credential file paths. It can name the bucket
+and object that failed. Schema:
 `schemas/gonimbus/v1.0.0/operation-error.v1.schema.json`.
 
 ## End-to-End Example
