@@ -574,12 +574,13 @@ summary fields and does not print command help.
 
 ### Fatal-exit error record
 
-Once a run has started, every non-zero exit of `transfer reflow` ends with
-exactly one `gonimbus.operation.error.v1` record. It is the last line on stdout.
-A successful run emits none, and a `--dry-run` never emits one. Failures that
-happen before a run starts (flag and configuration errors, unsupported input
-format, `--require-source-match` preflight) report a `gonimbus.error.v1` record
-and an exit code only.
+Once the run header record (`gonimbus.reflow.run.v1`) has been written, every
+non-zero exit of `transfer reflow` ends with exactly one
+`gonimbus.operation.error.v1` record. It is the last line on stdout. This holds
+on both execution paths (`engine` and `cli-pool`). A successful run emits none,
+and a `--dry-run` never emits one. Failures before the run header (flag and
+configuration errors, unsupported input format, checkpoint open failures) report
+a `gonimbus.error.v1` record and an exit code only.
 
 The record is the contract for classifying a failed run. Classify on
 `data.error_class` and `data.cause.code`. `data.cause.message` and stderr text
@@ -625,11 +626,11 @@ by this record.
 | `transient_retry_exhausted`  | Retries for a transient condition were exhausted | Yes, with a checkpoint |
 | `runtime_failure`            | Any other failure                                | No                     |
 
-| `cause.disposition`            | When                                                                                               |
-| ------------------------------ | -------------------------------------------------------------------------------------------------- |
-| `aborted_resumable_checkpoint` | The run aborted and wrote a resumable checkpoint                                                   |
-| `aborted_no_checkpoint`        | The run aborted without a checkpoint (for example `--stdin` input, or the checkpoint write failed) |
-| `completed_with_errors`        | The run processed its input but some objects failed or some inputs were invalid                    |
+| `cause.disposition`            | When                                                                                                                                               |
+| ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aborted_resumable_checkpoint` | The run aborted and wrote a resumable checkpoint                                                                                                   |
+| `aborted_no_checkpoint`        | The run aborted without a checkpoint (for example `--stdin` input, the checkpoint write failed, or a failure after the run header stopped the run) |
+| `completed_with_errors`        | The run processed its input but some objects failed or some inputs were invalid                                                                    |
 
 Credential failures use distinct, stable codes. Classify on these codes, not
 on message text:
@@ -641,11 +642,18 @@ on message text:
 | `CREDENTIALS_REFRESH_DISABLED` | `credentials_refresh_failed` | A refresh was needed but refreshing was disabled for the run (`cause.reason` `token_refresh_needed`)      |
 | `ACCESS_DENIED`                | `auth_denied`                | Access was denied (`cause.reason` `access_denied`) or the credentials are invalid (`invalid_credentials`) |
 
+A failure that aborts the run on one execution path can be a per-object
+failure on the other. For example, a credential refresh failure while reading
+one object ends a `cli-pool` run (`aborted_*`), while the `engine` path records
+it against that object and finishes its input (`completed_with_errors`). The
+`error_class` and `cause.code` are the same on both paths.
+
 When a run completes with per-object errors, `error_class` is the most severe
 class among them, in the fixed order `auth_denied`, `interrupted`,
 `credentials_refresh_failed`, `transient_retry_exhausted`, `runtime_failure`, so
-the result does not depend on scheduling. `ts` is the detection time of the
-first error of that class. A run with only invalid inputs reports
+the result does not depend on scheduling. Classification uses each object's
+error code, never message text. `ts` is the detection time of the first error
+of that class, and `cause.message` does not name any object. A run with only invalid inputs reports
 `runtime_failure` with `cause.code` `INVALID_INPUT`.
 
 The record is redacted like other output: `cause.message` never contains

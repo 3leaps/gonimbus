@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"github.com/fulmenhq/gofulmen/foundry"
 
@@ -367,6 +368,9 @@ func runEnabledTransferReflowEngine(
 	if runErr == nil {
 		return nil
 	}
+	// Derive the terminal operation error record now; the caller writes it
+	// after the engine's trailing diagnostics.
+	reflowTerminalStateFrom(ctx).recordEngineFailure(runErr)
 	if errors.Is(runErr, reflowpkg.ErrNotImplemented) {
 		return exitError(foundry.ExitFailure, "Internal error: reflow engine refused a vetted configuration", runErr)
 	}
@@ -393,6 +397,7 @@ func runTransferReflowViaEngine(ctx context.Context, plan transferReflowEnginePl
 		defer plan.close()
 	}
 	plan.cfg.Events = transferReflowEventSink{
+		term:           reflowTerminalStateFrom(ctx),
 		w:              w,
 		checkpointPath: checkpointPath,
 		resume:         resume,
@@ -426,6 +431,7 @@ func transferReflowEngineTerminalError(err error) error {
 }
 
 type transferReflowEventSink struct {
+	term           *reflowTerminalState
 	w              *output.JSONLWriter
 	checkpointPath string
 	resume         bool
@@ -439,7 +445,13 @@ func (s transferReflowEventSink) OnRun(ctx context.Context, rec reflowpkg.RunRec
 	// (rec.Provenance is already set); the command no longer overwrites it, so a
 	// direct library caller and the command exercise one provenance authority.
 	rec.Metadata = s.metadata
-	return s.w.WriteAny(ctx, reflowpkg.RunRecordType, rec)
+	if err := s.w.WriteAny(ctx, reflowpkg.RunRecordType, rec); err != nil {
+		return err
+	}
+	if s.term != nil {
+		s.term.markHeaderWritten()
+	}
+	return nil
 }
 
 func (s transferReflowEventSink) OnSource(ctx context.Context, rec reflowpkg.SourceRunRecord) error {
@@ -455,6 +467,14 @@ func (s transferReflowEventSink) OnWarning(ctx context.Context, warning reflowpk
 }
 
 func (s transferReflowEventSink) OnError(ctx context.Context, event reflowpkg.ErrorEvent) error {
+	if s.term != nil {
+		now := time.Now().UTC()
+		if event.Code == output.ErrCodeInvalidInput {
+			s.term.runErrs.observeInvalid(now)
+		} else {
+			s.term.runErrs.observeCode(event.Code, now)
+		}
+	}
 	return s.w.WriteAny(ctx, reflowpkg.ErrorEventType, event)
 }
 

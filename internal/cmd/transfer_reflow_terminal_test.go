@@ -2,7 +2,7 @@ package cmd
 
 import (
 	"encoding/json"
-	"errors"
+	"fmt"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -14,67 +14,72 @@ import (
 
 	"github.com/3leaps/gonimbus/pkg/opcheckpoint"
 	"github.com/3leaps/gonimbus/pkg/output"
-	"github.com/3leaps/gonimbus/pkg/provider"
 )
 
 func TestReflowRunErrorsPrecedenceIsOrderIndependent(t *testing.T) {
-	runtimeErr := errors.New("unexpected failure")
-	deniedErr := &provider.ProviderError{Op: "GetObject", Provider: provider.ProviderS3, Key: "k", Err: provider.ErrAccessDenied}
-	refreshErr := errors.Join(provider.ErrCredentialsRefreshFailed, errors.New("refresh failed"))
-
-	orders := [][]error{
-		{runtimeErr, refreshErr, deniedErr},
-		{deniedErr, runtimeErr, refreshErr},
-		{refreshErr, deniedErr, runtimeErr},
-	}
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	codes := []string{output.ErrCodeNotFound, output.ErrCodeCredentialsRefreshFailed, output.ErrCodeAccessDenied}
+	orders := [][]int{{0, 1, 2}, {2, 0, 1}, {1, 2, 0}}
 	for _, order := range orders {
 		r := &reflowRunErrors{}
-		for _, err := range order {
-			r.observe(err, classifyTransferReflowRunErrorWithConfig(err, transferReflowCheckpointConfig{}))
+		for i, idx := range order {
+			r.observeCode(codes[idx], base.Add(time.Duration(i)*time.Second))
 		}
-		class, cause, at, ok := r.terminal()
+		class, cause, _, ok := r.terminal()
 		require.True(t, ok)
 		require.Equal(t, opcheckpoint.ErrorClassAuthDenied, class)
 		require.Equal(t, output.ErrCodeAccessDenied, cause.Code)
 		require.False(t, cause.Resumable)
 		require.Equal(t, "completed_with_errors", cause.Disposition)
-		require.False(t, at.IsZero())
 	}
 }
 
-func TestReflowRunErrorsKeepsFirstOfEqualClass(t *testing.T) {
+func TestReflowRunErrorsClassifiesOnCodeNotMessageText(t *testing.T) {
+	// A key that looks like a deny phrase must not change the class: the
+	// aggregate is keyed on the typed code only.
+	collision := fmt.Errorf("destination key exists with identical content: %s", "forbidden-zone/access denied/file.xml")
 	r := &reflowRunErrors{}
-	first := errors.New("first failure")
-	r.observe(first, opcheckpoint.Classification{Class: opcheckpoint.ErrorClassRuntimeFailure})
-	_, _, firstAt, ok := r.terminal()
+	r.observeCode(reflowErrCode(collision), time.Now().UTC())
+	class, cause, _, ok := r.terminal()
 	require.True(t, ok)
-	time.Sleep(2 * time.Millisecond)
-	r.observe(errors.New("second failure"), opcheckpoint.Classification{Class: opcheckpoint.ErrorClassRuntimeFailure})
-	_, cause, at, _ := r.terminal()
-	require.Equal(t, firstAt, at)
-	require.Equal(t, "first failure", cause.Message)
+	require.Equal(t, opcheckpoint.ErrorClassRuntimeFailure, class)
+	require.NotContains(t, cause.Message, "forbidden-zone")
 }
 
-func TestReflowRunErrorsInvalidOnlyAndEmpty(t *testing.T) {
+func TestReflowRunErrorsEarliestOfEqualClassWins(t *testing.T) {
+	base := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	r := &reflowRunErrors{}
+	r.observeCode(output.ErrCodeNotFound, base.Add(time.Second))
+	r.observeCode(output.ErrCodeThrottled, base)
+	_, cause, at, _ := r.terminal()
+	require.Equal(t, base, at)
+	require.Equal(t, output.ErrCodeThrottled, cause.Code)
+}
+
+func TestReflowRunErrorsInvalidOnlyAndInputFailure(t *testing.T) {
 	r := &reflowRunErrors{}
 	_, _, _, ok := r.terminal()
 	require.False(t, ok, "nothing failed: no terminal record")
 
-	r.observeInvalid()
+	invalidAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	r.observeInvalid(invalidAt)
 	class, cause, at, ok := r.terminal()
 	require.True(t, ok)
 	require.Equal(t, opcheckpoint.ErrorClassRuntimeFailure, class)
 	require.Equal(t, output.ErrCodeInvalidInput, cause.Code)
 	require.Equal(t, "completed_with_errors", cause.Disposition)
-	require.False(t, at.IsZero())
+	require.Equal(t, invalidAt, at)
 
-	// A per-object error outranks invalid inputs; an input-stream failure
-	// outranks both.
-	r.observe(errors.New("object failed"), opcheckpoint.Classification{Class: opcheckpoint.ErrorClassRuntimeFailure})
+	// An object failure outranks invalid inputs.
+	r.observeCode(output.ErrCodeNotFound, invalidAt.Add(time.Second))
 	_, cause, _, _ = r.terminal()
-	require.Equal(t, output.ErrCodeInternal, cause.Code)
-	r.observeInputErr(errors.New("read failed"))
+	require.Equal(t, output.ErrCodeNotFound, cause.Code)
+
+	// An input-stream failure keeps class precedence but marks the run as
+	// aborted without a checkpoint.
+	r.observeInputFailure(output.ErrCodeInternal, invalidAt.Add(2*time.Second))
 	_, cause, _, _ = r.terminal()
+	require.Equal(t, output.ErrCodeNotFound, cause.Code)
 	require.Equal(t, "aborted_no_checkpoint", cause.Disposition)
 }
 

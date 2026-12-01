@@ -902,7 +902,7 @@ func (r *Runner) drivePlannedRecords(ctx context.Context, layout DestLayout, sta
 	recordFatal := func(err error) {
 		fatalMu.Lock()
 		if fatalErr == nil {
-			fatalErr = err
+			fatalErr = markDetected(err)
 		}
 		fatalMu.Unlock()
 		cancelPool()
@@ -940,7 +940,7 @@ func (r *Runner) drivePlannedRecords(ctx context.Context, layout DestLayout, sta
 	// cancelPool) or a parent-context cancellation interrupts context-aware
 	// producer enumeration and I/O promptly, not only at the next stopped() poll.
 	// A producer-returned error does not cancel the pool, so admitted work drains.
-	producerErr := producer(poolCtx, deps)
+	producerErr := markDetected(producer(poolCtx, deps))
 	close(tasks)
 	wg.Wait()
 

@@ -17,10 +17,11 @@ changes.
 
 ### Added
 
-- `transfer reflow` emits exactly one terminal `gonimbus.operation.error.v1` record, as the last stdout line, on every non-zero exit once a run has started. That includes `--stdin` runs, runs whose checkpoint write fails, non-resumable classes, and runs that complete with per-object errors or invalid inputs. Exit codes are unchanged. Successful runs and `--dry-run` emit no record.
+- `transfer reflow` emits exactly one terminal `gonimbus.operation.error.v1` record, as the last stdout line, on every non-zero exit after the run header (`gonimbus.reflow.run.v1`) is written, on both the `engine` and `cli-pool` execution paths. That includes `--stdin` runs, runs whose checkpoint write fails, non-resumable classes, setup failures after the header, and runs that complete with per-object errors or invalid inputs. Exit codes are unchanged. Successful runs and `--dry-run` emit no record.
 - `cause.disposition` values `aborted_no_checkpoint` and `completed_with_errors`. For runs that complete with errors, `error_class` is the most severe per-object class in a fixed order (`auth_denied`, `interrupted`, `credentials_refresh_failed`, `transient_retry_exhausted`, `runtime_failure`).
 - JSON Schema `schemas/gonimbus/v1.0.0/operation-error.v1.schema.json` for the record, and a reference section in the reflow user guide.
 - `opcheckpoint.NewErrorRecordWithoutResume` for records without a `resume_command`.
+- `reflow.FailureDetectedAt` reports when a run-terminating failure returned by `Runner.Run` was first detected. `pkg/reflow` error codes gain `ErrCodeCredentialsExpired`, `ErrCodeCredentialsRefreshFailed` and `ErrCodeCredentialsRefreshDisabled`.
 - Distinct, stable credential failure codes `CREDENTIALS_EXPIRED`, `CREDENTIALS_REFRESH_FAILED` and `CREDENTIALS_REFRESH_DISABLED` (error class `credentials_refresh_failed`) in `gonimbus.error.v1` records, `cause.code` of `gonimbus.operation.error.v1`, and the content probe summary `errors_by_code`. Provider sentinels `provider.ErrCredentialsExpired` and `provider.ErrCredentialsRefreshDisabled` (both match `provider.ErrCredentialsRefreshFailed` under `errors.Is`). The S3 provider maps server-side `ExpiredToken`, `ExpiredTokenException` and `TokenRefreshRequired` responses to `ErrCredentialsExpired`.
 - `content-probe-summary.v1` schema: `errors_by_code` accepts the three credential codes, which are run-fatal (never counted under `completed_with_errors`). Keys are only present when non-zero, so runs without credential failures still validate against older copies of the schema.
 

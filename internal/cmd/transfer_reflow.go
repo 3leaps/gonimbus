@@ -3,7 +3,6 @@ package cmd
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -268,7 +267,18 @@ func validateReflowRunID(runID string) error {
 	return nil
 }
 
-func runTransferReflow(cmd *cobra.Command, args []string) error {
+func runTransferReflow(cmd *cobra.Command, args []string) (retErr error) {
+	// Once the run header has been written, every non-zero exit ends with
+	// exactly one terminal operation error record. Paths that do not write one
+	// themselves (setup failures after the header, resume bookkeeping after
+	// the inner run) are covered here.
+	term := &reflowTerminalState{}
+	cmd.SetContext(withReflowTerminalState(cmd.Context(), term))
+	defer func() {
+		if retErr != nil {
+			term.emitFallback(cmd.OutOrStdout(), retErr)
+		}
+	}()
 	ctx := cmd.Context()
 	resumeRun := strings.TrimSpace(reflowResumeRun)
 	if resumeRun != "" {
@@ -288,10 +298,9 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	defer cancelWork()
 	// Record when an external interruption (signal, parent deadline) was first
 	// observed, so the terminal error record carries detection time.
-	var interruptedAt atomic.Pointer[time.Time]
+	term := reflowTerminalStateFrom(cmd.Context())
 	stopInterruptClock := context.AfterFunc(cmd.Context(), func() {
-		at := time.Now().UTC()
-		interruptedAt.Store(&at)
+		term.noteInterrupted(time.Now().UTC())
 	})
 	defer stopInterruptClock()
 	if reflowParallel < 1 {
@@ -470,9 +479,14 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	// helper fails closed on any engine error — an ErrNotImplemented is contract
 	// drift, never a pool fall-through.
 	if enginePlan.enabled {
+		// The engine writes the run header through its event sink, which marks
+		// the run as started for the terminal record contract.
+		term.prepare(jobID, reflowDryRun)
 		engineErr := runEnabledTransferReflowEngine(ctx, enginePlan, runTransferReflowViaEngine, w, checkpointPath, reflowResume, provCfg, metaCfg)
 		// Sterile checkpoint-writer diagnostics after engine summary (checkpoint measure).
 		emitCheckpointWriterStatsIfPresent(context.Background(), w, state)
+		// The terminal operation error record is the last stdout line.
+		term.flushPending(cmd.OutOrStdout())
 		return engineErr
 	}
 	if reflowRequireSourceMatch && !reflowDryRun {
@@ -542,6 +556,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 		Provenance:       provCfg.runConfig(),
 		Metadata:         metadataRunConfig(metaCfg),
 	})
+	term.markStarted(jobID, reflowDryRun)
 
 	if !reflowStdin {
 		if parsed, parseErr := uri.ParseURI(args[0]); parseErr == nil {
@@ -721,14 +736,14 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	}
 	// Per-object failures and invalid inputs are counted here and aggregated
 	// into the run-level class of the terminal operation error record.
-	runErrs := &reflowRunErrors{}
+	runErrs := &term.runErrs
 	noteRunError := func(err error) {
 		errorCount.Add(1)
-		runErrs.observe(err, classifyTransferReflowRunErrorWithConfig(err, checkpointCfg))
+		runErrs.observeCode(reflowErrCode(err), time.Now().UTC())
 	}
 	noteRunInvalid := func() {
 		invalidCount.Add(1)
-		runErrs.observeInvalid()
+		runErrs.observeInvalid(time.Now().UTC())
 	}
 
 	// checkpointWriteFailed records a non-strict checkpoint-store write failure.
@@ -774,8 +789,8 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 					rec := task.reflowRecord("", "", "skipped")
 					rec.Reason = task.SourceFailure
 					if srcCfg.OnSourceFailure == reflowSourceFailFail {
-						noteRunError(err)
 						err := errors.New(task.SourceFailure)
+						noteRunError(err)
 						_ = emitReflowError(context.Background(), w, task.SourceKey, "source failure", err, map[string]any{"source_uri": srcAuditURI})
 						rec.Status = "failed"
 					}
@@ -895,8 +910,8 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 						continue
 					}
 					if hasSymlink {
-						noteRunError(err)
 						err := errors.New("file source path uses a symlink")
+						noteRunError(err)
 						_ = emitReflowError(context.Background(), w, task.SourceKey, "source symlink refused", err, map[string]any{"source_uri": srcAuditURI, "dest_uri": dstURI})
 						if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: task.SourceETag, SourceSize: task.SourceSize, Status: "failed", ErrorCode: output.ErrCodeInvalidInput, ErrorMessage: err.Error()}); werr != nil {
 							checkpointWriteFailed(werr)
@@ -1023,8 +1038,8 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 					}
 				}
 				if collCfg.Mode == reflowCollisionSrcNew && task.SourceLastMod.IsZero() {
-					noteRunError(err)
 					err := fmt.Errorf("source LastModified is required for --on-collision=%s", reflowCollisionSrcNew)
+					noteRunError(err)
 					_ = emitReflowError(context.Background(), w, task.SourceKey, "source metadata unavailable", err, map[string]any{"source_uri": srcAuditURI, "dest_uri": dstURI})
 					continue
 				}
@@ -1288,8 +1303,8 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 
 						if collCfg.Mode == reflowCollisionSrcNew {
 							if dstMeta.LastModified.IsZero() {
-								noteRunError(err)
 								err := fmt.Errorf("destination LastModified is required for --on-collision=%s: %s", reflowCollisionSrcNew, dstKey)
+								noteRunError(err)
 								_ = emitReflowError(context.Background(), w, task.SourceKey, "destination metadata unavailable", err, map[string]any{"source_uri": srcAuditURI, "dest_uri": dstURI})
 								if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: srcETag, SourceSize: srcSize, Status: "failed", ErrorCode: output.ErrCodeInvalidInput, ErrorMessage: err.Error()}); werr != nil {
 									checkpointWriteFailed(werr)
@@ -1307,8 +1322,8 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 								shouldOverwrite = true
 							} else if task.SourceLastMod.Equal(dstMeta.LastModified) {
 								if !srcSizeKnown {
-									noteRunError(err)
 									err := fmt.Errorf("source size is required to resolve an equal-timestamp conflict for --on-collision=%s: %s", reflowCollisionSrcNew, dstKey)
+									noteRunError(err)
 									_ = emitReflowError(context.Background(), w, task.SourceKey, "source metadata unavailable", err, map[string]any{"source_uri": srcAuditURI, "dest_uri": dstURI, "reason": "collision.source_size_unavailable"})
 									if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: srcETag, SourceSize: srcSize, Status: "failed", Reason: "collision.source_size_unavailable", ErrorCode: output.ErrCodeInvalidInput, ErrorMessage: err.Error()}); werr != nil {
 										checkpointWriteFailed(werr)
@@ -1587,6 +1602,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 		}
 		if err := s.Err(); err != nil {
 			inputErr = err
+			runErrs.observeInputFailure(reflowErrCode(err), time.Now().UTC())
 		}
 		if warning, ok := advisoryWarnings.CapSummaryWarning(); ok {
 			emitAdvisoryWarning(ctx, warning)
@@ -1599,6 +1615,8 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 				inputErr = nil
 			} else if recordFatalReflowError(inputErr) {
 				inputErr = nil
+			} else {
+				runErrs.observeInputFailure(reflowErrCode(inputErr), time.Now().UTC())
 			}
 		}
 	}
@@ -1635,11 +1653,9 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 		}
 		if classifyErr == nil {
 			classifyErr = ctx.Err()
-			if at := interruptedAt.Load(); at != nil {
-				detectedAt = *at
-			}
 		}
 		classification := classifyTransferReflowRunErrorWithConfig(classifyErr, checkpointCfg)
+		detectedAt = term.detectionTime(classification.Class, detectedAt)
 		if cause == nil {
 			cause = reflowOperationErrorCause(classifyErr, classification)
 		}
@@ -1673,21 +1689,15 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 		// The terminal operation.error.v1 record is emitted on every fatal exit,
 		// with or without a checkpoint, as the last stdout line. Dry runs never
 		// emit one.
-		if reflowDryRun {
-			return exitError(transferReflowFatalExitCode(classification), transferReflowFatalExitMessage(classification, checkpointWritten), finalErr)
-		}
-		if emitErr := emitTerminalOperationErrorRecord(json.NewEncoder(cmd.OutOrStdout()), operationTransferReflow, jobID, classification.Class, terminalCause, progress, detectedAt, checkpointWritten); emitErr != nil {
+		if emitErr := term.emit(cmd.OutOrStdout(), classification.Class, terminalCause, progress, detectedAt, checkpointWritten); emitErr != nil {
 			finalErr = fmt.Errorf("%w; write operation error record: %v", finalErr, emitErr)
 		}
 		return exitError(transferReflowFatalExitCode(classification), transferReflowFatalExitMessage(classification, checkpointWritten), finalErr)
 	}
 	// A run that finished without a run-fatal abort but will exit non-zero
 	// still ends with exactly one terminal operation error record.
-	runErrs.observeInputErr(inputErr)
-	if !reflowDryRun {
-		if class, cause, at, ok := runErrs.terminal(); ok {
-			_ = emitTerminalOperationErrorRecord(json.NewEncoder(cmd.OutOrStdout()), operationTransferReflow, jobID, class, cause, transferReflowProgress(invalidCount.Load(), errorCount.Load()), at, false)
-		}
+	if class, cause, at, ok := runErrs.terminal(); ok {
+		_ = term.emit(cmd.OutOrStdout(), class, cause, transferReflowProgress(invalidCount.Load(), errorCount.Load()), at, false)
 	}
 	if inputErr != nil {
 		return exitError(foundry.ExitInvalidArgument, "Failed to read input", inputErr)

@@ -15,6 +15,12 @@ const (
 	ErrCodeTransient           = "TRANSIENT"
 	ErrCodeAlreadyExists       = "ALREADY_EXISTS"
 	ErrCodeInternal            = "INTERNAL"
+
+	// Credential failure codes. They share the error class
+	// credentials_refresh_failed and are distinct and stable.
+	ErrCodeCredentialsExpired         = "CREDENTIALS_EXPIRED"
+	ErrCodeCredentialsRefreshFailed   = "CREDENTIALS_REFRESH_FAILED"
+	ErrCodeCredentialsRefreshDisabled = "CREDENTIALS_REFRESH_DISABLED"
 )
 
 // ErrSourceTokenMissing reports that source-read binding was required but the
@@ -73,8 +79,16 @@ func reflowErrCode(err error) string {
 		return ErrCodeInvalidInput
 	case provider.IsNotFound(err):
 		return ErrCodeNotFound
-	case provider.IsAccessDenied(err):
+	case provider.IsAccessDenied(err), provider.IsInvalidCredentials(err):
 		return ErrCodeAccessDenied
+	// The specific credential sentinels also match the generic refresh
+	// failure under errors.Is, so they are checked first.
+	case provider.IsCredentialsRefreshDisabled(err):
+		return ErrCodeCredentialsRefreshDisabled
+	case provider.IsCredentialsExpired(err):
+		return ErrCodeCredentialsExpired
+	case provider.IsCredentialsRefreshFailed(err):
+		return ErrCodeCredentialsRefreshFailed
 	case provider.IsThrottled(err):
 		return ErrCodeThrottled
 	case provider.IsProviderUnavailable(err):
@@ -102,6 +116,12 @@ func reflowReasonForErrCode(code string) string {
 		return "already_exists"
 	case ErrCodeInvalidInput:
 		return "invalid_input"
+	case ErrCodeCredentialsExpired:
+		return "credentials_expired"
+	case ErrCodeCredentialsRefreshFailed:
+		return "credentials_refresh_failed"
+	case ErrCodeCredentialsRefreshDisabled:
+		return "token_refresh_needed"
 	default:
 		return "internal"
 	}

@@ -2308,6 +2308,12 @@ func TestTransferReflowCommand_FileSourcePreflightRejectsSelfCopy(t *testing.T) 
 	require.Contains(t, err.Error(), "File source preflight failed")
 	require.NotContains(t, err.Error(), srcDir)
 	require.NotContains(t, err.Error(), destDir)
+	// The run header was already written, so the exit still ends with one
+	// terminal operation error record, without local paths.
+	terminal := requireTerminalOperationError(t, stdout.String())
+	require.Equal(t, "File source preflight failed", terminal.Data.Cause.Message)
+	require.Equal(t, "aborted_no_checkpoint", terminal.Data.Cause.Disposition)
+	require.NotContains(t, stdout.String()[strings.LastIndex(stdout.String(), opcheckpoint.ErrorRecordType):], srcDir)
 	preflight := requireRecord(t, stdout.String(), output.TypePreflight, "")
 	require.Contains(t, string(preflight.Data), `"capability":"destination.file.self_copy"`)
 	require.Contains(t, string(preflight.Data), `"allowed":false`)
