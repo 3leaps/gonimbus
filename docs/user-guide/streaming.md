@@ -396,6 +396,15 @@ execution through drain. Zero counters and empty histograms remain present.
 | `failed`                | Cause-specific failure; provider failures remain 32, invalid inputs remain 40 |
 | `aborted`               | Nonzero cancellation result                                                   |
 
+Every non-zero probe exit also writes exactly one
+`gonimbus.operation.error.v1` record (operation `content-probe`, `data.run_id`
+equal to the job ID) immediately before the summary, so the summary stays the
+final line. It carries the run-level `error_class` and a stable `cause.code`;
+see [Fatal-exit error record](reflow.md#fatal-exit-error-record) for the field
+and class tables. A successful probe writes none. Like `gonimbus.error.v1`, a
+`transfer reflow --stdin` consumer counts this record as an invalid input rather
+than skipping it, so a failed probe never looks like clean input downstream.
+
 Successful quarantine is a handled success. Authentication, transport,
 enumeration and invalid pagination are run failures, not completed data errors.
 Unknown upstream error codes are rejected without echoing the code. Output
@@ -488,6 +497,11 @@ gonimbus content probe --stdin --config probe.yaml --emit reflow-input < uris.tx
       --rewrite-from '{key}' --rewrite-to '{key}'
 stages=("${PIPESTATUS[@]}")
 ```
+
+A pipeline that deliberately drops upstream error records before a mover
+must drop both `gonimbus.error.v1` and `gonimbus.operation.error.v1`
+(`v0.5.2+`); otherwise the mover counts the terminal operation error record as
+an invalid input.
 
 This compatibility filter does not erase errors or replace producer-status
 checks. Scripts that previously matched code 32 for completed extraction errors

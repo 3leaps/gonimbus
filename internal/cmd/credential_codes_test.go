@@ -57,3 +57,12 @@ func TestCredentialCauseMessageRedactsTokenMaterial(t *testing.T) {
 		require.False(t, strings.Contains(msg, secret), "cause message leaked %q: %s", secret, msg)
 	}
 }
+
+func TestOperationCauseMessageOmitsBucketAndKey(t *testing.T) {
+	err := &provider.ProviderError{Op: "Head", Provider: provider.ProviderS3, Bucket: "source-bucket", Key: "private-area/secret-name.xml",
+		Err: errors.Join(provider.ErrCredentialsRefreshFailed, errors.New("sdk detail"))}
+	cause := reflowOperationErrorCause(err, classifyTransferReflowRunErrorWithConfig(err, transferReflowCheckpointConfig{}))
+	require.NotContains(t, cause.Message, "source-bucket")
+	require.NotContains(t, cause.Message, "private-area")
+	require.Contains(t, cause.Message, "s3 Head")
+}

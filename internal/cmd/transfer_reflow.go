@@ -273,7 +273,9 @@ func runTransferReflow(cmd *cobra.Command, args []string) (retErr error) {
 	// themselves (setup failures after the header, resume bookkeeping after
 	// the inner run) are covered here.
 	term := &reflowTerminalState{}
-	cmd.SetContext(withReflowTerminalState(cmd.Context(), term))
+	previousCtx := cmd.Context()
+	cmd.SetContext(withReflowTerminalState(previousCtx, term))
+	defer cmd.SetContext(previousCtx)
 	defer func() {
 		if retErr != nil {
 			term.emitFallback(cmd.OutOrStdout(), retErr)

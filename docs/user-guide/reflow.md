@@ -649,10 +649,12 @@ it against that object and finishes its input (`completed_with_errors`). The
 `error_class` and `cause.code` are the same on both paths.
 
 When a run completes with per-object errors, `error_class` is the most severe
-class among them, in the fixed order `auth_denied`, `interrupted`,
-`credentials_refresh_failed`, `transient_retry_exhausted`, `runtime_failure`, so
-the result does not depend on scheduling. Classification uses each object's
-error code, never message text. `ts` is the detection time of the first error
+class among them, in the fixed order `auth_denied`,
+`credentials_refresh_failed`, `runtime_failure`, so the result does not depend
+on scheduling. Classification uses each object's error code, never message
+text: `ACCESS_DENIED` is `auth_denied`, the `CREDENTIALS_*` codes are
+`credentials_refresh_failed`, and every other code (including `THROTTLED` and
+`TRANSIENT`, already retried per object) is `runtime_failure`. `ts` is the detection time of the first error
 of that class, and `cause.message` does not name any object. A run with only invalid inputs reports
 `runtime_failure` with `cause.code` `INVALID_INPUT`.
 

@@ -100,3 +100,17 @@ func TestTransferReflowEngineDryRunEmitsNoOperationErrorRecord(t *testing.T) {
 	require.Error(t, err)
 	require.NotContains(t, stdout, opcheckpoint.ErrorRecordType)
 }
+
+func TestTransferReflowEngineProgressCarriesErrorsAndInvalidInputs(t *testing.T) {
+	env := newFlagProbeEnv(t)
+	input := reflowInputLine("source/file.xml", "src-etag", int64(len("payload")), "", "") + "\n" +
+		reflowInputLine("private-area/missing.xml", "etag-missing", 7, "", "") + "\n{not json}\n"
+	stdout, err := env.runRaw(t, strings.NewReader(input), engineStdinArgs()...)
+	require.Error(t, err)
+	require.Equal(t, reflowpkg.ExecutionPathEngine, executionPathOf(t, stdout))
+	terminal := requireTerminalOperationError(t, stdout)
+	require.Equal(t, int64(1), terminal.Data.Progress["invalid_inputs"])
+	require.GreaterOrEqual(t, terminal.Data.Progress["errors"], int64(1))
+	// An object failure outranks invalid inputs.
+	require.Equal(t, output.ErrCodeNotFound, terminal.Data.Cause.Code)
+}

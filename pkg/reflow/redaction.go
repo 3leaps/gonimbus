@@ -63,7 +63,13 @@ var (
 	// operationCauseLocalCredentialPathPattern matches local credential and
 	// token-cache file paths (for example an SSO token cache file), which
 	// would otherwise disclose a home directory.
-	operationCauseLocalCredentialPathPattern = regexp.MustCompile(`[^\s,;"'()]*\.(?:aws|config[/\\]gcloud)[/\\][^\s,;"'()]*`)
+	operationCauseLocalCredentialPathPattern = regexp.MustCompile(`[^\s,;"'()]*(?:\.aws|\.config[/\\]gcloud|[/\\]gcloud)[/\\][^\s,;"'():]*`)
+	// operationCauseHomeCredentialPathPattern matches a home-rooted path that
+	// reaches a credential directory, even when the user name contains spaces.
+	operationCauseHomeCredentialPathPattern = regexp.MustCompile(`(?:[A-Za-z]:\\Users\\|/Users/|/home/)[^,;"'()\n]*?(?:\.aws|\.config[/\\]gcloud|AppData[/\\]Roaming[/\\]gcloud)[/\\][^\s,;"'():]*`)
+	// operationCauseHomePathPattern matches any other home-rooted path token
+	// (for example a credentials file at a custom location).
+	operationCauseHomePathPattern            = regexp.MustCompile(`(?:[A-Za-z]:\\Users\\|/Users/|/home/)[^\s,;"'():]+`)
 	operationCauseServiceAccountEmailPattern = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.gserviceaccount\.com\b`)
 	operationCauseSensitiveNeedles           = []string{
 		"x-amz-signature=",
@@ -149,7 +155,9 @@ func operationCauseURLContainsCredentialMaterial(raw string) bool {
 }
 
 func redactLocalCredentialPaths(message string) string {
-	return operationCauseLocalCredentialPathPattern.ReplaceAllString(message, "<local-credential-path>")
+	message = operationCauseHomeCredentialPathPattern.ReplaceAllString(message, "<local-credential-path>")
+	message = operationCauseLocalCredentialPathPattern.ReplaceAllString(message, "<local-credential-path>")
+	return operationCauseHomePathPattern.ReplaceAllString(message, "<local-path>")
 }
 
 func redactOperationCauseMessage(message string) string {

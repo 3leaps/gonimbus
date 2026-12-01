@@ -21,6 +21,7 @@ import (
 	"github.com/3leaps/gonimbus/pkg/output"
 	"github.com/3leaps/gonimbus/pkg/partition"
 	"github.com/3leaps/gonimbus/pkg/producer"
+	"github.com/3leaps/gonimbus/pkg/provider"
 	reflowpkg "github.com/3leaps/gonimbus/pkg/reflow"
 	"github.com/3leaps/gonimbus/pkg/reflowstate"
 )
@@ -595,7 +596,7 @@ func reflowOperationErrorCause(err error, classification opcheckpoint.Classifica
 	return &opcheckpoint.ErrorCause{
 		Code:        code,
 		Reason:      reason,
-		Message:     reflowpkg.SanitizeOperationCauseMessage(err),
+		Message:     reflowOperationCauseMessage(err),
 		Resumable:   classification.Resumable,
 		Disposition: reflowOperationCauseDisposition,
 	}
@@ -625,4 +626,15 @@ func resolveReflowCheckpointPath(jobID string) (string, error) {
 	}
 	// Keep reflow artifacts near index artifacts for consistent ops tooling.
 	return filepath.Join(root, "reflow", "runs", jobID, "state.db"), nil
+}
+
+// reflowOperationCauseMessage renders the redacted cause message for an
+// operation error record. A provider error is rendered as provider, operation
+// and underlying failure, without its bucket or object key.
+func reflowOperationCauseMessage(err error) string {
+	var pe *provider.ProviderError
+	if errors.As(err, &pe) && pe.Err != nil {
+		return reflowpkg.SanitizeOperationCauseMessage(fmt.Errorf("%s %s: %w", pe.Provider, pe.Op, pe.Err))
+	}
+	return reflowpkg.SanitizeOperationCauseMessage(err)
 }

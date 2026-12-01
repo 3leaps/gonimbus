@@ -297,23 +297,23 @@ func reflowFallbackCauseMessage(err error) string {
 // engine's error events; any other error is a run-fatal abort classified like
 // the worker-pool path. The engine path writes no resumable operation
 // checkpoint, so the record is never resumable.
-func (st *reflowTerminalState) recordEngineFailure(runErr error) {
+func (st *reflowTerminalState) recordEngineFailure(runErr error, summary reflowpkg.Summary) {
 	if runErr == nil {
 		return
 	}
 	var objectErr *reflowpkg.ObjectErrorsError
 	var invalidErr *reflowpkg.InvalidInputsError
 	if errors.As(runErr, &objectErr) || errors.As(runErr, &invalidErr) {
-		progress := map[string]int64{}
-		if objectErr != nil && objectErr.Count > 0 {
-			progress["errors"] = objectErr.Count
+		// Counts come from the engine summary: the returned error type carries
+		// only one of them when a run has both invalid inputs and errors.
+		errorsCount, invalidCount := summary.Errors, summary.InvalidInputs
+		if objectErr != nil && objectErr.Count > errorsCount {
+			errorsCount = objectErr.Count
 		}
-		if invalidErr != nil && invalidErr.Count > 0 {
-			progress["invalid_inputs"] = invalidErr.Count
+		if invalidErr != nil && invalidErr.Count > invalidCount {
+			invalidCount = invalidErr.Count
 		}
-		if len(progress) == 0 {
-			progress = nil
-		}
+		progress := transferReflowProgress(invalidCount, errorsCount)
 		class, cause, at, ok := st.runErrs.terminal()
 		if !ok {
 			code := output.ErrCodeInternal

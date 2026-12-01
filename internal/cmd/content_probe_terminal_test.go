@@ -40,8 +40,8 @@ func TestProbeTerminalHandledEmptySetupAndDataOutcomes(t *testing.T) {
 	}{
 		{"empty", "", "", "completed", 0, 0, 1},
 		{"success", "s3://bucket/key", "value=valid", "completed", 0, 1, 3},
-		{"data", "s3://bucket/key", "missing", "completed_with_errors", 60, 1, 2},
-		{"invalid", "not-a-uri", "", "failed", 40, 0, 2},
+		{"data", "s3://bucket/key", "missing", "completed_with_errors", 60, 1, 3},
+		{"invalid", "not-a-uri", "", "failed", 40, 0, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			newContentProbeProvider = func(context.Context, *uri.ObjectURI, int) (contentProbeProvider, error) {
@@ -70,11 +70,9 @@ func TestProbeTerminalHandledEmptySetupAndDataOutcomes(t *testing.T) {
 			require.Equal(t, tc.termination, summary.Termination)
 			require.Equal(t, tc.exit, summary.ExitCode)
 			require.Equal(t, tc.processed, summary.Processed)
-			for _, line := range lines {
-				var rec output.Record
-				require.NoError(t, json.Unmarshal([]byte(line), &rec))
-				require.Equal(t, env.JobID, rec.JobID)
-			}
+			// Shared contract checks: one summary, consistent job ids, and one
+			// terminal operation error record before it on a non-zero exit.
+			terminalProbeSummary(t, buf.String())
 		})
 	}
 	contentProbeConfigPath = filepath.Join(t.TempDir(), "missing.yaml")

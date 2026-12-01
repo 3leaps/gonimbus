@@ -364,13 +364,13 @@ func runEnabledTransferReflowEngine(
 	provCfg provenanceConfig,
 	metaCfg reflowMetadataConfig,
 ) error {
-	_, runErr := runEngine(ctx, plan, w, checkpointPath, resume, provCfg, metaCfg)
+	summary, runErr := runEngine(ctx, plan, w, checkpointPath, resume, provCfg, metaCfg)
 	if runErr == nil {
 		return nil
 	}
 	// Derive the terminal operation error record now; the caller writes it
 	// after the engine's trailing diagnostics.
-	reflowTerminalStateFrom(ctx).recordEngineFailure(runErr)
+	reflowTerminalStateFrom(ctx).recordEngineFailure(runErr, summary)
 	if errors.Is(runErr, reflowpkg.ErrNotImplemented) {
 		return exitError(foundry.ExitFailure, "Internal error: reflow engine refused a vetted configuration", runErr)
 	}

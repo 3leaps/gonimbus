@@ -263,7 +263,7 @@ func runContentProbeWork(cmd *cobra.Command, args []string, ctx context.Context,
 				}
 				prov, err := getProvider(task.ProviderURI)
 				if err != nil {
-					w.markFatal(foundry.ExitExternalServiceUnavailable)
+					w.markFatal(foundry.ExitExternalServiceUnavailable, contentProbeErrCode(err))
 					if ctx.Err() == nil {
 						w.processed.Add(1)
 					}
@@ -278,7 +278,7 @@ func runContentProbeWork(cmd *cobra.Command, args []string, ctx context.Context,
 				}
 				if err != nil {
 					if !provider.IsNotFound(err) {
-						w.markFatal(foundry.ExitExternalServiceUnavailable)
+						w.markFatal(foundry.ExitExternalServiceUnavailable, contentProbeErrCode(err))
 					}
 					if ctx.Err() == nil {
 						w.processed.Add(1)
@@ -337,7 +337,7 @@ func runContentProbeWork(cmd *cobra.Command, args []string, ctx context.Context,
 			break
 		}
 		if err := enqueueContentProbeInput(ctx, in, tasks, w, getProvider, invalidCount, &errorCount); err != nil {
-			w.markFatal(foundry.ExitExternalServiceUnavailable)
+			w.markFatal(foundry.ExitExternalServiceUnavailable, contentProbeErrCode(err))
 			errorCount.Add(1)
 			_ = emitContentProbeError(context.Background(), w, "", "failed to enqueue input", err, map[string]any{"input": strings.TrimSpace(in)})
 		}
@@ -649,7 +649,7 @@ func enqueueContentProbeInput(
 	ch chan<- probeTask,
 	w output.Writer,
 	getProvider func(src *uri.ObjectURI) (contentProbeProvider, error),
-	invalidCount *atomic.Int64,
+	invalidCount *stampedCounter,
 	errorCount *atomic.Int64,
 ) error {
 	terminal, _ := w.(*probeTerminalWriter)
@@ -658,9 +658,12 @@ func enqueueContentProbeInput(
 			terminal.enumerated.Add(1)
 		}
 	}
-	fatal := func() {
+	fatal := func(code string) {
 		if terminal != nil {
-			terminal.markFatal(foundry.ExitExternalServiceUnavailable)
+			if !probe.KnownErrorCode(code) {
+				code = output.ErrCodeInternal
+			}
+			terminal.markFatal(foundry.ExitExternalServiceUnavailable, code)
 		}
 	}
 	line := strings.TrimSpace(input)
@@ -694,7 +697,7 @@ func enqueueContentProbeInput(
 					terminal.invalid.Add(1)
 				case output.ErrCodeNotFound, output.ErrCodeAlreadyExists:
 				default:
-					fatal()
+					fatal(upstream.Code)
 				}
 			}
 			return nil
@@ -770,7 +773,7 @@ func enqueueContentProbeInput(
 
 	prov, err := getProvider(target.ProviderURI)
 	if err != nil {
-		fatal()
+		fatal(contentProbeErrCode(err))
 		errorCount.Add(1)
 		_ = emitContentProbeErrorWithCode(context.Background(), w, contentProbeErrCode(err), "", "failed to connect to provider", errors.New("provider setup failed"), map[string]any{"uri": line})
 		return nil
@@ -792,13 +795,13 @@ func enqueueContentProbeInput(
 	for {
 		res, err := prov.List(ctx, provider.ListOptions{Prefix: target.QueryURI.Key, ContinuationToken: token})
 		if err != nil {
-			fatal()
+			fatal(contentProbeErrCode(err))
 			errorCount.Add(1)
 			_ = emitContentProbeError(context.Background(), w, parsed.Key, "list failed", err, map[string]any{"uri": line})
 			return nil
 		}
 		if res == nil {
-			fatal()
+			fatal(output.ErrCodeInternal)
 			return fmt.Errorf("invalid provider listing result")
 		}
 		for _, obj := range res.Objects {
@@ -820,7 +823,7 @@ func enqueueContentProbeInput(
 			break
 		}
 		if res.ContinuationToken == "" || seenTokens[res.ContinuationToken] {
-			fatal()
+			fatal(output.ErrCodeInternal)
 			return fmt.Errorf("invalid provider listing pagination")
 		}
 		seenTokens[res.ContinuationToken] = true

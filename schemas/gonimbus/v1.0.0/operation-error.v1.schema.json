@@ -19,6 +19,14 @@
       "format": "date-time",
       "description": "The instant the fatal error was detected (RFC 3339, UTC), not the time the record was written."
     },
+    "job_id": {
+      "type": "string",
+      "description": "Job correlation id. Present when the record is written into a stream whose records all carry job_id (content probe); equal to data.run_id."
+    },
+    "provider": {
+      "type": "string",
+      "description": "Output provider label of the emitting stream, when present."
+    },
     "data": {
       "type": "object",
       "additionalProperties": false,
