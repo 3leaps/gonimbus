@@ -337,6 +337,11 @@ conditional zero-byte write probe under `<dest>/.gonimbus-preflight/`, then
 deletes the probe object. Set `--readonly` or `GONIMBUS_READONLY=1` to suppress
 that provider-side mutation.
 
+With `--readonly` (or `GONIMBUS_READONLY=1`) set, `transfer reflow` refuses to
+copy and exits `40` before the run starts, on every execution path. A
+`--resume-run` is refused too, even with `--dry-run`, because a resume always
+copies. `--dry-run` is still allowed.
+
 ### Large Reflow Writes
 
 For S3-compatible destinations, reflow automatically switches large destination

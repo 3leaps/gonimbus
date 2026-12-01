@@ -94,6 +94,7 @@ Notes:
 - v0.1.7 supports a single source bucket per reflow run.
 - Metadata values supplied via --metadata-set, --metadata-set-from-source-key, --metadata-set-from-source-derived, or carried by --metadata-policy=preserve|merge, --preserve-content-type, or --destination-storage-class are durable destination metadata and are not redacted at destination. For file destinations, metadata is written in cleartext JSON sidecars using --metadata-sidecar-suffix.
 - Per-object metadata derivation is an explicit allow-list: each destination key must be named. Audit derivation expressions against the source metadata inventory before running against buckets that may contain sensitive source subfields.
+- With --readonly (or GONIMBUS_READONLY=1), only --dry-run is allowed; copies and --resume-run are refused before the run starts.
 - Local-tree reflow skips hidden files and dot-directories by default. Use --hidden=include only after reviewing --dry-run output. Hidden filtering is not gitignore-aware; use --exclude for non-hidden generated paths such as node_modules/*, dist/*, target/*, and *.log.
 
 Output is JSONL on stdout.
@@ -282,7 +283,14 @@ func runTransferReflow(cmd *cobra.Command, args []string) (retErr error) {
 		}
 	}()
 	ctx := cmd.Context()
+	// Readonly mode refuses any copy execution, on every execution path and on
+	// resume, before a run header, checkpoint or provider exists. Dry runs
+	// remain allowed; a resume always copies (it restores dry-run off from the
+	// checkpoint), so it is refused even with --dry-run.
 	resumeRun := strings.TrimSpace(reflowResumeRun)
+	if IsReadOnly() && (!reflowDryRun || resumeRun != "") {
+		return exitError(foundry.ExitInvalidArgument, "readonly mode enabled: refusing to execute transfer reflow", fmt.Errorf("use --dry-run or disable --readonly"))
+	}
 	if resumeRun != "" {
 		return runTransferReflowResume(ctx, cmd, resumeRun)
 	}

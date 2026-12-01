@@ -33,6 +33,10 @@ changes.
 - Credential refresh failures in `transfer reflow` and `content probe` are coded `CREDENTIALS_*` instead of `INTERNAL`, and invalid credentials are coded `ACCESS_DENIED` (reason `invalid_credentials`) instead of `INTERNAL`.
 - Cause messages redact local credential and token-cache file paths.
 
+### Fixed
+
+- `transfer reflow` now honors `--readonly` / `GONIMBUS_READONLY=1` on every execution path: a non-dry-run reflow, and any `--resume-run`, exits `40` before the run starts instead of writing to the destination. `--dry-run` is unaffected.
+
 ### Dependencies
 
 - Refreshed Go module dependencies to cooled releases, and pinned `modernc.org/libc` to `v1.80.1` to match `modernc.org/sqlite`.
