@@ -172,6 +172,8 @@ func TestOperationErrorSchemaContract(t *testing.T) {
 		`{"type":"gonimbus.operation.error.v1","ts":"2026-01-02T03:04:05Z","data":{"operation":"transfer-reflow","run_id":"r","error_class":"token_expired"}}`,
 		// unknown disposition
 		`{"type":"gonimbus.operation.error.v1","ts":"2026-01-02T03:04:05Z","data":{"operation":"transfer-reflow","run_id":"r","error_class":"runtime_failure","cause":{"code":"INTERNAL","reason":"internal","message":"m","resumable":false,"disposition":"gave_up"}}}`,
+		// empty optional envelope fields
+		`{"type":"gonimbus.operation.error.v1","ts":"2026-01-02T03:04:05Z","job_id":"","provider":"","data":{"operation":"content-probe","run_id":"r","error_class":"runtime_failure"}}`,
 		// unknown field
 		`{"type":"gonimbus.operation.error.v1","ts":"2026-01-02T03:04:05Z","data":{"operation":"transfer-reflow","run_id":"r","error_class":"runtime_failure","extra":1}}`,
 	}
