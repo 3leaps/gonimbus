@@ -198,7 +198,9 @@ With the mode on:
 
 - The mode applies to S3 providers using SSO (IAM Identity Center) sessions
   only. Static, assume-role, web identity, process, container and instance
-  credentials, and GCS credentials, are unaffected.
+  credentials, and GCS credentials, are unaffected. Profiles created by
+  `aws login` (`login_session`) are not covered either: they still refresh
+  and rewrite their own login cache.
 
 `GONIMBUS_NO_CREDENTIAL_REFRESH` accepts `1` or `true` (on) and `0`, `false` or
 empty (off); any other value is rejected before the command runs (exit code
