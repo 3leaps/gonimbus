@@ -14,8 +14,9 @@
 #      committed public key at the pinned primary, with all four trust files
 #      read from the anchored tag commit and verified by Decernor;
 #   5. every draft asset, downloaded fresh, is byte-identical to the local file;
-#   6. post-promotion, every published asset is re-downloaded and byte-verified,
-#      and the GitHub REST API confirms .draft == false and .immutable == true.
+#   6. post-promotion, the GitHub REST API confirms .draft == false and
+#      .immutable == true. The clean-room download and byte verification of
+#      the published assets is make release-stage-published.
 set -euo pipefail
 # Read git objects as stored: no caller repository or object-store redirects
 # (GIT_*), and no replacement refs.
