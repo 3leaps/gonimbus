@@ -204,7 +204,9 @@ With the mode on:
 
 `GONIMBUS_NO_CREDENTIAL_REFRESH` accepts `1` or `true` (on) and `0`, `false` or
 empty (off); any other value is rejected before the command runs (exit code
-`40`). The flag, when given, overrides the environment variable.
+`40`). The flag, when given, overrides the environment variable. A background
+`index build --background` job runs with the setting of the command that
+started it.
 
 ### Slow Credential Lookup
 

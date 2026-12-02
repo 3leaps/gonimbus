@@ -41,25 +41,29 @@ type EffectiveIdentity struct {
 // contains only accepted build controls; credentials and provider endpoints are
 // resolved by the child through the normal manifest/config credential chain.
 type IndexBuildInvocation struct {
-	SchemaVersion     int    `json:"schema_version"`
-	ManifestPath      string `json:"manifest_path"`
-	ManifestSHA256    string `json:"manifest_sha256"`
-	RequestedFormat   string `json:"requested_format"`
-	EffectiveFormat   string `json:"effective_format"`
-	ConfigPath        string `json:"config_path,omitempty"`
-	DataRoot          string `json:"data_root,omitempty"`
-	Verbose           bool   `json:"verbose,omitempty"`
-	ReadOnly          bool   `json:"readonly,omitempty"`
-	DBPath            string `json:"db_path,omitempty"`
-	Since             string `json:"since,omitempty"`
-	Name              string `json:"name,omitempty"`
-	StorageProvider   string `json:"storage_provider,omitempty"`
-	CloudProvider     string `json:"cloud_provider,omitempty"`
-	RegionKind        string `json:"region_kind,omitempty"`
-	Region            string `json:"region,omitempty"`
-	EndpointHost      string `json:"endpoint_host,omitempty"`
-	ScopeWarnPrefixes int    `json:"scope_warn_prefixes"`
-	ScopeMaxPrefixes  int    `json:"scope_max_prefixes"`
+	SchemaVersion   int    `json:"schema_version"`
+	ManifestPath    string `json:"manifest_path"`
+	ManifestSHA256  string `json:"manifest_sha256"`
+	RequestedFormat string `json:"requested_format"`
+	EffectiveFormat string `json:"effective_format"`
+	ConfigPath      string `json:"config_path,omitempty"`
+	DataRoot        string `json:"data_root,omitempty"`
+	Verbose         bool   `json:"verbose,omitempty"`
+	ReadOnly        bool   `json:"readonly,omitempty"`
+	// NoCredentialRefresh is the parent's resolved credential refresh policy.
+	// The child receives it as an explicit flag so an inherited environment
+	// value cannot change it.
+	NoCredentialRefresh bool   `json:"no_credential_refresh,omitempty"`
+	DBPath              string `json:"db_path,omitempty"`
+	Since               string `json:"since,omitempty"`
+	Name                string `json:"name,omitempty"`
+	StorageProvider     string `json:"storage_provider,omitempty"`
+	CloudProvider       string `json:"cloud_provider,omitempty"`
+	RegionKind          string `json:"region_kind,omitempty"`
+	Region              string `json:"region,omitempty"`
+	EndpointHost        string `json:"endpoint_host,omitempty"`
+	ScopeWarnPrefixes   int    `json:"scope_warn_prefixes"`
+	ScopeMaxPrefixes    int    `json:"scope_max_prefixes"`
 }
 
 // BuildReceiptIdentity is the stable, metadata-only committed-artifact

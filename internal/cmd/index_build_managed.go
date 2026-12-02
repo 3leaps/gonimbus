@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/3leaps/gonimbus/internal/providerdispatch"
 	"github.com/3leaps/gonimbus/pkg/jobregistry"
 	"github.com/3leaps/gonimbus/pkg/manifest"
 )
@@ -65,22 +66,23 @@ func currentIndexBuildInvocation() jobregistry.IndexBuildInvocation {
 		requestedFormat = "experimental-engine"
 	}
 	return jobregistry.IndexBuildInvocation{
-		SchemaVersion:     jobregistry.IndexBuildInvocationVersion,
-		RequestedFormat:   requestedFormat,
-		EffectiveFormat:   selectedIndexBuildFormat(),
-		ConfigPath:        strings.TrimSpace(cfgFile),
-		Verbose:           verbose,
-		ReadOnly:          IsReadOnly(),
-		DBPath:            strings.TrimSpace(indexBuildDBPath),
-		Since:             strings.TrimSpace(indexBuildSince),
-		Name:              strings.TrimSpace(indexBuildName),
-		StorageProvider:   strings.TrimSpace(indexBuildStorageProv),
-		CloudProvider:     strings.TrimSpace(indexBuildCloudProv),
-		RegionKind:        strings.TrimSpace(indexBuildRegionKind),
-		Region:            strings.TrimSpace(indexBuildRegion),
-		EndpointHost:      strings.TrimSpace(indexBuildEndpointHost),
-		ScopeWarnPrefixes: indexBuildScopeWarnPrefix,
-		ScopeMaxPrefixes:  indexBuildScopeMaxPrefix,
+		SchemaVersion:       jobregistry.IndexBuildInvocationVersion,
+		RequestedFormat:     requestedFormat,
+		EffectiveFormat:     selectedIndexBuildFormat(),
+		ConfigPath:          strings.TrimSpace(cfgFile),
+		Verbose:             verbose,
+		ReadOnly:            IsReadOnly(),
+		NoCredentialRefresh: providerdispatch.S3NoCredentialRefresh(),
+		DBPath:              strings.TrimSpace(indexBuildDBPath),
+		Since:               strings.TrimSpace(indexBuildSince),
+		Name:                strings.TrimSpace(indexBuildName),
+		StorageProvider:     strings.TrimSpace(indexBuildStorageProv),
+		CloudProvider:       strings.TrimSpace(indexBuildCloudProv),
+		RegionKind:          strings.TrimSpace(indexBuildRegionKind),
+		Region:              strings.TrimSpace(indexBuildRegion),
+		EndpointHost:        strings.TrimSpace(indexBuildEndpointHost),
+		ScopeWarnPrefixes:   indexBuildScopeWarnPrefix,
+		ScopeMaxPrefixes:    indexBuildScopeMaxPrefix,
 	}
 }
 
@@ -169,7 +171,7 @@ func validateManagedIndexBuildFlags(inv jobregistry.IndexBuildInvocation) error 
 	if indexBuildExperimentalEngine {
 		return fmt.Errorf("managed child must use normalized --format, not --experimental-engine")
 	}
-	if strings.TrimSpace(cfgFile) != inv.ConfigPath || verbose != inv.Verbose || IsReadOnly() != inv.ReadOnly {
+	if strings.TrimSpace(cfgFile) != inv.ConfigPath || verbose != inv.Verbose || IsReadOnly() != inv.ReadOnly || providerdispatch.S3NoCredentialRefresh() != inv.NoCredentialRefresh {
 		return fmt.Errorf("managed invocation global option mismatch")
 	}
 	if inv.DataRoot != "" {
