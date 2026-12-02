@@ -11,11 +11,11 @@ import (
 func TestSanitizeOperationCauseMessageRedactsLocalCredentialPaths(t *testing.T) {
 	cases := []string{
 		"failed to read cached SSO token file /home/someone/.aws/sso/cache/0123abcd.json",
-		`failed to read cached SSO token file C:\Users\someone\.aws\sso\cache\0123abcd.json`,
+		`failed to read cached SSO token file C:\Users\someone Else\.aws\sso\cache\0123abcd.json`,
 		"open /Users/someone/.config/gcloud/application_default_credentials.json: no such file",
 		// Credential material forces the root-message branch.
 		"aws_session_token=FAKE-SECRET, failed to read /home/someone/.aws/credentials",
-		`open C:\Users\someone\AppData\Roaming\gcloud\application_default_credentials.json: denied`,
+		`open C:\Users\someone Else\AppData\Roaming\gcloud\application_default_credentials.json: denied`,
 		"failed to read cached SSO token file /Users/someone Else/.aws/sso/cache/0123abcd.json: eof",
 		"open /home/someone/keys/custom-creds.json: permission denied",
 	}
