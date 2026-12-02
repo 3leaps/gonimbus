@@ -11,10 +11,13 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
+	"syscall"
 	"testing"
 
 	"cloud.google.com/go/auth"
@@ -26,6 +29,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/3leaps/gonimbus/pkg/provider"
+	"github.com/3leaps/gonimbus/pkg/transfer"
 )
 
 func TestProviderReadOperationsWithFakeServer(t *testing.T) {
@@ -732,6 +736,37 @@ func TestWrapGCSErrorClassifiesAuthLibraryTokenErrors(t *testing.T) {
 			require.Equal(t, tc.expired, provider.IsCredentialsExpired(err))
 			require.False(t, provider.IsCredentialsRefreshDisabled(err))
 			require.False(t, provider.IsAccessDenied(err))
+		})
+	}
+}
+
+func TestWrapGCSErrorKeepsTransientTokenFetchFailures(t *testing.T) {
+	viaTransport := func(err error) error {
+		return &url.Error{Op: "Get", URL: "https://storage.googleapis.com/storage/v1/b/bucket/o/key", Err: err}
+	}
+	reset := &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}
+	unavailable := &http.Response{StatusCode: http.StatusServiceUnavailable, Status: "503 Service Unavailable"}
+	throttled := &http.Response{StatusCode: http.StatusTooManyRequests, Status: "429 Too Many Requests"}
+	for _, tc := range []struct {
+		name        string
+		err         error
+		transient   bool
+		unavailable bool
+		throttled   bool
+	}{
+		{name: "auth transport reset", err: viaTransport(fmt.Errorf("auth: cannot fetch token: %w", reset)), transient: true},
+		{name: "credentials transport reset", err: viaTransport(fmt.Errorf("credentials: cannot fetch token: %w", reset)), transient: true},
+		{name: "auth token endpoint 503", err: viaTransport(&auth.Error{Response: unavailable, Body: []byte("backend unavailable")}), unavailable: true},
+		{name: "credentials wrapped token endpoint 503", err: viaTransport(fmt.Errorf("credentials: cannot fetch token: %w", &auth.Error{Response: unavailable})), unavailable: true},
+		{name: "oauth2 token endpoint 503", err: viaTransport(&oauth2.RetrieveError{Response: unavailable}), unavailable: true},
+		{name: "auth token endpoint 429", err: viaTransport(&auth.Error{Response: throttled}), throttled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := wrapGCSError("Head", "bucket", "key", tc.err)
+			require.False(t, provider.IsCredentialsRefreshFailed(err), "got %v", err)
+			require.Equal(t, tc.transient, transfer.IsTransientNetworkError(err))
+			require.Equal(t, tc.unavailable, provider.IsProviderUnavailable(err))
+			require.Equal(t, tc.throttled, provider.IsThrottled(err))
 		})
 	}
 }
