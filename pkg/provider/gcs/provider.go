@@ -729,6 +729,16 @@ func wrapGCSError(op, bucket, key string, err error) error {
 		wrapped.Err = errors.Join(gcsCredentialFailureSentinel(err), err)
 		return wrapped
 	}
+	// A token endpoint answer keeps its HTTP status even when the error text
+	// carries only a structured OAuth error code.
+	switch status := gcsTokenEndpointStatus(err); {
+	case status == http.StatusTooManyRequests:
+		wrapped.Err = provider.ErrThrottled
+		return wrapped
+	case status == http.StatusRequestTimeout || status >= http.StatusInternalServerError:
+		wrapped.Err = provider.ErrProviderUnavailable
+		return wrapped
+	}
 
 	var apiErr *googleapi.Error
 	if errors.As(err, &apiErr) {
@@ -852,6 +862,20 @@ func gcsTokenFetchNotRejected(err error) bool {
 		return !isGCSTokenRejectionStatus(retrieveErr.Response)
 	}
 	return false
+}
+
+// gcsTokenEndpointStatus returns the HTTP status of a token endpoint answer
+// carried by an auth library error, or 0 when there is none.
+func gcsTokenEndpointStatus(err error) int {
+	var authErr *auth.Error
+	if errors.As(err, &authErr) && authErr.Response != nil {
+		return authErr.Response.StatusCode
+	}
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) && retrieveErr.Response != nil {
+		return retrieveErr.Response.StatusCode
+	}
+	return 0
 }
 
 func isGCSTokenRejectionStatus(resp *http.Response) bool {

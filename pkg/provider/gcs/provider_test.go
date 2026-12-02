@@ -760,6 +760,10 @@ func TestWrapGCSErrorKeepsTransientTokenFetchFailures(t *testing.T) {
 		{name: "credentials wrapped token endpoint 503", err: viaTransport(fmt.Errorf("credentials: cannot fetch token: %w", &auth.Error{Response: unavailable})), unavailable: true},
 		{name: "oauth2 token endpoint 503", err: viaTransport(&oauth2.RetrieveError{Response: unavailable}), unavailable: true},
 		{name: "auth token endpoint 429", err: viaTransport(&auth.Error{Response: throttled}), throttled: true},
+		// With a structured OAuth error code the error text omits the status.
+		{name: "oauth2 token endpoint 503 with error code", err: viaTransport(&oauth2.RetrieveError{Response: unavailable, ErrorCode: "server_error"}), unavailable: true},
+		{name: "oauth2 token endpoint 429 with error code", err: viaTransport(&oauth2.RetrieveError{Response: throttled, ErrorCode: "too_many_requests"}), throttled: true},
+		{name: "oauth2 token endpoint 408 with error code", err: viaTransport(fmt.Errorf("credentials: cannot fetch token: %w", &oauth2.RetrieveError{Response: &http.Response{StatusCode: http.StatusRequestTimeout}, ErrorCode: "timeout"})), unavailable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := wrapGCSError("Head", "bucket", "key", tc.err)
