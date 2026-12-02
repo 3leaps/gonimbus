@@ -15,6 +15,14 @@ changes.
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-02
+
+**Terminal `gonimbus.operation.error.v1` record for failed `transfer reflow` and `content probe` runs, distinct `CREDENTIALS_*` failure codes, opt-in `--no-credential-refresh` for AWS SSO, `--readonly` enforcement on every reflow path, and smaller stripped release binaries.**
+
+Adds one terminal `gonimbus.operation.error.v1` record, with a JSON Schema, when a `transfer reflow` run (on both execution paths, including provider setup failures) or a `content probe` run exits non-zero; distinguishes expired, failed and disabled credential refreshes with stable codes on S3 and GCS; adds `--no-credential-refresh` / `GONIMBUS_NO_CREDENTIAL_REFRESH` so an expired cached AWS SSO token is never refreshed; makes `transfer reflow` honor `--readonly` on every execution path; aborts the `pkg/reflow` engine on run-fatal copy failures; refreshes cooled Go dependencies; and ships release binaries about 30% smaller.
+
+See [`docs/releases/v0.5.2.md`](docs/releases/v0.5.2.md) for the narrative walkthrough.
+
 ### Added
 
 - `transfer reflow` emits exactly one terminal `gonimbus.operation.error.v1` record, as the last stdout line, on every non-zero exit after the run header (`gonimbus.reflow.run.v1`) is written, on both the `engine` and `cli-pool` execution paths, and when connecting to the source or destination provider fails during setup. That includes `--stdin` runs, runs whose checkpoint write fails, non-resumable classes, setup failures after the header, and runs that complete with per-object errors or invalid inputs. Exit codes are unchanged. Successful runs and `--dry-run` emit no record.
@@ -29,6 +37,7 @@ changes.
 
 ### Changed
 
+- Release binaries are built with `-s -w` and `-trimpath`: they omit the symbol table and DWARF debug data and record module paths instead of build-host file paths. Each binary is about 30% smaller. Stack traces keep function names and line numbers. Development builds are unchanged.
 - The `ts` of `gonimbus.operation.error.v1` from `transfer reflow` is now the instant the failure was detected rather than the time the record was written. Other fields of the existing checkpointed record are unchanged.
 - `cause.resumable` on reflow records is `true` only when a resumable checkpoint was written, and `resume_command` is present only then.
 - Credential refresh failures in `transfer reflow` and `content probe` are coded `CREDENTIALS_*` instead of `INTERNAL`, and invalid credentials are coded `ACCESS_DENIED` (reason `invalid_credentials`) instead of `INTERNAL`.
@@ -2322,7 +2331,9 @@ Initial public release of Gonimbus - a Go-first library + CLI + server for large
 - ADR-0001: Embedded assets over directory walking
 - ADR-0002: Pathfinder boundary constraints in tests
 
-[Unreleased]: https://github.com/3leaps/gonimbus/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/3leaps/gonimbus/compare/v0.5.2...HEAD
+[0.5.2]: https://github.com/3leaps/gonimbus/compare/v0.5.1...v0.5.2
+[0.5.1]: https://github.com/3leaps/gonimbus/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/3leaps/gonimbus/compare/v0.4.7...v0.5.0
 [0.4.7]: https://github.com/3leaps/gonimbus/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/3leaps/gonimbus/compare/v0.4.5...v0.4.6

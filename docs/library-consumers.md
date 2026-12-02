@@ -283,7 +283,12 @@ refused fail-closed by `overwrite-if-source-newer`. In v0.5.1, `pkg/provider`
 adds the optional `RevisionHeader` interface (`HeadRevision`) implemented by
 `pkg/provider/s3` and `pkg/provider/gcs` for revision-pinned metadata lookups,
 and `pkg/reflow` adds `Config.RequireSourceMatch` and input `source_version_id`
-native version pinning.
+native version pinning. In v0.5.2, `pkg/provider` adds the credential sentinels
+`ErrCredentialsExpired` and `ErrCredentialsRefreshDisabled` (both match
+`ErrCredentialsRefreshFailed`), `pkg/provider/s3` adds
+`Config.NoCredentialRefresh` and `NoCredentialRefreshLoadOption` to refuse
+refreshing an expired cached SSO token, and the `pkg/reflow` engine aborts on
+run-fatal copy failures, as it already did when reading source metadata.
 
 Use the CLI when you want a supported operator interface. Use `pkg/reflow` when
 you are building a Go application that needs to compose the reflow data and

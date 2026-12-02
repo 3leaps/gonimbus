@@ -4,6 +4,29 @@ This file contains release notes for up to the three most recent releases in rev
 
 ---
 
+## [0.5.2] - 2026-12-02
+
+**Terminal `gonimbus.operation.error.v1` record for failed `transfer reflow` and `content probe` runs, distinct `CREDENTIALS_*` failure codes, opt-in `--no-credential-refresh` for AWS SSO, `--readonly` enforcement on every reflow path, and smaller stripped release binaries**
+
+v0.5.2 gives every failed `transfer reflow` and `content probe` run one machine-readable terminal record with a run-level error class and a stable cause code, distinguishes expired, failed and disabled credential refreshes, adds an opt-in mode that never refreshes an expired AWS SSO token, makes `transfer reflow` honor `--readonly` on every path, and ships release binaries about 30% smaller.
+
+- **Terminal operation error record.** Once a `transfer reflow` run header is written, every non-zero exit ends with exactly one `gonimbus.operation.error.v1` record as the last stdout line, on both execution paths and after provider setup failures; `content probe` writes it just before its summary. Classify on `error_class` and `cause.code`, reading `cause.disposition` first. Exit codes are unchanged; successful runs and `--dry-run` emit none.
+- **Credential failure codes.** `CREDENTIALS_EXPIRED`, `CREDENTIALS_REFRESH_FAILED` and `CREDENTIALS_REFRESH_DISABLED` replace `INTERNAL` for credential refresh failures on S3 and GCS. Both reflow paths now abort on the same run-fatal failures. Upgrade producer and consumer together: older builds reject the new codes as unknown upstream codes.
+- **`--no-credential-refresh` / `GONIMBUS_NO_CREDENTIAL_REFRESH`.** An expired cached AWS SSO token is never refreshed and the token cache is never rewritten; requests fail with `CREDENTIALS_REFRESH_DISABLED` or `CREDENTIALS_EXPIRED`. Off by default; applies to SSO sessions, `doctor`, and background index builds.
+- **`--readonly` on every reflow path.** A non-dry-run reflow or any `--resume-run` exits `40` before the run starts.
+- **Smaller release binaries.** Built with `-s -w` and `-trimpath`; about 30% smaller, with function names and line numbers kept in stack traces. Cooled Go dependency refresh.
+
+### Upgrade
+
+```bash
+brew install 3leaps/tap/gonimbus
+go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.5.2
+```
+
+See [docs/releases/v0.5.2.md](docs/releases/v0.5.2.md) for the complete release notes.
+
+---
+
 ## [0.5.1] - 2026-11-20
 
 **Opt-in `--require-source-match` source-read binding and input `source_version_id` native version pinning for `transfer reflow`, additive `provider.RevisionHeader` (`HeadRevision`), Go `1.26.11` security and dependency updates, and retirement of `-tags gonimbus_libsql`**
@@ -105,66 +128,4 @@ go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.5.0
 ```
 
 See [docs/releases/v0.5.0.md](docs/releases/v0.5.0.md) for the complete
-release notes.
-
----
-
-## [0.4.7] - 2026-11-09
-
-**Machine-readable `version --json`, throttled probe retries, Gen-2 release provenance and registry verification, durable storage architecture ratification, and digest-pinned runner contracts**
-
-v0.4.7 adds `gonimbus version --json [--extended]` (and allows CLI startup in
-scrubbed environments without `HOME`), retries throttled standalone provider
-probe operations (`HEAD` and body-compare `GET`) during `transfer reflow` with
-AIMD-aware concurrency slot release, upgrades release provenance to Gen-2
-(exact signing-subkey enforcement, workflow SHA-256 pinning, clean-room
-published-release staging, post-publication Go proxy / Homebrew / Scoop
-registry verification, and public-surface hygiene scanning), ratifies the
-durable storage architecture (`ADR-0007`, `ADR-0008`, `DDR-0001`), and codifies
-the raw-asset byte-for-byte packaging and `receipt-jsonl-v1` segment-pruning
-contracts for digest-pinned automation runners.
-
-- **`gonimbus version --json [--extended]` and scrubbed-environment startup.**
-  `gonimbus version --json` emits a single-line JSON object (`name`, `version`,
-  `commit`, `built_at`, `go`, `platform`), and `--json --extended` (`-e`) adds
-  `os`, `arch`, `gofulmen`, `crucible`, and Go module build info (`module_path`,
-  `vcs_revision`, `vcs_time`, `vcs_modified`). Human `gonimbus version
-[--extended]` output is unchanged, extra positional arguments are rejected,
-  and CLI startup no longer exits when `HOME` and `XDG_CONFIG_HOME` are unset
-  (`env -i`) and no explicit `--config` path is given.
-- **AIMD-aware retry for throttled reflow probes.** Standalone provider `HEAD`
-  and body-compare `GET` probe calls in `pkg/reflow` and `transfer reflow`
-  retry `provider.ErrThrottled` up to `RetryMax` (default 3 retries / 4 total
-  attempts), releasing the adaptive concurrency limiter slot before sleeping
-  between attempts and feeding each attempt outcome through
-  `ObserveProviderResult`. Optional pre-transfer source `HEAD` on CLI reflow
-  runs also routes fatal non-404 errors through `RecordFatalError`.
-- **Gen-2 release provenance, registry verification, and surface hygiene.**
-  Enforces the exact OpenPGP signing subkey (`config/release/signing-subkey.txt`)
-  across tag, manifest signature, and post-tag selector checks; pins
-  `.github/workflows/*.yml` digests in `config/release/release-workflow.sha256`;
-  attaches `expected-fingerprints.txt` and `expected-fingerprints.ndjson`
-  alongside the public keys on each immutable GitHub Release; adds `make
-release-stage-published`, `make release-verify-registries`, and `make
-surface-scan`.
-- **Durable storage architecture ratification.** Ratifies `ADR-0007` (Accepted,
-  `2026-09-30`), adds `ADR-0008` and `DDR-0001`, and publishes
-  `docs/architecture/durable-storage.md` and
-  `docs/architecture/canonical-state-conformance.md`.
-- **Raw-asset packaging invariant and `receipt-jsonl-v1` segment-pruning
-  contract.** Codifies the byte-for-byte raw-executable contract across GitHub
-  Releases, `3leaps/homebrew-tap`, and `3leaps/scoop-bucket` (including the
-  Windows Scoop `shims\gonimbus.exe` vs `scoop which gonimbus` distinction for
-  SHA-256 verifiers and the minor-line `@0.4` retention rule for `v0.5.0`), and
-  documents and contract-tests the four `receipt-jsonl-v1` segment-pruning
-  accounting invariants.
-
-### Upgrade
-
-```bash
-brew install 3leaps/tap/gonimbus
-go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.4.7
-```
-
-See [docs/releases/v0.4.7.md](docs/releases/v0.4.7.md) for the complete
 release notes.
