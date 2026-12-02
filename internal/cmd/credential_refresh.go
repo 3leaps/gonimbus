@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	noCredentialRefreshFlag = "no-credential-refresh"
-	noCredentialRefreshEnv  = "GONIMBUS_NO_CREDENTIAL_REFRESH"
+	noCredentialRefreshFlag = "no-credential-refresh"          // #nosec G101 -- CLI flag name; holds no secret value
+	noCredentialRefreshEnv  = "GONIMBUS_NO_CREDENTIAL_REFRESH" // #nosec G101 -- environment variable name; holds no secret value
 )
 
 // resolveNoCredentialRefresh returns the credential refresh policy for the
