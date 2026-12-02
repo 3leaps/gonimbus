@@ -14,6 +14,7 @@ import (
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/credentials/ssocreds"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
@@ -126,6 +127,9 @@ func loadAWSConfig(ctx context.Context, cfg Config) (aws.Config, error) {
 	}
 	if httpClient := transportTunedHTTPClient(cfg); httpClient != nil {
 		opts = append(opts, config.WithHTTPClient(httpClient))
+	}
+	if cfg.NoCredentialRefresh {
+		opts = append(opts, NoCredentialRefreshLoadOption())
 	}
 
 	awsCfg, err := config.LoadDefaultConfig(ctx, opts...)
@@ -857,8 +861,8 @@ func wrapS3Error(op, bucket, key string, err error) error {
 		Err:      err,
 	}
 
-	if isS3CredentialRefreshFailure(err) {
-		wrapped.Err = errors.Join(provider.ErrCredentialsRefreshFailed, err)
+	if sentinel := s3CredentialFailureSentinel(err); sentinel != nil {
+		wrapped.Err = errors.Join(sentinel, err)
 		return wrapped
 	}
 
@@ -889,6 +893,8 @@ func wrapS3Error(op, bucket, key string, err error) error {
 			wrapped.Err = provider.ErrAccessDenied
 		case "InvalidAccessKeyId", "SignatureDoesNotMatch":
 			wrapped.Err = provider.ErrInvalidCredentials
+		case "ExpiredToken", "ExpiredTokenException", "TokenRefreshRequired":
+			wrapped.Err = provider.ErrCredentialsExpired
 		case "SlowDown", "Throttling", "RequestLimitExceeded":
 			wrapped.Err = provider.ErrThrottled
 		case "ServiceUnavailable", "InternalError":
@@ -915,6 +921,41 @@ func wrapS3Error(op, bucket, key string, err error) error {
 	}
 
 	return wrapped
+}
+
+// s3CredentialFailureSentinel classifies a client-side credential failure as
+// refresh disabled, expired (no refresh attempted or possible), or refresh
+// failed. It returns nil when err is not a credential failure.
+func s3CredentialFailureSentinel(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case provider.IsCredentialsRefreshDisabled(err):
+		return provider.ErrCredentialsRefreshDisabled
+	case provider.IsCredentialsExpired(err):
+		return provider.ErrCredentialsExpired
+	}
+	var invalidToken *ssocreds.InvalidTokenError
+	if errors.As(err, &invalidToken) {
+		// The cached SSO token is expired or missing and the profile cannot
+		// refresh it.
+		return provider.ErrCredentialsExpired
+	}
+	if !isS3CredentialRefreshFailure(err) {
+		return nil
+	}
+	if hasExpiredWithoutRefreshText(err) {
+		return provider.ErrCredentialsExpired
+	}
+	return provider.ErrCredentialsRefreshFailed
+}
+
+// hasExpiredWithoutRefreshText detects the SDK's "expired and cannot be
+// refreshed" outcome, where no refresh call was made.
+func hasExpiredWithoutRefreshText(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "cached sso token is expired, or not present, and cannot be refreshed")
 }
 
 func isS3CredentialRefreshFailure(err error) bool {

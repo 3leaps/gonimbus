@@ -91,6 +91,14 @@ type Config struct {
 	// MaxConnsPerHost optionally caps total HTTP connections per host. Zero
 	// leaves SDK defaults.
 	MaxConnsPerHost int
+
+	// NoCredentialRefresh disables refreshing an expired cached AWS SSO
+	// (IAM Identity Center) token. A cached token that has not expired is used
+	// as usual; once it has expired, requests fail with an error matching
+	// provider.ErrCredentialsRefreshDisabled, without contacting the token
+	// endpoint or rewriting the token cache. It does not affect static,
+	// assume-role, web-identity, process, container, or instance credentials.
+	NoCredentialRefresh bool
 }
 
 // DefaultMaxKeys is the default page size for List operations.
@@ -137,7 +145,7 @@ func (c Config) String() string {
 		credsProvider = fmt.Sprintf("<set:%T>", c.CredentialsProvider)
 	}
 	return fmt.Sprintf(
-		"s3.Config{Bucket:%q Region:%q Endpoint:%q Profile:%q Anonymous:%t CredentialsProvider:%s AccessKeyID:%s SecretAccessKey:%s ForcePathStyle:%t MaxKeys:%d MaxIdleConnsPerHost:%d MaxConnsPerHost:%d}",
+		"s3.Config{Bucket:%q Region:%q Endpoint:%q Profile:%q Anonymous:%t CredentialsProvider:%s AccessKeyID:%s SecretAccessKey:%s ForcePathStyle:%t MaxKeys:%d MaxIdleConnsPerHost:%d MaxConnsPerHost:%d NoCredentialRefresh:%t}",
 		c.Bucket,
 		c.Region,
 		c.Endpoint,
@@ -150,6 +158,7 @@ func (c Config) String() string {
 		c.MaxKeys,
 		c.MaxIdleConnsPerHost,
 		c.MaxConnsPerHost,
+		c.NoCredentialRefresh,
 	)
 }
 

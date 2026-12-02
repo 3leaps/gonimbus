@@ -15,6 +15,39 @@ changes.
 
 ## [Unreleased]
 
+### Added
+
+- `transfer reflow` emits exactly one terminal `gonimbus.operation.error.v1` record, as the last stdout line, on every non-zero exit after the run header (`gonimbus.reflow.run.v1`) is written, on both the `engine` and `cli-pool` execution paths, and when connecting to the source or destination provider fails during setup. That includes `--stdin` runs, runs whose checkpoint write fails, non-resumable classes, setup failures after the header, and runs that complete with per-object errors or invalid inputs. Exit codes are unchanged. Successful runs and `--dry-run` emit no record.
+- `content probe` emits exactly one terminal `gonimbus.operation.error.v1` record (operation `content-probe`, `run_id` equal to the job ID) immediately before its summary on every non-zero exit, with the run-level `error_class` and a stable `cause.code`. A `transfer reflow --stdin` consumer counts the record as an invalid input, as it does upstream `gonimbus.error.v1` records; pipelines that filter upstream error records before a mover must also filter `gonimbus.operation.error.v1`. Older gonimbus builds that consume newer output reject the new credential codes as unknown upstream codes; upgrade producer and consumer together.
+- `cause.disposition` values `aborted_no_checkpoint` and `completed_with_errors`. For runs that complete with errors, `error_class` is the most severe class derived from per-object error codes, in a fixed order (`auth_denied`, `credentials_refresh_failed`, `runtime_failure`).
+- JSON Schema `schemas/gonimbus/v1.0.0/operation-error.v1.schema.json` for the record, and a reference section in the reflow user guide.
+- `opcheckpoint.NewErrorRecordWithoutResume` for records without a `resume_command`.
+- `reflow.FailureDetectedAt` reports when a run-terminating failure returned by `Runner.Run` was first detected. `pkg/reflow` error codes gain `ErrCodeCredentialsExpired`, `ErrCodeCredentialsRefreshFailed` and `ErrCodeCredentialsRefreshDisabled`.
+- Distinct, stable credential failure codes `CREDENTIALS_EXPIRED`, `CREDENTIALS_REFRESH_FAILED` and `CREDENTIALS_REFRESH_DISABLED` (error class `credentials_refresh_failed`) in `gonimbus.error.v1` records, `cause.code` of `gonimbus.operation.error.v1`, and the content probe summary `errors_by_code`. Provider sentinels `provider.ErrCredentialsExpired` and `provider.ErrCredentialsRefreshDisabled` (both match `provider.ErrCredentialsRefreshFailed` under `errors.Is`). The S3 provider maps server-side `ExpiredToken`, `ExpiredTokenException` and `TokenRefreshRequired` responses to `ErrCredentialsExpired`. The GCS provider maps token errors from the Google auth libraries (an expired token without a refresh token, and token endpoint rejections such as `invalid_grant`) to these codes instead of `INTERNAL`; a network failure, or a 408, 429 or 5xx answer, while fetching a token is not a credential failure: a 429 answer is throttled, and a 408 or 5xx answer is provider unavailable, judged from the HTTP status.
+- `content-probe-summary.v1` schema: `errors_by_code` accepts the three credential codes, which are run-fatal (never counted under `completed_with_errors`). Keys are only present when non-zero, so runs without credential failures still validate against older copies of the schema.
+- `--no-credential-refresh` global flag and `GONIMBUS_NO_CREDENTIAL_REFRESH` environment variable: S3 providers never refresh an expired cached AWS SSO token. An unexpired token works as before; once it expires, requests fail without contacting the token endpoint or rewriting the token cache, with `CREDENTIALS_REFRESH_DISABLED` when the mode refused a possible refresh, or `CREDENTIALS_EXPIRED` when the cache holds no refresh token. Off by default. The variable accepts `1`/`true`/`0`/`false`/empty and rejects any other value with exit code `40`; the flag overrides it. Applies to SSO sessions only (not `aws login` `login_session` profiles). `gonimbus doctor` honors it, and a background `index build --background` job runs with the setting of the command that started it.
+
+### Changed
+
+- The `ts` of `gonimbus.operation.error.v1` from `transfer reflow` is now the instant the failure was detected rather than the time the record was written. Other fields of the existing checkpointed record are unchanged.
+- `cause.resumable` on reflow records is `true` only when a resumable checkpoint was written, and `resume_command` is present only then.
+- Credential refresh failures in `transfer reflow` and `content probe` are coded `CREDENTIALS_*` instead of `INTERNAL`, and invalid credentials are coded `ACCESS_DENIED` (reason `invalid_credentials`) instead of `INTERNAL`.
+- Cause messages redact local credential and token-cache file paths.
+- The `pkg/reflow` engine aborts the run on a run-fatal failure during an object copy (for example a credential refresh failure), as it already did when reading source metadata and as the CLI worker pool does, instead of recording the failure against every remaining object.
+
+### Fixed
+
+- `transfer reflow` now honors `--readonly` / `GONIMBUS_READONLY=1` on every execution path: a non-dry-run reflow, and any `--resume-run`, exits `40` before the run starts instead of writing to the destination. `--dry-run` is unaffected.
+
+### Dependencies
+
+- Refreshed Go module dependencies to cooled releases, and pinned `modernc.org/libc` to `v1.80.1` to match `modernc.org/sqlite`.
+
+### Library API
+
+- Additive, Stable: `s3.Config.NoCredentialRefresh` and `s3.NoCredentialRefreshLoadOption` (refuse to refresh an expired cached SSO token; the refusal matches `provider.ErrCredentialsRefreshDisabled`). `provider.ErrCredentialsExpired` and `provider.ErrCredentialsRefreshDisabled` (both match `provider.ErrCredentialsRefreshFailed` under `errors.Is`), with `provider.IsCredentialsExpired` and `provider.IsCredentialsRefreshDisabled`. `pkg/provider/s3` returns errors matching `provider.ErrCredentialsExpired` for expired credentials and server-side `ExpiredToken`, `ExpiredTokenException` and `TokenRefreshRequired` responses. No breaking changes to the Stable embedded library API.
+- Additive, Experimental: `opcheckpoint.NewErrorRecordWithoutResume`; `output.ErrCodeCredentialsExpired`, `output.ErrCodeCredentialsRefreshFailed` and `output.ErrCodeCredentialsRefreshDisabled`; `reflow.FailureDetectedAt` and `reflow.ErrCodeCredentialsExpired`, `reflow.ErrCodeCredentialsRefreshFailed` and `reflow.ErrCodeCredentialsRefreshDisabled`.
+
 ## [0.5.1] - 2026-11-20
 
 **Opt-in `--require-source-match` source-read binding and input `source_version_id` native version pinning for `transfer reflow`, additive `provider.RevisionHeader` (`HeadRevision`) interface, Go `1.26.11` toolchain and dependency security updates, and retirement of opt-in `-tags gonimbus_libsql`.**

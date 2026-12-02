@@ -233,6 +233,7 @@ func indexBuildInvocationArgs(inv IndexBuildInvocation, jobID string) []string {
 	if inv.ReadOnly {
 		args = append(args, "--readonly")
 	}
+	args = append(args, fmt.Sprintf("--no-credential-refresh=%t", inv.NoCredentialRefresh))
 	args = append(args, "index", "build", "--job", inv.ManifestPath, "--format", inv.EffectiveFormat, "--_managed-job-id", jobID)
 	appendStringFlag := func(flag, value string) {
 		if strings.TrimSpace(value) != "" {

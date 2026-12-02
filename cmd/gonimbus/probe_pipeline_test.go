@@ -94,7 +94,7 @@ pool=()
 if [ "$7" = yes ]; then pool=(--on-source-failure fail); fi
 "$1" content probe --stdin --config "$2" --emit reflow-input --concurrency 1 --endpoint "$3" --region us-east-1 < "$4" |
 tee "$5" |
-awk -v drop="$8" 'drop != "yes" || $0 !~ /"type":"gonimbus.error.v1"/' |
+awk -v drop="$8" 'drop != "yes" || $0 !~ /"type":"gonimbus\.(operation\.)?error\.v1"/' |
 "$1" transfer reflow --stdin --dest s3://destination/data/ --rewrite-from '{key}' --rewrite-to '{key}' --parallel 1 --on-collision overwrite --overwrite --src-endpoint "$3" --dest-endpoint "$3" --src-region us-east-1 --dest-region us-east-1 "${pool[@]}"
 statuses=("${PIPESTATUS[@]}")
 printf '%s\n' "${statuses[@]}" > "$6"

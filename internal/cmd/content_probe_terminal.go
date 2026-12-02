@@ -24,8 +24,11 @@ import (
 // After any failed write no worker or finalizer may append another record.
 type probeTerminalWriter struct {
 	output.Writer
-	jsonl      *output.JSONLWriter
-	jobID      string
+	jsonl *output.JSONLWriter
+	jobID string
+	// provider labels output lines; work setup replaces it with the
+	// provider inferred from --stdin inputs, together with jsonl.
+	provider   string
 	mu         sync.Mutex
 	failure    error
 	cancel     context.CancelFunc
@@ -34,8 +37,36 @@ type probeTerminalWriter struct {
 	enumerated atomic.Int64
 	processed  atomic.Int64
 	bytesRead  atomic.Int64
-	invalid    atomic.Int64
+	invalid    stampedCounter
 	fatalCode  int
+
+	// fatals aggregates run-fatal outcomes by error code for the terminal
+	// operation error record; interruptedAt is when a caller interruption was
+	// first observed.
+	fatals        reflowRunErrors
+	interruptedAt atomic.Int64
+	firstErrorAt  time.Time
+}
+
+// stampedCounter is an atomic counter that records when it was first
+// incremented, so the terminal record can carry detection time.
+type stampedCounter struct {
+	atomic.Int64
+	firstNanos atomic.Int64
+}
+
+func (c *stampedCounter) Add(delta int64) int64 {
+	if delta > 0 {
+		c.firstNanos.CompareAndSwap(0, time.Now().UTC().UnixNano())
+	}
+	return c.Int64.Add(delta)
+}
+
+func (c *stampedCounter) firstAt() time.Time {
+	if n := c.firstNanos.Load(); n != 0 {
+		return time.Unix(0, n).UTC()
+	}
+	return time.Time{}
 }
 
 func newProbeTerminalWriter(w *output.JSONLWriter, cancel context.CancelFunc) *probeTerminalWriter {
@@ -86,6 +117,9 @@ func (w *probeTerminalWriter) WriteError(ctx context.Context, rec *output.ErrorR
 	}
 	w.summary.Errors++
 	w.summary.ErrorsByCode[rec.Code]++
+	if w.firstErrorAt.IsZero() {
+		w.firstErrorAt = time.Now().UTC()
+	}
 	return nil
 }
 
@@ -151,11 +185,14 @@ func probeSetupExit(code int, stage string) error {
 	return probeExit(code, stage, errors.New("probe setup rejected"))
 }
 
-func (w *probeTerminalWriter) markFatal(code int) {
+// markFatal records a run-fatal outcome: the process exit code and the stable
+// error code of the failure that caused it, with its detection time.
+func (w *probeTerminalWriter) markFatal(exitCode int, errCode string) {
+	w.fatals.observeCode(errCode, time.Now().UTC())
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.fatalCode == 0 {
-		w.fatalCode = code
+		w.fatalCode = exitCode
 	}
 }
 
@@ -181,10 +218,17 @@ func runContentProbe(cmd *cobra.Command, args []string) error {
 	ctx, cancel := context.WithCancel(caller)
 	defer cancel()
 	jobID := uuid.NewString()
-	w := newProbeTerminalWriter(output.NewJSONLWriter(cmd.OutOrStdout(), jobID, commandOutputProviderForInputs(args, "s3")), cancel)
+	outputProvider := commandOutputProviderForInputs(args, "s3")
+	w := newProbeTerminalWriter(output.NewJSONLWriter(cmd.OutOrStdout(), jobID, outputProvider), cancel)
 	w.jobID = jobID
+	w.provider = outputProvider
 	defer func() { _ = w.Close() }()
+	stopInterruptClock := context.AfterFunc(caller, func() {
+		w.interruptedAt.CompareAndSwap(0, time.Now().UTC().UnixNano())
+	})
+	defer stopInterruptClock()
 	err := runContentProbeWork(cmd, args, ctx, w)
+	setupErr := err
 	if failure := w.outputFailure(); failure != nil {
 		return probeExit(foundry.ExitFailure, "content probe output failed", failure)
 	}
@@ -221,6 +265,27 @@ func runContentProbe(cmd *cobra.Command, args []string) error {
 	}
 	counts := w.snapshot()
 	s.Errors, s.ErrorsByCode = counts.Errors, counts.ErrorsByCode
+	// Every non-zero exit writes exactly one terminal operation error record,
+	// immediately before the summary (which stays the final line).
+	if s.ExitCode != 0 {
+		var callerErr error
+		if s.Termination == "aborted" {
+			callerErr = caller.Err()
+		}
+		// Mirror the termination switch: caller cancellation outranks a
+		// setup error, which outranks every other outcome.
+		var recSetupErr error
+		if callerErr == nil {
+			recSetupErr = setupErr
+		}
+		rec, recErr := contentProbeTerminalRecord(w, s, recSetupErr, callerErr)
+		if recErr == nil {
+			recErr = writeContentProbeTerminalRecord(cmd.OutOrStdout(), rec, w.provider)
+		}
+		if recErr != nil {
+			return probeExit(foundry.ExitFailure, "content probe output failed", recErr)
+		}
+	}
 	if failure := w.WriteAdvisoryAny(context.Background(), probe.SummaryRecordType, s); failure != nil {
 		return probeExit(foundry.ExitFailure, "content probe output failed", failure)
 	}

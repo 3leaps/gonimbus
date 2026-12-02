@@ -81,8 +81,10 @@ func reflowErrCode(err error) string {
 		return output.ErrCodeInvalidInput
 	case provider.IsNotFound(err):
 		return output.ErrCodeNotFound
-	case provider.IsAccessDenied(err):
+	case provider.IsAccessDenied(err), provider.IsInvalidCredentials(err):
 		return output.ErrCodeAccessDenied
+	case credentialErrCode(err) != "":
+		return credentialErrCode(err)
 	case provider.IsThrottled(err):
 		return output.ErrCodeThrottled
 	case provider.IsProviderUnavailable(err):
@@ -102,6 +104,8 @@ func reflowReasonForErr(err error, code string) string {
 		return "source_changed"
 	case provider.IsReplayUnverifiable(err):
 		return "replay_unverifiable"
+	case code == output.ErrCodeAccessDenied && provider.IsInvalidCredentials(err) && !provider.IsAccessDenied(err):
+		return "invalid_credentials"
 	default:
 		return reflowReasonForErrCode(code)
 	}
@@ -125,7 +129,29 @@ func reflowReasonForErrCode(code string) string {
 		return "already_exists"
 	case output.ErrCodeInvalidInput:
 		return "invalid_input"
+	case output.ErrCodeCredentialsExpired:
+		return "credentials_expired"
+	case output.ErrCodeCredentialsRefreshFailed:
+		return "credentials_refresh_failed"
+	case output.ErrCodeCredentialsRefreshDisabled:
+		return "token_refresh_needed"
 	default:
 		return "internal"
+	}
+}
+
+// credentialErrCode returns the stable credential failure code for err, or ""
+// when err is not a credential failure. The specific sentinels also match the
+// generic refresh failure under errors.Is, so they are checked first.
+func credentialErrCode(err error) string {
+	switch {
+	case provider.IsCredentialsRefreshDisabled(err):
+		return output.ErrCodeCredentialsRefreshDisabled
+	case provider.IsCredentialsExpired(err):
+		return output.ErrCodeCredentialsExpired
+	case provider.IsCredentialsRefreshFailed(err):
+		return output.ErrCodeCredentialsRefreshFailed
+	default:
+		return ""
 	}
 }

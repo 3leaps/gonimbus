@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/3leaps/gonimbus/pkg/opcheckpoint"
 	"github.com/3leaps/gonimbus/pkg/output"
 	"github.com/3leaps/gonimbus/pkg/probe"
 	"github.com/3leaps/gonimbus/pkg/provider"
@@ -48,16 +49,35 @@ func terminalProbeSummary(t *testing.T, stdout string) probe.Summary {
 	require.Equal(t, probe.SummaryRecordType, last.Type)
 	s, err := probe.ParseSummary(last.Data)
 	require.NoError(t, err)
-	count := 0
-	for _, line := range lines {
+	count, opErrors := 0, 0
+	for i, line := range lines {
 		var rec output.Record
 		require.NoError(t, json.Unmarshal([]byte(line), &rec))
-		require.Equal(t, last.JobID, rec.JobID)
+		if rec.Type == opcheckpoint.ErrorRecordType {
+			// The terminal operation error record keeps its own envelope and
+			// correlates through data.run_id. It sits immediately before the
+			// summary and validates against the published schema.
+			opErrors++
+			require.Equal(t, len(lines)-2, i, "operation error record must immediately precede the summary")
+			var opRec opcheckpoint.ErrorRecord
+			require.NoError(t, json.Unmarshal([]byte(line), &opRec))
+			require.Equal(t, "content-probe", opRec.Data.Operation)
+			require.Equal(t, last.JobID, opRec.Data.RunID)
+			require.Empty(t, opRec.Data.ResumeCommand)
+			require.False(t, rec.Advisory, "the operation error record is never advisory")
+			requireValidOperationErrorRecord(t, []byte(line))
+		}
+		require.Equal(t, last.JobID, rec.JobID, "every probe record shares the job id")
 		if rec.Type == probe.SummaryRecordType {
 			count++
 		}
 	}
 	require.Equal(t, 1, count)
+	if s.ExitCode != 0 {
+		require.Equal(t, 1, opErrors, "a non-zero probe exit writes exactly one terminal operation error record")
+	} else {
+		require.Zero(t, opErrors, "a successful probe writes no operation error record")
+	}
 	return s
 }
 

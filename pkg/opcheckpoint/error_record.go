@@ -39,6 +39,18 @@ func NewErrorRecord(operation, runID string, class ErrorClass, progress map[stri
 }
 
 func NewErrorRecordWithCause(operation, runID string, class ErrorClass, cause *ErrorCause, progress map[string]int64, at time.Time) (ErrorRecord, error) {
+	return newErrorRecord(operation, runID, class, cause, progress, at, true)
+}
+
+// NewErrorRecordWithoutResume builds an error record that carries no
+// resume_command. Use it when the run wrote no resumable checkpoint, or when
+// the operation has no resume verb. The at argument is the instant the fatal
+// error was detected.
+func NewErrorRecordWithoutResume(operation, runID string, class ErrorClass, cause *ErrorCause, progress map[string]int64, at time.Time) (ErrorRecord, error) {
+	return newErrorRecord(operation, runID, class, cause, progress, at, false)
+}
+
+func newErrorRecord(operation, runID string, class ErrorClass, cause *ErrorCause, progress map[string]int64, at time.Time, withResume bool) (ErrorRecord, error) {
 	operation = cleanSegment(operation)
 	runID = cleanSegment(runID)
 	if operation == "" {
@@ -50,9 +62,13 @@ func NewErrorRecordWithCause(operation, runID string, class ErrorClass, cause *E
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
-	resumeCommand, err := ResumeCommand(operation, runID)
-	if err != nil {
-		return ErrorRecord{}, err
+	resumeCommand := ""
+	if withResume {
+		cmd, err := ResumeCommand(operation, runID)
+		if err != nil {
+			return ErrorRecord{}, err
+		}
+		resumeCommand = cmd
 	}
 	return ErrorRecord{
 		Type: ErrorRecordType,

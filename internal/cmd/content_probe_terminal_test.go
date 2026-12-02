@@ -40,8 +40,8 @@ func TestProbeTerminalHandledEmptySetupAndDataOutcomes(t *testing.T) {
 	}{
 		{"empty", "", "", "completed", 0, 0, 1},
 		{"success", "s3://bucket/key", "value=valid", "completed", 0, 1, 3},
-		{"data", "s3://bucket/key", "missing", "completed_with_errors", 60, 1, 2},
-		{"invalid", "not-a-uri", "", "failed", 40, 0, 2},
+		{"data", "s3://bucket/key", "missing", "completed_with_errors", 60, 1, 3},
+		{"invalid", "not-a-uri", "", "failed", 40, 0, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			newContentProbeProvider = func(context.Context, *uri.ObjectURI, int) (contentProbeProvider, error) {
@@ -70,11 +70,9 @@ func TestProbeTerminalHandledEmptySetupAndDataOutcomes(t *testing.T) {
 			require.Equal(t, tc.termination, summary.Termination)
 			require.Equal(t, tc.exit, summary.ExitCode)
 			require.Equal(t, tc.processed, summary.Processed)
-			for _, line := range lines {
-				var rec output.Record
-				require.NoError(t, json.Unmarshal([]byte(line), &rec))
-				require.Equal(t, env.JobID, rec.JobID)
-			}
+			// Shared contract checks: one summary, consistent job ids, and one
+			// terminal operation error record before it on a non-zero exit.
+			terminalProbeSummary(t, buf.String())
 		})
 	}
 	contentProbeConfigPath = filepath.Join(t.TempDir(), "missing.yaml")
@@ -110,4 +108,35 @@ func TestProbeTerminalWriterLatchesBeforeConcurrentAndFinalWrites(t *testing.T) 
 	require.Equal(t, 1, dst.calls, "no late record after the first partial write")
 	require.Zero(t, w.snapshot().Emitted.Probe)
 	require.Zero(t, w.snapshot().Errors)
+}
+
+func TestProbeTerminalRecordUsesStdinInferredProvider(t *testing.T) {
+	oldStdin, oldConcurrency, oldBytes, oldConfig, oldEmit, oldRewrite := contentProbeStdin, contentProbeConcurrency, contentProbeBytes, contentProbeConfigPath, contentProbeEmit, contentProbeRewriteFrom
+	oldProvider := newContentProbeProvider
+	t.Cleanup(func() {
+		contentProbeStdin, contentProbeConcurrency, contentProbeBytes, contentProbeConfigPath, contentProbeEmit, contentProbeRewriteFrom = oldStdin, oldConcurrency, oldBytes, oldConfig, oldEmit, oldRewrite
+		newContentProbeProvider = oldProvider
+	})
+	contentProbeStdin, contentProbeConcurrency, contentProbeBytes, contentProbeEmit, contentProbeRewriteFrom = true, 1, 4096, "both", ""
+	contentProbeConfigPath = filepath.Join(t.TempDir(), "probe.yaml")
+	require.NoError(t, os.WriteFile(contentProbeConfigPath, []byte("extract:\n  - name: value\n    type: regex\n    pattern: 'value=([a-z]+)'\n    group: 1\n    required: true\n    on_missing: fail\n"), 0600))
+	newContentProbeProvider = func(context.Context, *uri.ObjectURI, int) (contentProbeProvider, error) {
+		return newRangeProbeProvider("key", []byte("missing")), nil
+	}
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	cmd.SetIn(strings.NewReader("gs://bucket/key\n"))
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	require.Error(t, runContentProbe(cmd, nil))
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	var sawTerminal bool
+	for _, line := range lines {
+		var env output.Record
+		require.NoError(t, json.Unmarshal([]byte(line), &env))
+		require.Equal(t, "gcs", env.Provider, "line %q", line)
+		sawTerminal = sawTerminal || env.Type == "gonimbus.operation.error.v1"
+	}
+	require.True(t, sawTerminal, "the run wrote a terminal operation error record")
 }

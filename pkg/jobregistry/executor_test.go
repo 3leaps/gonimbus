@@ -105,21 +105,22 @@ func TestStartIndexBuildBackgroundForwardsExactTypedInvocation(t *testing.T) {
 			e.newCommand = helperCommand(t, root, capture, 0)
 			rec, err := e.StartIndexBuildBackground(manifestPath, "nightly", BackgroundOptions{
 				Invocation: &IndexBuildInvocation{
-					SchemaVersion:     IndexBuildInvocationVersion,
-					RequestedFormat:   format,
-					EffectiveFormat:   format,
-					ConfigPath:        "/tmp/gonimbus-test-config.yaml",
-					Verbose:           true,
-					ReadOnly:          true,
-					DBPath:            map[string]string{"sqlite": "custom.db", "both": "custom.db"}[format],
-					Since:             "2026-07-01T00:00:00Z",
-					StorageProvider:   "generic_s3",
-					CloudProvider:     "other",
-					RegionKind:        "aws",
-					Region:            "us-east-1",
-					EndpointHost:      "objects.example.test",
-					ScopeWarnPrefixes: 12,
-					ScopeMaxPrefixes:  34,
+					SchemaVersion:       IndexBuildInvocationVersion,
+					RequestedFormat:     format,
+					EffectiveFormat:     format,
+					ConfigPath:          "/tmp/gonimbus-test-config.yaml",
+					Verbose:             true,
+					ReadOnly:            true,
+					NoCredentialRefresh: true,
+					DBPath:              map[string]string{"sqlite": "custom.db", "both": "custom.db"}[format],
+					Since:               "2026-07-01T00:00:00Z",
+					StorageProvider:     "generic_s3",
+					CloudProvider:       "other",
+					RegionKind:          "aws",
+					Region:              "us-east-1",
+					EndpointHost:        "objects.example.test",
+					ScopeWarnPrefixes:   12,
+					ScopeMaxPrefixes:    34,
 				},
 			})
 			require.NoError(t, err)
@@ -130,6 +131,7 @@ func TestStartIndexBuildBackgroundForwardsExactTypedInvocation(t *testing.T) {
 			requireFlagValue(t, args, "--config", "/tmp/gonimbus-test-config.yaml")
 			require.Contains(t, args, "--verbose")
 			require.Contains(t, args, "--readonly")
+			require.Contains(t, args, "--no-credential-refresh=true")
 			requireFlagValue(t, args, "--job", rec.Invocation.ManifestPath)
 			requireFlagValue(t, args, "--since", "2026-07-01T00:00:00Z")
 			requireFlagValue(t, args, "--endpoint-host", "objects.example.test")
@@ -509,4 +511,24 @@ func requireFlagValue(t *testing.T, args []string, flag, want string) {
 		}
 	}
 	t.Fatalf("flag %s not found in %v", flag, args)
+}
+
+func TestIndexBuildInvocationArgsPinCredentialRefreshPolicy(t *testing.T) {
+	// The policy is always explicit so an environment value the child
+	// inherits cannot turn the mode on or off.
+	for _, on := range []bool{true, false} {
+		args := indexBuildInvocationArgs(IndexBuildInvocation{NoCredentialRefresh: on, EffectiveFormat: "durable"}, "job")
+		want := fmt.Sprintf("--no-credential-refresh=%t", on)
+		require.Contains(t, args, want)
+		require.Less(t, indexOf(args, want), indexOf(args, "index"), "global flag precedes the subcommand")
+	}
+}
+
+func indexOf(args []string, want string) int {
+	for i, a := range args {
+		if a == want {
+			return i
+		}
+	}
+	return -1
 }

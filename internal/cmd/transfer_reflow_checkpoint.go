@@ -21,6 +21,7 @@ import (
 	"github.com/3leaps/gonimbus/pkg/output"
 	"github.com/3leaps/gonimbus/pkg/partition"
 	"github.com/3leaps/gonimbus/pkg/producer"
+	"github.com/3leaps/gonimbus/pkg/provider"
 	reflowpkg "github.com/3leaps/gonimbus/pkg/reflow"
 	"github.com/3leaps/gonimbus/pkg/reflowstate"
 )
@@ -550,11 +551,32 @@ func classifyTransferReflowRunErrorWithConfig(err error, _ transferReflowCheckpo
 }
 
 type reflowFatalRunError struct {
-	err   error
-	cause *opcheckpoint.ErrorCause
+	err        error
+	cause      *opcheckpoint.ErrorCause
+	detectedAt time.Time
 }
 
-const reflowOperationCauseDisposition = "aborted_resumable_checkpoint"
+const (
+	reflowOperationCauseDisposition          = "aborted_resumable_checkpoint"
+	reflowOperationCauseDispositionNoCheckpt = "aborted_no_checkpoint"
+)
+
+// reflowTerminalCause returns the cause as it should appear on the terminal
+// record: resumable only when a resumable checkpoint was actually written.
+func reflowTerminalCause(cause *opcheckpoint.ErrorCause, checkpointWritten bool) *opcheckpoint.ErrorCause {
+	if cause == nil {
+		return nil
+	}
+	out := *cause
+	if checkpointWritten {
+		out.Resumable = true
+		out.Disposition = reflowOperationCauseDisposition
+		return &out
+	}
+	out.Resumable = false
+	out.Disposition = reflowOperationCauseDispositionNoCheckpt
+	return &out
+}
 
 func reflowOperationErrorCause(err error, classification opcheckpoint.Classification) *opcheckpoint.ErrorCause {
 	if err == nil {
@@ -574,7 +596,7 @@ func reflowOperationErrorCause(err error, classification opcheckpoint.Classifica
 	return &opcheckpoint.ErrorCause{
 		Code:        code,
 		Reason:      reason,
-		Message:     reflowpkg.SanitizeOperationCauseMessage(err),
+		Message:     reflowOperationCauseMessage(err),
 		Resumable:   classification.Resumable,
 		Disposition: reflowOperationCauseDisposition,
 	}
@@ -604,4 +626,15 @@ func resolveReflowCheckpointPath(jobID string) (string, error) {
 	}
 	// Keep reflow artifacts near index artifacts for consistent ops tooling.
 	return filepath.Join(root, "reflow", "runs", jobID, "state.db"), nil
+}
+
+// reflowOperationCauseMessage renders the redacted cause message for an
+// operation error record. A provider error is rendered as provider, operation
+// and underlying failure, without its bucket or object key.
+func reflowOperationCauseMessage(err error) string {
+	var pe *provider.ProviderError
+	if errors.As(err, &pe) && pe.Err != nil {
+		return reflowpkg.SanitizeOperationCauseMessage(fmt.Errorf("%s %s: %w", pe.Provider, pe.Op, pe.Err))
+	}
+	return reflowpkg.SanitizeOperationCauseMessage(err)
 }

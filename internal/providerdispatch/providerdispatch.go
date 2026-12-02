@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync/atomic"
 
 	"github.com/3leaps/gonimbus/pkg/provider"
 	providerfile "github.com/3leaps/gonimbus/pkg/provider/file"
@@ -91,6 +92,22 @@ type Factories struct {
 	File func(providerfile.Config) (provider.Provider, error)
 }
 
+// s3NoCredentialRefresh is the process-wide credential refresh policy for S3
+// providers built here. Commands set it once from --no-credential-refresh or
+// GONIMBUS_NO_CREDENTIAL_REFRESH before constructing providers.
+var s3NoCredentialRefresh atomic.Bool
+
+// SetS3NoCredentialRefresh sets whether S3 providers refuse to refresh an
+// expired cached SSO token (see s3.Config.NoCredentialRefresh).
+func SetS3NoCredentialRefresh(on bool) {
+	s3NoCredentialRefresh.Store(on)
+}
+
+// S3NoCredentialRefresh reports the current S3 credential refresh policy.
+func S3NoCredentialRefresh() bool {
+	return s3NoCredentialRefresh.Load()
+}
+
 var factories = Factories{
 	S3: func(ctx context.Context, cfg s3.Config) (provider.Provider, error) {
 		return s3.New(ctx, cfg)
@@ -150,6 +167,7 @@ func NewSourceBinding(ctx context.Context, src *uri.ObjectURI, opts SourceOption
 			ForcePathStyle:      opts.S3.ForcePathStyle,
 			MaxIdleConnsPerHost: opts.S3.MaxIdleConnsPerHost,
 			MaxConnsPerHost:     opts.S3.MaxConnsPerHost,
+			NoCredentialRefresh: S3NoCredentialRefresh(),
 		})
 	case string(provider.ProviderGCS):
 		p, err = factories.GCS(ctx, gcs.Config{
@@ -218,6 +236,7 @@ func NewDestination(ctx context.Context, opts DestinationOptions) (provider.Prov
 			ForcePathStyle:      opts.S3.ForcePathStyle,
 			MaxIdleConnsPerHost: opts.S3.MaxIdleConnsPerHost,
 			MaxConnsPerHost:     opts.S3.MaxConnsPerHost,
+			NoCredentialRefresh: S3NoCredentialRefresh(),
 		})
 	case string(provider.ProviderGCS):
 		bucket := opts.GCSBucket

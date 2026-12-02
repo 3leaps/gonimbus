@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"cloud.google.com/go/auth"
 	"cloud.google.com/go/storage"
 	"golang.org/x/oauth2"
 	googleoauth "golang.org/x/oauth2/google"
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/3leaps/gonimbus/pkg/provider"
+	"github.com/3leaps/gonimbus/pkg/transfer"
 )
 
 // Provider implements read operations for Google Cloud Storage.
@@ -724,7 +726,17 @@ func wrapGCSError(op, bucket, key string, err error) error {
 		wrapped.Err = provider.ErrBucketNotFound
 		return wrapped
 	case isGCSCredentialRefreshFailure(err):
-		wrapped.Err = errors.Join(provider.ErrCredentialsRefreshFailed, err)
+		wrapped.Err = errors.Join(gcsCredentialFailureSentinel(err), err)
+		return wrapped
+	}
+	// A token endpoint answer keeps its HTTP status even when the error text
+	// carries only a structured OAuth error code.
+	switch status := gcsTokenEndpointStatus(err); {
+	case status == http.StatusTooManyRequests:
+		wrapped.Err = provider.ErrThrottled
+		return wrapped
+	case status == http.StatusRequestTimeout || status >= http.StatusInternalServerError:
+		wrapped.Err = provider.ErrProviderUnavailable
 		return wrapped
 	}
 
@@ -757,8 +769,8 @@ func wrapGCSError(op, bucket, key string, err error) error {
 
 	msg := strings.ToLower(err.Error())
 	switch {
-	case strings.Contains(msg, "credential") && (strings.Contains(msg, "refresh") || strings.Contains(msg, "token")):
-		wrapped.Err = errors.Join(provider.ErrCredentialsRefreshFailed, err)
+	case strings.Contains(msg, "credential") && (strings.Contains(msg, "refresh") || strings.Contains(msg, "token")) && !gcsTokenFetchNotRejected(err):
+		wrapped.Err = errors.Join(gcsCredentialFailureSentinel(err), err)
 	case strings.Contains(msg, "access denied") || strings.Contains(msg, "forbidden") || strings.Contains(msg, "permission") || strings.Contains(msg, " 403"):
 		wrapped.Err = provider.ErrAccessDenied
 	case strings.Contains(msg, "unauthorized") || strings.Contains(msg, " 401"):
@@ -778,6 +790,21 @@ func wrapGCSError(op, bucket, key string, err error) error {
 	return wrapped
 }
 
+// gcsCredentialFailureSentinel distinguishes an expired token that could not
+// be refreshed (no refresh token) from a refresh that was attempted and failed.
+func gcsCredentialFailureSentinel(err error) error {
+	switch {
+	case provider.IsCredentialsRefreshDisabled(err):
+		return provider.ErrCredentialsRefreshDisabled
+	case provider.IsCredentialsExpired(err):
+		return provider.ErrCredentialsExpired
+	case strings.Contains(strings.ToLower(err.Error()), "token expired and refresh token is not set"):
+		return provider.ErrCredentialsExpired
+	default:
+		return provider.ErrCredentialsRefreshFailed
+	}
+}
+
 func isGCSCredentialRefreshFailure(err error) bool {
 	if err == nil {
 		return false
@@ -785,14 +812,78 @@ func isGCSCredentialRefreshFailure(err error) bool {
 	if provider.IsCredentialsRefreshFailed(err) {
 		return true
 	}
+	if gcsTokenFetchNotRejected(err) {
+		return false
+	}
+	if gcsTokenEndpointRejected(err) {
+		return true
+	}
 	for err != nil {
 		msg := strings.ToLower(err.Error())
-		if strings.Contains(msg, "failed to refresh") && strings.Contains(msg, "credential") {
+		switch {
+		case strings.Contains(msg, "failed to refresh") && strings.Contains(msg, "credential"),
+			strings.Contains(msg, "token expired and refresh token is not set"):
 			return true
 		}
 		err = errors.Unwrap(err)
 	}
 	return false
+}
+
+// gcsTokenEndpointRejected reports a token endpoint that answered with a
+// client error, for example invalid_grant on a revoked or expired refresh
+// token. Such a rejection does not go away on retry.
+func gcsTokenEndpointRejected(err error) bool {
+	var authErr *auth.Error
+	if errors.As(err, &authErr) {
+		return isGCSTokenRejectionStatus(authErr.Response)
+	}
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) {
+		return isGCSTokenRejectionStatus(retrieveErr.Response)
+	}
+	return false
+}
+
+// gcsTokenFetchNotRejected reports a token fetch that failed without a
+// rejection: a transport failure, or a token endpoint answer that is a server
+// error, a timeout or throttling. Those keep their transient or unavailable
+// classification instead of becoming credential failures.
+func gcsTokenFetchNotRejected(err error) bool {
+	if transfer.IsTransientNetworkError(err) {
+		return true
+	}
+	var authErr *auth.Error
+	if errors.As(err, &authErr) {
+		return !isGCSTokenRejectionStatus(authErr.Response)
+	}
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) {
+		return !isGCSTokenRejectionStatus(retrieveErr.Response)
+	}
+	return false
+}
+
+// gcsTokenEndpointStatus returns the HTTP status of a token endpoint answer
+// carried by an auth library error, or 0 when there is none.
+func gcsTokenEndpointStatus(err error) int {
+	var authErr *auth.Error
+	if errors.As(err, &authErr) && authErr.Response != nil {
+		return authErr.Response.StatusCode
+	}
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &retrieveErr) && retrieveErr.Response != nil {
+		return retrieveErr.Response.StatusCode
+	}
+	return 0
+}
+
+func isGCSTokenRejectionStatus(resp *http.Response) bool {
+	if resp == nil {
+		return false
+	}
+	code := resp.StatusCode
+	return code >= 400 && code < 500 && code != http.StatusRequestTimeout && code != http.StatusTooManyRequests
 }
 
 func isGCSThrottleError(err *googleapi.Error) bool {

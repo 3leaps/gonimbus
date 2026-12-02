@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/3leaps/gonimbus/internal/providerdispatch"
 	"github.com/3leaps/gonimbus/pkg/jobregistry"
 )
 
@@ -197,4 +198,19 @@ identity:
 build:
   source: crawl
 `
+}
+
+func TestManagedIndexBuildCarriesNoCredentialRefreshPolicy(t *testing.T) {
+	reset := withIndexBuildExperimentalEngineTestState(t)
+	reset()
+	t.Cleanup(func() { providerdispatch.SetS3NoCredentialRefresh(false) })
+
+	providerdispatch.SetS3NoCredentialRefresh(true)
+	inv := currentIndexBuildInvocation()
+	require.True(t, inv.NoCredentialRefresh)
+	require.NoError(t, validateManagedIndexBuildFlags(inv))
+
+	// A child whose resolved policy differs from the parent's refuses to run.
+	providerdispatch.SetS3NoCredentialRefresh(false)
+	require.ErrorContains(t, validateManagedIndexBuildFlags(inv), "global option mismatch")
 }

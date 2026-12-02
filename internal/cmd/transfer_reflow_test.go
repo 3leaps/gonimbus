@@ -685,20 +685,23 @@ func TestTransferReflowCredentialRefreshFailureWritesOperationCheckpoint(t *test
 	require.Contains(t, stderr.String(), "Transfer reflow failed with resumable checkpoint")
 	require.Contains(t, stderr.String(), "status: failed-resumable")
 	require.Contains(t, stderr.String(), "error_class: credentials_refresh_failed")
-	require.Contains(t, stderr.String(), "cause_code: INTERNAL")
-	require.Contains(t, stderr.String(), "cause_reason: internal")
+	require.Contains(t, stderr.String(), "cause_code: CREDENTIALS_REFRESH_FAILED")
+	require.Contains(t, stderr.String(), "cause_reason: credentials_refresh_failed")
 	require.Contains(t, stderr.String(), "cause_resumable: true")
 	require.Contains(t, stderr.String(), "cause_disposition: aborted_resumable_checkpoint")
 	require.NotContains(t, stderr.String(), "Usage:")
 
 	record := requireRecord(t, stdout.String(), opcheckpoint.ErrorRecordType, "")
+	terminal := requireTerminalOperationError(t, stdout.String())
+	require.True(t, terminal.Data.Cause.Resumable)
+	require.NotEmpty(t, terminal.Data.ResumeCommand)
 	var opErr opcheckpoint.ErrorRecordData
 	require.NoError(t, json.Unmarshal(record.Data, &opErr))
 	require.Equal(t, operationTransferReflow, opErr.Operation)
 	require.Equal(t, opcheckpoint.ErrorClassCredentialsRefreshFailed, opErr.ErrorClass)
 	require.NotNil(t, opErr.Cause)
-	require.Equal(t, output.ErrCodeInternal, opErr.Cause.Code)
-	require.Equal(t, "internal", opErr.Cause.Reason)
+	require.Equal(t, output.ErrCodeCredentialsRefreshFailed, opErr.Cause.Code)
+	require.Equal(t, "credentials_refresh_failed", opErr.Cause.Reason)
 	require.Contains(t, opErr.Cause.Message, "failed to refresh cached credentials")
 	require.True(t, opErr.Cause.Resumable)
 	require.Equal(t, "aborted_resumable_checkpoint", opErr.Cause.Disposition)
@@ -841,7 +844,8 @@ func TestTransferReflowPerObjectErrorRedactsSensitiveProviderError(t *testing.T)
 		require.NotContains(t, text, "token@example.invalid")
 		require.NotContains(t, text, "AKIASECRET")
 	}
-	require.NotContains(t, stdout.String(), opcheckpoint.ErrorRecordType)
+	terminal := requireTerminalOperationError(t, stdout.String())
+	require.Equal(t, "completed_with_errors", terminal.Data.Cause.Disposition)
 
 	errData := requireErrorData(t, stdout.String())
 	require.Equal(t, output.ErrCodeInternal, errData.Code)
@@ -929,7 +933,9 @@ func TestTransferReflowCredentialRefreshWordingWithoutProfileIsNotResumable(t *t
 	err := cmd.Execute()
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "reflow completed with errors")
-	require.NotContains(t, stdout.String(), opcheckpoint.ErrorRecordType)
+	terminal := requireTerminalOperationError(t, stdout.String())
+	require.Equal(t, opcheckpoint.ErrorClassRuntimeFailure, terminal.Data.ErrorClass)
+	require.Equal(t, "completed_with_errors", terminal.Data.Cause.Disposition)
 }
 
 func TestTransferReflowLegacyCredentialRefreshTextWithProfileIsNotResumable(t *testing.T) {
@@ -960,7 +966,9 @@ func TestTransferReflowLegacyCredentialRefreshTextWithProfileIsNotResumable(t *t
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "reflow completed with errors")
 	require.NotContains(t, err.Error(), "reflow failed resumable")
-	require.NotContains(t, stdout.String(), opcheckpoint.ErrorRecordType)
+	terminal := requireTerminalOperationError(t, stdout.String())
+	require.Equal(t, opcheckpoint.ErrorClassRuntimeFailure, terminal.Data.ErrorClass)
+	require.Equal(t, "completed_with_errors", terminal.Data.Cause.Disposition)
 }
 
 func TestTransferReflowStdinCredentialRefreshFailureIsNotAdvertisedResumable(t *testing.T) {
@@ -992,7 +1000,23 @@ func TestTransferReflowStdinCredentialRefreshFailureIsNotAdvertisedResumable(t *
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "reflow failed")
 	require.NotContains(t, err.Error(), "reflow failed resumable")
-	require.NotContains(t, stdout.String(), opcheckpoint.ErrorRecordType)
+
+	// A stdin run cannot write a resumable checkpoint, but every fatal exit
+	// still ends with exactly one terminal operation error record.
+	require.Equal(t, 1, strings.Count(stdout.String(), opcheckpoint.ErrorRecordType))
+	lines := strings.Split(strings.TrimSpace(stdout.String()), "\n")
+	last := lines[len(lines)-1]
+	require.Contains(t, last, opcheckpoint.ErrorRecordType)
+	var rec opcheckpoint.ErrorRecord
+	require.NoError(t, json.Unmarshal([]byte(last), &rec))
+	require.Equal(t, operationTransferReflow, rec.Data.Operation)
+	require.Equal(t, opcheckpoint.ErrorClassCredentialsRefreshFailed, rec.Data.ErrorClass)
+	require.Empty(t, rec.Data.ResumeCommand)
+	require.NotNil(t, rec.Data.Cause)
+	require.False(t, rec.Data.Cause.Resumable)
+	require.Equal(t, "aborted_no_checkpoint", rec.Data.Cause.Disposition)
+	_, perr := time.Parse(time.RFC3339Nano, rec.TS)
+	require.NoError(t, perr)
 }
 
 type cancelingGetProvider struct {
@@ -2284,6 +2308,12 @@ func TestTransferReflowCommand_FileSourcePreflightRejectsSelfCopy(t *testing.T) 
 	require.Contains(t, err.Error(), "File source preflight failed")
 	require.NotContains(t, err.Error(), srcDir)
 	require.NotContains(t, err.Error(), destDir)
+	// The run header was already written, so the exit still ends with one
+	// terminal operation error record, without local paths.
+	terminal := requireTerminalOperationError(t, stdout.String())
+	require.Equal(t, "File source preflight failed", terminal.Data.Cause.Message)
+	require.Equal(t, "aborted_no_checkpoint", terminal.Data.Cause.Disposition)
+	require.NotContains(t, stdout.String()[strings.LastIndex(stdout.String(), opcheckpoint.ErrorRecordType):], srcDir)
 	preflight := requireRecord(t, stdout.String(), output.TypePreflight, "")
 	require.Contains(t, string(preflight.Data), `"capability":"destination.file.self_copy"`)
 	require.Contains(t, string(preflight.Data), `"allowed":false`)
@@ -2887,7 +2917,31 @@ func TestTransferReflowCommand_ProbeThrottleExhaustionFailsObjectNonResumable(t 
 	require.Zero(t, summary.Statuses["complete"])
 	errRecord := requireErrorData(t, stdout)
 	require.Equal(t, output.ErrCodeThrottled, errRecord.Code)
-	require.NotContains(t, stdout, opcheckpoint.ErrorRecordType)
+	terminal := requireTerminalOperationError(t, stdout)
+	require.Equal(t, opcheckpoint.ErrorClassRuntimeFailure, terminal.Data.ErrorClass)
+	require.Equal(t, output.ErrCodeThrottled, terminal.Data.Cause.Code)
+	require.Equal(t, "completed_with_errors", terminal.Data.Cause.Disposition)
+}
+
+// requireTerminalOperationError asserts that stdout carries exactly one
+// operation error record, that it is the last line, and that a non-resumable
+// terminal record has no resume command.
+func requireTerminalOperationError(t *testing.T, stdout string) opcheckpoint.ErrorRecord {
+	t.Helper()
+	require.Equal(t, 1, strings.Count(stdout, opcheckpoint.ErrorRecordType), "exactly one terminal operation error record")
+	lines := strings.Split(strings.TrimSpace(stdout), "\n")
+	last := lines[len(lines)-1]
+	var rec opcheckpoint.ErrorRecord
+	require.NoError(t, json.Unmarshal([]byte(last), &rec))
+	require.Equal(t, opcheckpoint.ErrorRecordType, rec.Type, "terminal record must be the last stdout line")
+	requireValidOperationErrorRecord(t, []byte(last))
+	require.NotNil(t, rec.Data.Cause)
+	if !rec.Data.Cause.Resumable {
+		require.Empty(t, rec.Data.ResumeCommand)
+	}
+	_, err := time.Parse(time.RFC3339Nano, rec.TS)
+	require.NoError(t, err)
+	return rec
 }
 
 func TestTransferReflowCommand_BodyCompareThrottleRetriesAndFindsDuplicate(t *testing.T) {

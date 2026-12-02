@@ -172,6 +172,44 @@ Re-authenticate before running long crawls:
 aws sso login --profile <your-profile>
 ```
 
+### Never Refreshing an SSO Token
+
+By default, when the cached SSO token from `aws sso login` has expired and can
+be refreshed, the AWS SDK refreshes it and rewrites the token cache file under
+`~/.aws/sso/cache/`. To forbid that, pass `--no-credential-refresh` or set
+`GONIMBUS_NO_CREDENTIAL_REFRESH=1`:
+
+```bash
+gonimbus --no-credential-refresh transfer reflow --stdin --dest s3://dest/prefix/ < records.jsonl
+```
+
+With the mode on:
+
+- A cached token that has not expired is used as usual, including in its last
+  minutes: S3 refreshes the token only once it has expired, with or without
+  the mode, so the refusal applies only after the expiry time in the cache.
+- Once the token has expired, S3 requests fail. Gonimbus does not contact the
+  token endpoint and does not modify the token cache. Run `aws sso login` and
+  retry. The code tells you whether the mode was what stopped the refresh:
+  - `CREDENTIALS_REFRESH_DISABLED` (reason `token_refresh_needed`): the cached
+    token could have been refreshed, and the mode refused.
+  - `CREDENTIALS_EXPIRED`: the cache holds no refresh token, so no refresh was
+    possible with or without the mode.
+
+  Both have error class `credentials_refresh_failed`.
+
+- The mode applies to S3 providers using SSO (IAM Identity Center) sessions
+  only. Static, assume-role, web identity, process, container and instance
+  credentials, and GCS credentials, are unaffected. Profiles created by
+  `aws login` (`login_session`) are not covered either: they still refresh
+  and rewrite their own login cache.
+
+`GONIMBUS_NO_CREDENTIAL_REFRESH` accepts `1` or `true` (on) and `0`, `false` or
+empty (off); any other value is rejected before the command runs (exit code
+`40`). The flag, when given, overrides the environment variable. A background
+`index build --background` job runs with the setting of the command that
+started it.
+
 ### Slow Credential Lookup
 
 If commands take 4+ seconds before failing with EC2 metadata errors, specify a profile or set credentials explicitly. This happens when no credentials are configured and the SDK waits for EC2 IMDS.
@@ -202,6 +240,12 @@ Gonimbus respects standard AWS environment variables:
 | `AWS_SECRET_ACCESS_KEY` | Static secret key                        |
 | `AWS_REGION`            | Default region                           |
 | `AWS_ENDPOINT_URL`      | Custom endpoint for S3-compatible stores |
+
+Gonimbus-specific:
+
+| Variable                         | Description                                                                                           |
+| -------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `GONIMBUS_NO_CREDENTIAL_REFRESH` | `1`/`true` to never refresh an expired cached SSO token (see [above](#never-refreshing-an-sso-token)) |
 
 ## See Also
 

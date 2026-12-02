@@ -530,7 +530,7 @@ derived:
 func TestContentProbeJSONLInputUsesSourceKeyForRewriteCapture(t *testing.T) {
 	line := `{"type":"gonimbus.index.object.v1","data":{"base_uri":"s3://bucket/source/","key":"source/RecordTypeAlpha20260218.xml","size_bytes":12}}`
 	tasks := make(chan probeTask, 1)
-	var invalidCount atomic.Int64
+	var invalidCount stampedCounter
 	var errorCount atomic.Int64
 	var buf bytes.Buffer
 	w := output.NewJSONLWriter(&buf, "test-job", string(provider.ProviderS3))
@@ -601,7 +601,7 @@ func TestContentProbeErrorRecordInputPassesThroughPreservingCode(t *testing.T) {
 	require.NoError(t, err)
 	line := `{"type":"` + output.TypeError + `","data":` + string(data) + `}`
 	tasks := make(chan probeTask, 1)
-	var invalidCount atomic.Int64
+	var invalidCount stampedCounter
 	var errorCount atomic.Int64
 	var buf bytes.Buffer
 	w := output.NewJSONLWriter(&buf, "test-job", string(provider.ProviderS3))
@@ -629,7 +629,7 @@ func TestContentProbeErrorRecordInputPassesThroughPreservingCode(t *testing.T) {
 func TestContentProbeUnsupportedJSONInputDoesNotCopyRawLine(t *testing.T) {
 	line := `{"type":"gonimbus.unknown.v1?X-Amz-Signature=SECRET-AWS","data":{"message":"dial tcp: lookup private-source.internal.test: no such host","source_uri":"https://storage.example.test/object?X-Goog-Signature=SECRET-GOOG"}}`
 	tasks := make(chan probeTask, 1)
-	var invalidCount atomic.Int64
+	var invalidCount stampedCounter
 	var errorCount atomic.Int64
 	var buf bytes.Buffer
 	w := output.NewJSONLWriter(&buf, "test-job", string(provider.ProviderS3))
@@ -656,7 +656,7 @@ func TestContentProbeUnsupportedJSONInputDoesNotCopyRawLine(t *testing.T) {
 func TestContentProbeMalformedErrorRecordInputIsInvalidInput(t *testing.T) {
 	line := `{"type":"` + output.TypeError + `","data":{"message":"dial tcp: lookup private-source.internal.test: no such host","details":{"source_uri":"https://storage.example.test/object?X-Amz-Signature=SECRET-AWS"}}}`
 	tasks := make(chan probeTask, 1)
-	var invalidCount atomic.Int64
+	var invalidCount stampedCounter
 	var errorCount atomic.Int64
 	var buf bytes.Buffer
 	w := output.NewJSONLWriter(&buf, "test-job", string(provider.ProviderS3))
@@ -680,7 +680,7 @@ func TestContentProbeMalformedErrorRecordInputIsInvalidInput(t *testing.T) {
 func TestContentProbeInvalidJSONInputDoesNotCopyRawLine(t *testing.T) {
 	line := `{"type":"gonimbus.index.object.v1","data":{"source_uri":"https://storage.example.test/object?X-Amz-Signature=SECRET-AWS"}`
 	tasks := make(chan probeTask, 1)
-	var invalidCount atomic.Int64
+	var invalidCount stampedCounter
 	var errorCount atomic.Int64
 	var buf bytes.Buffer
 	w := output.NewJSONLWriter(&buf, "test-job", string(provider.ProviderS3))
