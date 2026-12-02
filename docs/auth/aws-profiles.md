@@ -186,10 +186,16 @@ gonimbus --no-credential-refresh transfer reflow --stdin --dest s3://dest/prefix
 With the mode on:
 
 - A cached token that has not expired is used as usual.
-- Once the token has expired, S3 requests fail with code
-  `CREDENTIALS_REFRESH_DISABLED` (error class `credentials_refresh_failed`,
-  reason `token_refresh_needed`). Gonimbus does not contact the token endpoint
-  and does not modify the token cache. Run `aws sso login` and retry.
+- Once the token has expired, S3 requests fail. Gonimbus does not contact the
+  token endpoint and does not modify the token cache. Run `aws sso login` and
+  retry. The code tells you whether the mode was what stopped the refresh:
+  - `CREDENTIALS_REFRESH_DISABLED` (reason `token_refresh_needed`): the cached
+    token could have been refreshed, and the mode refused.
+  - `CREDENTIALS_EXPIRED`: the cache holds no refresh token, so no refresh was
+    possible with or without the mode.
+
+  Both have error class `credentials_refresh_failed`.
+
 - The mode applies to S3 providers using SSO (IAM Identity Center) sessions
   only. Static, assume-role, web identity, process, container and instance
   credentials, and GCS credentials, are unaffected.

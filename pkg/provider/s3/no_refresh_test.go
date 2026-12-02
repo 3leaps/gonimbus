@@ -139,6 +139,36 @@ func TestNoCredentialRefresh_ExpiredTokenFailsClosedWithoutTouchingCache(t *test
 	require.Equal(t, beforeInfo.ModTime(), afterInfo.ModTime(), "token cache mtime unchanged")
 }
 
+func TestNoCredentialRefresh_ExpiredTokenWithoutRefreshTokenIsExpired(t *testing.T) {
+	f := newSSOFixture(t, time.Now().Add(-time.Hour))
+	// A cache without refresh material cannot be refreshed in any mode, so the
+	// failure is reported as expired rather than as a refused refresh.
+	cached, err := json.Marshal(map[string]any{
+		"accessToken": "cached-access",
+		"expiresAt":   time.Now().Add(-time.Hour).UTC().Format(time.RFC3339),
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(f.tokenPath, cached, 0o600))
+	old := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(f.tokenPath, old, old))
+	beforeInfo, err := os.Stat(f.tokenPath)
+	require.NoError(t, err)
+
+	err = f.head(t, true)
+	require.Error(t, err)
+	require.True(t, provider.IsCredentialsExpired(err), "got %v", err)
+	require.False(t, provider.IsCredentialsRefreshDisabled(err))
+	require.Zero(t, f.oidcCalls.Load())
+	require.Zero(t, f.ssoCalls.Load())
+	require.Zero(t, f.s3Calls.Load())
+	after, err := os.ReadFile(f.tokenPath)
+	require.NoError(t, err)
+	require.Equal(t, cached, after)
+	afterInfo, err := os.Stat(f.tokenPath)
+	require.NoError(t, err)
+	require.Equal(t, beforeInfo.ModTime(), afterInfo.ModTime())
+}
+
 func TestNoCredentialRefresh_UnexpiredTokenStillWorks(t *testing.T) {
 	f := newSSOFixture(t, time.Now().Add(time.Hour))
 	require.NoError(t, f.head(t, true))
