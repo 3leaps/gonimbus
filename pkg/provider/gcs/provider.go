@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"cloud.google.com/go/auth"
 	"cloud.google.com/go/storage"
 	"golang.org/x/oauth2"
 	googleoauth "golang.org/x/oauth2/google"
@@ -800,9 +801,19 @@ func isGCSCredentialRefreshFailure(err error) bool {
 	if provider.IsCredentialsRefreshFailed(err) {
 		return true
 	}
+	// Token endpoint rejections from the auth libraries (for example
+	// invalid_grant on a revoked or expired refresh token).
+	var authErr *auth.Error
+	var retrieveErr *oauth2.RetrieveError
+	if errors.As(err, &authErr) || errors.As(err, &retrieveErr) {
+		return true
+	}
 	for err != nil {
 		msg := strings.ToLower(err.Error())
-		if strings.Contains(msg, "failed to refresh") && strings.Contains(msg, "credential") {
+		switch {
+		case strings.Contains(msg, "failed to refresh") && strings.Contains(msg, "credential"),
+			strings.Contains(msg, "token expired and refresh token is not set"),
+			strings.Contains(msg, "cannot fetch token"):
 			return true
 		}
 		err = errors.Unwrap(err)

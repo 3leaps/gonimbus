@@ -13,9 +13,11 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
+	"cloud.google.com/go/auth"
 	"cloud.google.com/go/storage"
 	"github.com/fsouza/fake-gcs-server/fakestorage"
 	"github.com/stretchr/testify/require"
@@ -704,4 +706,32 @@ func TestWrapGCSErrorExpiredIsNotGenericRefreshCode(t *testing.T) {
 	err = wrapGCSError("Head", "bucket", "key", errors.New("failed to refresh credential: oauth2: \"invalid_grant\""))
 	require.False(t, provider.IsCredentialsExpired(err))
 	require.True(t, provider.IsCredentialsRefreshFailed(err))
+}
+
+func TestWrapGCSErrorClassifiesAuthLibraryTokenErrors(t *testing.T) {
+	// Errors as the auth libraries produce them, wrapped by the HTTP client,
+	// with no "credential" wording.
+	viaTransport := func(err error) error {
+		return &url.Error{Op: "Get", URL: "https://storage.googleapis.com/storage/v1/b/bucket/o/key", Err: err}
+	}
+	badRequest := &http.Response{StatusCode: http.StatusBadRequest, Status: "400 Bad Request"}
+	for _, tc := range []struct {
+		name    string
+		err     error
+		expired bool
+	}{
+		{name: "auth expired without refresh token", err: viaTransport(errors.New("auth: token expired and refresh token is not set")), expired: true},
+		{name: "oauth2 expired without refresh token", err: viaTransport(errors.New("oauth2: token expired and refresh token is not set")), expired: true},
+		{name: "auth token endpoint rejection", err: viaTransport(fmt.Errorf("auth: cannot fetch token: %w", &auth.Error{Response: badRequest, Body: []byte(`{"error":"invalid_grant"}`)}))},
+		{name: "auth error value", err: viaTransport(&auth.Error{Response: badRequest, Body: []byte(`{"error":"invalid_grant"}`)})},
+		{name: "oauth2 token endpoint rejection", err: viaTransport(&oauth2.RetrieveError{Response: badRequest, Body: []byte(`{"error":"invalid_grant"}`), ErrorCode: "invalid_grant"})},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := wrapGCSError("Head", "bucket", "key", tc.err)
+			require.True(t, provider.IsCredentialsRefreshFailed(err), "got %v", err)
+			require.Equal(t, tc.expired, provider.IsCredentialsExpired(err))
+			require.False(t, provider.IsCredentialsRefreshDisabled(err))
+			require.False(t, provider.IsAccessDenied(err))
+		})
+	}
 }
