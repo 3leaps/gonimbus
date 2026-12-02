@@ -621,13 +621,13 @@ by this record.
 | `resume_command`    | Present if and only if `cause.resumable` is `true`                                                                               |
 | `progress`          | Counters such as `errors` and `invalid_inputs`                                                                                   |
 
-| `error_class`                | Meaning                                          | Can be resumable       |
-| ---------------------------- | ------------------------------------------------ | ---------------------- |
-| `auth_denied`                | Access was denied or credentials are invalid     | No                     |
-| `interrupted`                | The run was cancelled or hit a deadline          | Yes, with a checkpoint |
-| `credentials_refresh_failed` | Credentials could not be refreshed               | Yes, with a checkpoint |
-| `transient_retry_exhausted`  | Retries for a transient condition were exhausted | Yes, with a checkpoint |
-| `runtime_failure`            | Any other failure                                | No                     |
+| `error_class`                | Meaning                                      | Can be resumable       |
+| ---------------------------- | -------------------------------------------- | ---------------------- |
+| `auth_denied`                | Access was denied or credentials are invalid | No                     |
+| `interrupted`                | The run was cancelled or hit a deadline      | Yes, with a checkpoint |
+| `credentials_refresh_failed` | Credentials could not be refreshed           | Yes, with a checkpoint |
+| `transient_retry_exhausted`  | Reserved; not emitted in this release        | Yes, with a checkpoint |
+| `runtime_failure`            | Any other failure                            | No                     |
 
 | `cause.disposition`            | When                                                                                                                                               |
 | ------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -648,6 +648,12 @@ on message text:
 Both execution paths abort on the same failures. For example, a credential
 refresh failure while reading or copying one object ends the run on either path
 (`aborted_*`) instead of being recorded against every remaining object.
+
+Read `cause.disposition` before `error_class`. Only a record whose disposition
+is not `completed_with_errors` describes a run-fatal stop. With
+`completed_with_errors`, the run finished and `error_class` summarizes its
+per-object failures: one denied object in a large run makes the whole record
+`auth_denied`.
 
 When a run completes with per-object errors, `error_class` is the most severe
 class among them, in the fixed order `auth_denied`,

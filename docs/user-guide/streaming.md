@@ -401,7 +401,10 @@ Every non-zero probe exit also writes exactly one
 equal to the job ID) immediately before the summary, so the summary stays the
 final line. It carries the run-level `error_class` and a stable `cause.code`;
 see [Fatal-exit error record](reflow.md#fatal-exit-error-record) for the field
-and class tables. A successful probe writes none. Like `gonimbus.error.v1`, a
+and class tables. A successful probe writes none. Exits that happen before the
+probe runs or that cannot write output carry no record: flag and argument
+rejection, a failed write to stdout, hard termination, and crashes. Like
+`gonimbus.error.v1`, a
 `transfer reflow --stdin` consumer counts this record as an invalid input rather
 than skipping it, so a failed probe never looks like clean input downstream.
 
