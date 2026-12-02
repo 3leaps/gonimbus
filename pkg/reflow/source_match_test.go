@@ -323,17 +323,21 @@ func TestRequireSourceMatchSanitizesUnsafeSourceETagInRecordAndCheckpoint(t *tes
 	}
 
 	t.Run("adversarial repeated weak-tag prefix scales linearly", func(t *testing.T) {
-		// 262,144 repeated W/ prefixes (~512 KiB) must complete in linear time
-		// rather than triggering quadratic wrapper peeling.
+		// 262,144 repeated W/ prefixes (~512 KiB) are handled correctly.
 		repeatedSafe := strings.Repeat("W/", 262144) + "x"
-		start := time.Now()
 		require.Equal(t, repeatedSafe, SafeReceiptHandle(repeatedSafe))
-		require.Less(t, time.Since(start), 2*time.Second, "SafeReceiptHandle must scale linearly on repeated weak-tag prefixes")
-
 		repeatedUnsafe := strings.Repeat("W/", 262144) + `"Bearer linear-secret`
-		start = time.Now()
 		require.Empty(t, SafeReceiptHandle(repeatedUnsafe))
-		require.Less(t, time.Since(start), 2*time.Second, "SafeReceiptHandle must reject adversarial weak-tag bearer in linear time")
+
+		// Growth, not wall-clock time, shows linear scaling, so the check holds
+		// under the race detector and on a loaded machine. An eightfold input
+		// multiplies linear work by about 8 and quadratic wrapper peeling by
+		// about 64.
+		for _, suffix := range []string{"x", `"Bearer linear-secret`} {
+			small := fastestReceiptHandleRun(strings.Repeat("W/", 4096) + suffix)
+			large := fastestReceiptHandleRun(strings.Repeat("W/", 32768) + suffix)
+			require.Less(t, float64(large)/float64(small), 24.0, "SafeReceiptHandle must scale linearly on repeated weak-tag prefixes (suffix %q: %v -> %v)", suffix, small, large)
+		}
 	})
 }
 
@@ -1093,4 +1097,18 @@ func TestSourceVersionIDPinningEngine(t *testing.T) {
 		require.Equal(t, "replay_unverifiable", terminalRecord(t, sink.records, "bad-null.xml").Reason)
 		require.Equal(t, "replay_unverifiable", terminalRecord(t, sink.records, "bad-blank.xml").Reason)
 	})
+}
+
+// fastestReceiptHandleRun returns the fastest of several SafeReceiptHandle
+// runs on value, which filters out scheduling noise.
+func fastestReceiptHandleRun(value string) time.Duration {
+	best := time.Duration(1<<63 - 1)
+	for range 3 {
+		start := time.Now()
+		_ = SafeReceiptHandle(value)
+		if elapsed := time.Since(start); elapsed < best {
+			best = elapsed
+		}
+	}
+	return max(best, time.Microsecond)
 }
