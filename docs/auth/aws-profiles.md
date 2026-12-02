@@ -185,7 +185,9 @@ gonimbus --no-credential-refresh transfer reflow --stdin --dest s3://dest/prefix
 
 With the mode on:
 
-- A cached token that has not expired is used as usual.
+- A cached token that has not expired is used as usual, including in its last
+  minutes: S3 refreshes the token only once it has expired, with or without
+  the mode, so the refusal applies only after the expiry time in the cache.
 - Once the token has expired, S3 requests fail. Gonimbus does not contact the
   token endpoint and does not modify the token cache. Run `aws sso login` and
   retry. The code tells you whether the mode was what stopped the refresh:

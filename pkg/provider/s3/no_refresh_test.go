@@ -183,3 +183,28 @@ func TestNoCredentialRefresh_OffRefreshesExpiredToken(t *testing.T) {
 	require.Equal(t, int64(1), f.oidcCalls.Load(), "with the mode off the SDK refreshes as before")
 	require.Equal(t, int64(1), f.s3Calls.Load())
 }
+
+func TestNoCredentialRefresh_NearExpiryTokenIsUsedWithoutRefreshInBothModes(t *testing.T) {
+	// The S3 credential path refreshes a cached SSO token only once it has
+	// expired, so a token with minutes left is used as-is with the mode on or
+	// off, and the refusal applies only at expiry.
+	for _, noRefresh := range []bool{true, false} {
+		f := newSSOFixture(t, time.Now().Add(2*time.Minute))
+		before, err := os.ReadFile(f.tokenPath)
+		require.NoError(t, err)
+		beforeInfo, err := os.Stat(f.tokenPath)
+		require.NoError(t, err)
+
+		require.NoError(t, f.head(t, noRefresh), "noRefresh=%v", noRefresh)
+		require.Zero(t, f.oidcCalls.Load(), "noRefresh=%v: no token endpoint call", noRefresh)
+		require.Equal(t, int64(1), f.ssoCalls.Load())
+		require.Equal(t, int64(1), f.s3Calls.Load())
+
+		after, err := os.ReadFile(f.tokenPath)
+		require.NoError(t, err)
+		afterInfo, err := os.Stat(f.tokenPath)
+		require.NoError(t, err)
+		require.Equal(t, before, after)
+		require.Equal(t, beforeInfo.ModTime(), afterInfo.ModTime())
+	}
+}
