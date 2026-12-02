@@ -198,7 +198,8 @@ func runContentProbeWork(cmd *cobra.Command, args []string, ctx context.Context,
 	}
 	// Before workers or diagnostics start, retain the invocation ID while using
 	// the provider inferred from stdin, as the prior command did.
-	w.jsonl = output.NewJSONLWriter(cmd.OutOrStdout(), w.jobID, commandOutputProviderForInputs(inputs, string(provider.ProviderS3)))
+	w.provider = commandOutputProviderForInputs(inputs, string(provider.ProviderS3))
+	w.jsonl = output.NewJSONLWriter(cmd.OutOrStdout(), w.jobID, w.provider)
 	w.Writer = w.jsonl
 
 	invalidCount := &w.invalid

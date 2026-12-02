@@ -109,3 +109,34 @@ func TestProbeTerminalWriterLatchesBeforeConcurrentAndFinalWrites(t *testing.T) 
 	require.Zero(t, w.snapshot().Emitted.Probe)
 	require.Zero(t, w.snapshot().Errors)
 }
+
+func TestProbeTerminalRecordUsesStdinInferredProvider(t *testing.T) {
+	oldStdin, oldConcurrency, oldBytes, oldConfig, oldEmit, oldRewrite := contentProbeStdin, contentProbeConcurrency, contentProbeBytes, contentProbeConfigPath, contentProbeEmit, contentProbeRewriteFrom
+	oldProvider := newContentProbeProvider
+	t.Cleanup(func() {
+		contentProbeStdin, contentProbeConcurrency, contentProbeBytes, contentProbeConfigPath, contentProbeEmit, contentProbeRewriteFrom = oldStdin, oldConcurrency, oldBytes, oldConfig, oldEmit, oldRewrite
+		newContentProbeProvider = oldProvider
+	})
+	contentProbeStdin, contentProbeConcurrency, contentProbeBytes, contentProbeEmit, contentProbeRewriteFrom = true, 1, 4096, "both", ""
+	contentProbeConfigPath = filepath.Join(t.TempDir(), "probe.yaml")
+	require.NoError(t, os.WriteFile(contentProbeConfigPath, []byte("extract:\n  - name: value\n    type: regex\n    pattern: 'value=([a-z]+)'\n    group: 1\n    required: true\n    on_missing: fail\n"), 0600))
+	newContentProbeProvider = func(context.Context, *uri.ObjectURI, int) (contentProbeProvider, error) {
+		return newRangeProbeProvider("key", []byte("missing")), nil
+	}
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	cmd.SetIn(strings.NewReader("gs://bucket/key\n"))
+	var buf bytes.Buffer
+	cmd.SetOut(&buf)
+	require.Error(t, runContentProbe(cmd, nil))
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	var sawTerminal bool
+	for _, line := range lines {
+		var env output.Record
+		require.NoError(t, json.Unmarshal([]byte(line), &env))
+		require.Equal(t, "gcs", env.Provider, "line %q", line)
+		sawTerminal = sawTerminal || env.Type == "gonimbus.operation.error.v1"
+	}
+	require.True(t, sawTerminal, "the run wrote a terminal operation error record")
+}

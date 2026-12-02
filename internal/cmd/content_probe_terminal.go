@@ -24,8 +24,11 @@ import (
 // After any failed write no worker or finalizer may append another record.
 type probeTerminalWriter struct {
 	output.Writer
-	jsonl      *output.JSONLWriter
-	jobID      string
+	jsonl *output.JSONLWriter
+	jobID string
+	// provider labels output lines; work setup replaces it with the
+	// provider inferred from --stdin inputs, together with jsonl.
+	provider   string
 	mu         sync.Mutex
 	failure    error
 	cancel     context.CancelFunc
@@ -218,6 +221,7 @@ func runContentProbe(cmd *cobra.Command, args []string) error {
 	outputProvider := commandOutputProviderForInputs(args, "s3")
 	w := newProbeTerminalWriter(output.NewJSONLWriter(cmd.OutOrStdout(), jobID, outputProvider), cancel)
 	w.jobID = jobID
+	w.provider = outputProvider
 	defer func() { _ = w.Close() }()
 	stopInterruptClock := context.AfterFunc(caller, func() {
 		w.interruptedAt.CompareAndSwap(0, time.Now().UTC().UnixNano())
@@ -276,7 +280,7 @@ func runContentProbe(cmd *cobra.Command, args []string) error {
 		}
 		rec, recErr := contentProbeTerminalRecord(w, s, recSetupErr, callerErr)
 		if recErr == nil {
-			recErr = writeContentProbeTerminalRecord(cmd.OutOrStdout(), rec, outputProvider)
+			recErr = writeContentProbeTerminalRecord(cmd.OutOrStdout(), rec, w.provider)
 		}
 		if recErr != nil {
 			return probeExit(foundry.ExitFailure, "content probe output failed", recErr)
