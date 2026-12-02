@@ -25,6 +25,7 @@ changes.
 - `reflow.FailureDetectedAt` reports when a run-terminating failure returned by `Runner.Run` was first detected. `pkg/reflow` error codes gain `ErrCodeCredentialsExpired`, `ErrCodeCredentialsRefreshFailed` and `ErrCodeCredentialsRefreshDisabled`.
 - Distinct, stable credential failure codes `CREDENTIALS_EXPIRED`, `CREDENTIALS_REFRESH_FAILED` and `CREDENTIALS_REFRESH_DISABLED` (error class `credentials_refresh_failed`) in `gonimbus.error.v1` records, `cause.code` of `gonimbus.operation.error.v1`, and the content probe summary `errors_by_code`. Provider sentinels `provider.ErrCredentialsExpired` and `provider.ErrCredentialsRefreshDisabled` (both match `provider.ErrCredentialsRefreshFailed` under `errors.Is`). The S3 provider maps server-side `ExpiredToken`, `ExpiredTokenException` and `TokenRefreshRequired` responses to `ErrCredentialsExpired`.
 - `content-probe-summary.v1` schema: `errors_by_code` accepts the three credential codes, which are run-fatal (never counted under `completed_with_errors`). Keys are only present when non-zero, so runs without credential failures still validate against older copies of the schema.
+- `--no-credential-refresh` global flag and `GONIMBUS_NO_CREDENTIAL_REFRESH` environment variable: S3 providers never refresh an expired cached AWS SSO token. An unexpired token works as before; once it expires, requests fail with `CREDENTIALS_REFRESH_DISABLED` without contacting the token endpoint or rewriting the token cache. Off by default. The variable accepts `1`/`true`/`0`/`false`/empty and rejects any other value with exit code `40`; the flag overrides it. Applies to SSO sessions only, and `gonimbus doctor` honors it.
 
 ### Changed
 
@@ -44,7 +45,7 @@ changes.
 
 ### Library API
 
-- Additive, Stable: `provider.ErrCredentialsExpired` and `provider.ErrCredentialsRefreshDisabled` (both match `provider.ErrCredentialsRefreshFailed` under `errors.Is`), with `provider.IsCredentialsExpired` and `provider.IsCredentialsRefreshDisabled`. `pkg/provider/s3` returns errors matching `provider.ErrCredentialsExpired` for expired credentials and server-side `ExpiredToken`, `ExpiredTokenException` and `TokenRefreshRequired` responses. No breaking changes to the Stable embedded library API.
+- Additive, Stable: `s3.Config.NoCredentialRefresh` and `s3.NoCredentialRefreshLoadOption` (refuse to refresh an expired cached SSO token; the refusal matches `provider.ErrCredentialsRefreshDisabled`). `provider.ErrCredentialsExpired` and `provider.ErrCredentialsRefreshDisabled` (both match `provider.ErrCredentialsRefreshFailed` under `errors.Is`), with `provider.IsCredentialsExpired` and `provider.IsCredentialsRefreshDisabled`. `pkg/provider/s3` returns errors matching `provider.ErrCredentialsExpired` for expired credentials and server-side `ExpiredToken`, `ExpiredTokenException` and `TokenRefreshRequired` responses. No breaking changes to the Stable embedded library API.
 - Additive, Experimental: `opcheckpoint.NewErrorRecordWithoutResume`; `output.ErrCodeCredentialsExpired`, `output.ErrCodeCredentialsRefreshFailed` and `output.ErrCodeCredentialsRefreshDisabled`; `reflow.FailureDetectedAt` and `reflow.ErrCodeCredentialsExpired`, `reflow.ErrCodeCredentialsRefreshFailed` and `reflow.ErrCodeCredentialsRefreshDisabled`.
 
 ## [0.5.1] - 2026-11-20

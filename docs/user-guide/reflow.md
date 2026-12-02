@@ -642,7 +642,7 @@ on message text:
 | ------------------------------ | ---------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `CREDENTIALS_EXPIRED`          | `credentials_refresh_failed` | Credentials or a cached sign-in token had expired and no refresh was possible                             |
 | `CREDENTIALS_REFRESH_FAILED`   | `credentials_refresh_failed` | A credential refresh was attempted and failed                                                             |
-| `CREDENTIALS_REFRESH_DISABLED` | `credentials_refresh_failed` | A refresh was needed but refreshing was disabled for the run (`cause.reason` `token_refresh_needed`)      |
+| `CREDENTIALS_REFRESH_DISABLED` | `credentials_refresh_failed` | A refresh was needed but `--no-credential-refresh` disabled it (`cause.reason` `token_refresh_needed`)    |
 | `ACCESS_DENIED`                | `auth_denied`                | Access was denied (`cause.reason` `access_denied`) or the credentials are invalid (`invalid_credentials`) |
 
 Both execution paths abort on the same failures. For example, a credential

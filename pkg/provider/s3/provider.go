@@ -128,6 +128,9 @@ func loadAWSConfig(ctx context.Context, cfg Config) (aws.Config, error) {
 	if httpClient := transportTunedHTTPClient(cfg); httpClient != nil {
 		opts = append(opts, config.WithHTTPClient(httpClient))
 	}
+	if cfg.NoCredentialRefresh {
+		opts = append(opts, NoCredentialRefreshLoadOption())
+	}
 
 	awsCfg, err := config.LoadDefaultConfig(ctx, opts...)
 	if err != nil {

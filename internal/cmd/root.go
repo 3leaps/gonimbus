@@ -17,6 +17,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/3leaps/gonimbus/internal/observability"
+	"github.com/3leaps/gonimbus/internal/providerdispatch"
 )
 
 var (
@@ -99,6 +100,11 @@ var rootCmd = &cobra.Command{
 			return err
 		}
 		cmd.SilenceUsage = true
+		noRefresh, err := resolveNoCredentialRefresh(cmd)
+		if err != nil {
+			return exitError(foundry.ExitInvalidArgument, "Invalid credential refresh setting", err)
+		}
+		providerdispatch.SetS3NoCredentialRefresh(noRefresh)
 		return nil
 	},
 }
@@ -117,6 +123,7 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file (default is $XDG_CONFIG_HOME/gonimbus/config.yaml)")
 	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "verbose output (sets log level to debug)")
 	rootCmd.PersistentFlags().BoolVar(&readOnly, "readonly", false, "Disable provider-side mutations (blocks transfers and write-probe preflight)")
+	rootCmd.PersistentFlags().Bool(noCredentialRefreshFlag, false, "Never refresh an expired cached AWS SSO token; fail with CREDENTIALS_REFRESH_DISABLED instead (env "+noCredentialRefreshEnv+")")
 
 	// Bind flags to viper
 	_ = viper.BindPFlag("verbose", rootCmd.PersistentFlags().Lookup("verbose"))

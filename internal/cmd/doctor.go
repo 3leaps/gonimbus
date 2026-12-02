@@ -397,6 +397,9 @@ func (o *doctorS3Options) awsConfigOptions() []func(*config.LoadOptions) error {
 	if o.Profile != "" {
 		opts = append(opts, config.WithSharedConfigProfile(o.Profile))
 	}
+	if providerdispatch.S3NoCredentialRefresh() {
+		opts = append(opts, providers3.NoCredentialRefreshLoadOption())
+	}
 	return opts
 }
 
@@ -413,12 +416,13 @@ func (o *doctorS3Options) effectiveEndpoint() string {
 func (o *doctorS3Options) providerConfig(bucket string, effectiveRegion string) providers3.Config {
 	endpoint := o.effectiveEndpoint()
 	cfg := providers3.Config{
-		Bucket:         bucket,
-		Region:         effectiveRegion,
-		Endpoint:       endpoint,
-		Profile:        o.Profile,
-		ForcePathStyle: endpoint != "",
-		MaxKeys:        1,
+		Bucket:              bucket,
+		Region:              effectiveRegion,
+		Endpoint:            endpoint,
+		Profile:             o.Profile,
+		ForcePathStyle:      endpoint != "",
+		MaxKeys:             1,
+		NoCredentialRefresh: providerdispatch.S3NoCredentialRefresh(),
 	}
 	return cfg
 }

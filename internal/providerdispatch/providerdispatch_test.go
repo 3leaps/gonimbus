@@ -326,3 +326,28 @@ func TestRequireCapabilityFailsClosedWithCommandProviderAndCapability(t *testing
 	require.NoError(t, err)
 	require.NotNil(t, putter)
 }
+
+func TestS3NoCredentialRefreshPolicyReachesProviderConfig(t *testing.T) {
+	var got []s3.Config
+	restore := UseFactoriesForTest(Factories{S3: func(_ context.Context, cfg s3.Config) (provider.Provider, error) {
+		got = append(got, cfg)
+		return dispatchTestProvider{}, nil
+	}})
+	t.Cleanup(restore)
+	t.Cleanup(func() { SetS3NoCredentialRefresh(false) })
+
+	src, err := uri.ParseURI("s3://source-bucket/key")
+	require.NoError(t, err)
+	for _, on := range []bool{false, true} {
+		SetS3NoCredentialRefresh(on)
+		_, err = NewSourceBinding(context.Background(), src, SourceOptions{Command: "test"})
+		require.NoError(t, err)
+		_, err = NewDestination(context.Background(), DestinationOptions{Command: "test", Provider: "s3", S3Bucket: "dest-bucket"})
+		require.NoError(t, err)
+	}
+	require.Len(t, got, 4)
+	require.False(t, got[0].NoCredentialRefresh)
+	require.False(t, got[1].NoCredentialRefresh)
+	require.True(t, got[2].NoCredentialRefresh)
+	require.True(t, got[3].NoCredentialRefresh)
+}
