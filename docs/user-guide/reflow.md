@@ -587,8 +587,9 @@ report a `gonimbus.error.v1` record or an error message and an exit code only.
 
 The record is the contract for classifying a failed run. Classify on
 `data.error_class` and `data.cause.code`. `data.cause.message` and stderr text
-are informational and may change; do not parse them. Exit codes are unchanged
-by this record.
+are informational and may change; do not parse them. The process exit status
+is the code the failure reports (for example `32` for a provider failure, `40`
+for a rejected input, `130` when the run was cancelled).
 
 ```json
 {

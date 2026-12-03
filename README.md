@@ -308,6 +308,17 @@ gonimbus version               # Version info (--json [--extended] for machine o
 # gonimbus --readonly <command>
 ```
 
+### Exit status
+
+A failed command exits with the code its error reports, for example
+`40` (`EXIT_INVALID_ARGUMENT`) for a rejected argument, environment value or
+`--readonly` refusal, `32` (`EXIT_EXTERNAL_SERVICE_UNAVAILABLE`) for a provider
+failure, `51` (`EXIT_FILE_NOT_FOUND`) for a missing file, and `130` for a
+cancelled `transfer reflow`. stderr ends with an `Exit Code:` line naming it.
+Errors without a specific code, including flag parsing errors and unknown
+commands, exit `1`. `content probe` documents its own codes; see
+[Probe termination and process result](docs/user-guide/streaming.md#probe-termination-and-process-result).
+
 ## Configuration
 
 Gonimbus uses three-layer configuration via [gofulmen](https://github.com/fulmenhq/gofulmen):
