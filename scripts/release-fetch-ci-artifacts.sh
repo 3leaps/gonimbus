@@ -111,7 +111,12 @@ work="$(mktemp -d)"
 trap 'rm -f "$anchor"; rm -rf "$work"' EXIT
 release_gh api "repos/3leaps/gonimbus/actions/artifacts/$artifact_id/zip" > "$work/artifact.zip" ||
     die "could not download artifact $artifact_id"
-actual="sha256:$(python3 -I -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$work/artifact.zip")"
+actual="sha256:$(python3 -I -c 'import hashlib,sys
+h=hashlib.sha256()
+with open(sys.argv[1],"rb") as f:
+    for block in iter(lambda: f.read(1<<20), b""):
+        h.update(block)
+print(h.hexdigest())' "$work/artifact.zip")"
 [[ "$actual" == "$artifact_digest" ]] || die "artifact $artifact_id bytes do not match its recorded digest"
 after="$(snapshot)" || exit 1
 read -r after_id after_digest <<< "$after"

@@ -50,7 +50,7 @@ gonimbus version
 **Exact-version / verified binary install (`sfetch` or GitHub Releases):**
 
 ```bash
-sfetch --repo 3leaps/gonimbus --tag v0.5.1 --dest-dir ~/.local/bin
+sfetch --repo 3leaps/gonimbus --tag v0.5.2 --dest-dir ~/.local/bin
 ```
 
 Prebuilt standalone executables for `darwin-arm64`, `linux-amd64`, `linux-arm64`, `windows-amd64`, and `windows-arm64` are attached to each immutable [GitHub release](https://github.com/3leaps/gonimbus/releases), alongside `SHA256SUMS` and `SHA512SUMS` manifests, detached minisign (`.minisig`) and OpenPGP (`.asc`) signatures, the tagged public verification keys (`gonimbus-minisign.pub`, `gonimbus-release-signing-key.asc`), and Decernor fingerprint anchors (`expected-fingerprints.txt`, `expected-fingerprints.ndjson`). See [docs/security/README.md](docs/security/README.md) to verify the signed tag, release assets, and published registries.
@@ -180,7 +180,12 @@ Terminal reflow records can carry what the destination acknowledged for each
 write, `transfer reflow --require-source-match` (and optional input
 `source_version_id`) bind source reads to the admitted ETag or native object
 version before writing destination bytes, and `content probe` ends with a
-summary record and exits 60 for a completed run with object data errors; see
+summary record and exits 60 for a completed run with object data errors. A
+failed reflow or probe run ends with one `gonimbus.operation.error.v1` record
+that classifies the failure, and `--no-credential-refresh` keeps an expired
+AWS SSO token from being refreshed; see
+[Fatal-exit error record](docs/user-guide/reflow.md#fatal-exit-error-record),
+[Never Refreshing an SSO Token](docs/auth/aws-profiles.md#never-refreshing-an-sso-token),
 [Source-Read Binding](docs/user-guide/transfer.md#source-read-binding---require-source-match),
 [Terminal write receipts](docs/user-guide/reflow.md#terminal-write-receipts),
 and
@@ -209,6 +214,7 @@ flag > env > config > default). See
 [Durable Index Format](docs/user-guide/durable-index.md),
 [Reuse a finished inventory](docs/user-guide/durable-index.md#reuse-a-finished-inventory-do-not-list-the-bucket-again),
 [Version-gated downstream inventory](docs/user-guide/durable-index.md#version-gated-downstream-inventory),
+[v0.5.2 release notes](docs/releases/v0.5.2.md),
 [v0.5.1 release notes](docs/releases/v0.5.1.md),
 [v0.5.0 release notes](docs/releases/v0.5.0.md),
 [v0.4.7 release notes](docs/releases/v0.4.7.md),
@@ -301,6 +307,17 @@ gonimbus version               # Version info (--json [--extended] for machine o
 # Safety latch: hard-disable provider-side mutations
 # gonimbus --readonly <command>
 ```
+
+### Exit status
+
+A failed command exits with the code its error reports, for example
+`40` (`EXIT_INVALID_ARGUMENT`) for a rejected argument, environment value or
+`--readonly` refusal, `32` (`EXIT_EXTERNAL_SERVICE_UNAVAILABLE`) for a provider
+failure, `51` (`EXIT_FILE_NOT_FOUND`) for a missing file, and `130` for a
+cancelled `transfer reflow`. stderr ends with an `Exit Code:` line naming it.
+Errors without a specific code, including flag parsing errors and unknown
+commands, exit `1`. `content probe` documents its own codes; see
+[Probe termination and process result](docs/user-guide/streaming.md#probe-termination-and-process-result).
 
 ## Configuration
 

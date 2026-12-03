@@ -575,7 +575,7 @@ summary fields and does not print command help.
 ### Fatal-exit error record
 
 Once the run header record (`gonimbus.reflow.run.v1`) has been written, every
-non-zero exit of `transfer reflow` ends with exactly one
+handled failure of `transfer reflow` ends with exactly one
 `gonimbus.operation.error.v1` record. It is the last line on stdout. This holds
 on both execution paths (`engine` and `cli-pool`). A successful run emits none,
 and a `--dry-run` never emits one. A failure to connect to the source or
@@ -584,11 +584,14 @@ happens before the run header (for example credentials that expired before the
 run started). Other failures before the run header (flag and configuration
 errors, read-only refusals, unsupported input format, checkpoint open failures)
 report a `gonimbus.error.v1` record or an error message and an exit code only.
+A failed write to stdout, hard termination or a crash may leave no complete
+record, so check the process exit status as well.
 
 The record is the contract for classifying a failed run. Classify on
 `data.error_class` and `data.cause.code`. `data.cause.message` and stderr text
-are informational and may change; do not parse them. Exit codes are unchanged
-by this record.
+are informational and may change; do not parse them. The process exit status
+is the code the failure reports (for example `32` for a provider failure, `40`
+for a rejected input, `130` when the run was cancelled).
 
 ```json
 {

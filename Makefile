@@ -14,6 +14,11 @@ VERSION := $(shell cat VERSION 2>/dev/null || echo "dev")
 COMMIT := $(shell git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 BUILD_DATE := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 LDFLAGS := -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.buildDate=$(BUILD_DATE)
+# Release builds omit the symbol table and DWARF debug data. The function and
+# line table stays, so stack traces and profiles keep names and line numbers.
+RELEASE_LDFLAGS := -s -w $(LDFLAGS)
+# Release builds record module paths instead of build-host file paths.
+RELEASE_GOFLAGS := -trimpath
 
 # Go related variables
 GOCMD := go
@@ -230,11 +235,11 @@ release-clean: ## Reset dist/release and dist/published staging to avoid stale a
 release-build: sync-embedded-identity release-clean ## Build release artifacts into dist/release
 	@echo "→ Building release artifacts for $(BINARY_NAME) v$(VERSION)..."
 	@mkdir -p "$(DIST_RELEASE)"
-	@CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -o "$(DIST_RELEASE)/$(BINARY_NAME)-linux-amd64" ./cmd/$(BINARY_NAME)
-	@CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -o "$(DIST_RELEASE)/$(BINARY_NAME)-linux-arm64" ./cmd/$(BINARY_NAME)
-	@CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -o "$(DIST_RELEASE)/$(BINARY_NAME)-darwin-arm64" ./cmd/$(BINARY_NAME)
-	@CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="$(LDFLAGS)" -o "$(DIST_RELEASE)/$(BINARY_NAME)-windows-amd64.exe" ./cmd/$(BINARY_NAME)
-	@CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags="$(LDFLAGS)" -o "$(DIST_RELEASE)/$(BINARY_NAME)-windows-arm64.exe" ./cmd/$(BINARY_NAME)
+	@CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build $(RELEASE_GOFLAGS) -ldflags="$(RELEASE_LDFLAGS)" -o "$(DIST_RELEASE)/$(BINARY_NAME)-linux-amd64" ./cmd/$(BINARY_NAME)
+	@CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build $(RELEASE_GOFLAGS) -ldflags="$(RELEASE_LDFLAGS)" -o "$(DIST_RELEASE)/$(BINARY_NAME)-linux-arm64" ./cmd/$(BINARY_NAME)
+	@CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build $(RELEASE_GOFLAGS) -ldflags="$(RELEASE_LDFLAGS)" -o "$(DIST_RELEASE)/$(BINARY_NAME)-darwin-arm64" ./cmd/$(BINARY_NAME)
+	@CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build $(RELEASE_GOFLAGS) -ldflags="$(RELEASE_LDFLAGS)" -o "$(DIST_RELEASE)/$(BINARY_NAME)-windows-amd64.exe" ./cmd/$(BINARY_NAME)
+	@CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build $(RELEASE_GOFLAGS) -ldflags="$(RELEASE_LDFLAGS)" -o "$(DIST_RELEASE)/$(BINARY_NAME)-windows-arm64.exe" ./cmd/$(BINARY_NAME)
 	@$(MAKE) release-checksums
 	@echo "✅ Release build complete"
 

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/fulmenhq/gofulmen/appidentity"
+	"github.com/fulmenhq/gofulmen/foundry"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
@@ -624,6 +625,9 @@ func TestTransferReflowCancelledPositionalRunWritesOperationCheckpoint(t *testin
 	err := cmd.Execute()
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "reflow cancelled")
+	code, ok := CommandExitCode(err)
+	require.True(t, ok)
+	require.Equal(t, foundry.ExitSignalInt, code, "a cancelled reflow exits 130")
 
 	record := requireRecord(t, stdout.String(), opcheckpoint.ErrorRecordType, "")
 	var opErr opcheckpoint.ErrorRecordData

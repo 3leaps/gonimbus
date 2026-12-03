@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "gonimbus/v1.0.0/operation-error.v1",
   "title": "Gonimbus Operation Error Record",
-  "description": "Terminal gonimbus.operation.error.v1 record. Once a run exists, every non-zero exit of a supported operation emits exactly one of these records; a successful run or a dry run emits none. Callers classify the failure on data.error_class and data.cause.code only; cause.message and stderr text are informational and are not a contract.",
+  "description": "Terminal gonimbus.operation.error.v1 record. Once a run exists, every handled failure of a supported operation emits exactly one of these records while stdout is writable; a successful run or a dry run emits none. Callers classify the failure on data.error_class and data.cause.code only; cause.message and stderr text are informational and are not a contract.",
   "type": "object",
   "additionalProperties": false,
   "required": [
