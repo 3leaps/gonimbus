@@ -396,14 +396,14 @@ execution through drain. Zero counters and empty histograms remain present.
 | `failed`                | Cause-specific failure; provider failures remain 32, invalid inputs remain 40 |
 | `aborted`               | Nonzero cancellation result                                                   |
 
-Every non-zero probe exit also writes exactly one
+Every handled non-zero probe exit also writes exactly one
 `gonimbus.operation.error.v1` record (operation `content-probe`, `data.run_id`
 equal to the job ID) immediately before the summary, so the summary stays the
 final line. It carries the run-level `error_class` and a stable `cause.code`;
 see [Fatal-exit error record](reflow.md#fatal-exit-error-record) for the field
-and class tables. A successful probe writes none. Exits that happen before the
-probe runs or that cannot write output carry no record: flag and argument
-rejection, a failed write to stdout, hard termination, and crashes. Like
+and class tables. A successful probe writes none. Flag and argument
+rejection happens before the probe runs and writes no record. A failed write to
+stdout, hard termination or a crash may leave no complete record or summary. Like
 `gonimbus.error.v1`, a
 `transfer reflow --stdin` consumer counts this record as an invalid input rather
 than skipping it, so a failed probe never looks like clean input downstream.

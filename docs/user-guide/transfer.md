@@ -1049,7 +1049,7 @@ gonimbus transfer reflow 's3://source/' \
   --resume
 ```
 
-Every non-zero exit of a started reflow run ends with one redacted
+Every handled failure of a started reflow run ends with one redacted
 `gonimbus.operation.error.v1` record on stdout; see
 [Fatal-exit error record](reflow.md#fatal-exit-error-record) for the contract.
 For resumable fatal interruptions, Gonimbus also writes an operation checkpoint,
