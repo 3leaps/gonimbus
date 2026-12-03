@@ -37,8 +37,12 @@ func main() {
 			cmd.ExitWithCodeStderr(code, "Content probe failed", err)
 			return
 		}
-		// Command execution failed - delegate to exit helper
-		// Individual commands may have already logged specific errors
-		cmd.ExitWithCodeStderr(foundry.ExitFailure, "Command execution failed", err)
+		// Command execution failed: exit with the code the command attached,
+		// or a generic failure when it attached none.
+		code, ok := cmd.CommandExitCode(err)
+		if !ok {
+			code = foundry.ExitFailure
+		}
+		cmd.ExitWithCodeStderr(code, "Command execution failed", err)
 	}
 }

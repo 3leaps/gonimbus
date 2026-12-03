@@ -555,8 +555,3 @@ func createWriter(m *manifest.Manifest, jobID string) (output.Writer, func(), er
 	}
 	return w, cleanup, nil
 }
-
-// exitError creates an error that will cause the CLI to exit with the given code.
-func exitError(code int, message string, err error) error {
-	return fmt.Errorf("%s: %w (exit code %d)", message, err, code)
-}
