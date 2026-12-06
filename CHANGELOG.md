@@ -15,6 +15,10 @@ changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- `content probe` `until_resolved` now parses incrementally in time linear in bytes read instead of re-parsing the accumulated buffer on every chunk (no output change for valid inputs), and no longer emits a false `parse_error` when a multi-byte UTF-8 character in XML element text spans a chunk boundary.
+
 ## [0.5.2] - 2026-12-02
 
 **Terminal `gonimbus.operation.error.v1` record for failed `transfer reflow` and `content probe` runs, distinct `CREDENTIALS_*` failure codes, opt-in `--no-credential-refresh` for AWS SSO, `--readonly` enforcement on every reflow path, a process exit status that matches the reported code, and smaller stripped release binaries.**

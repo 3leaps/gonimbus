@@ -440,8 +440,10 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 		chunkBytes = probe.DefaultChunkBytes
 	}
 
+	session := prober.NewStreamSession(initialVars)
+	defer session.Close()
+
 	var (
-		buf          []byte
 		bytesRead    int64
 		lastErr      error
 		resolvedAt   = map[string]int64{}
@@ -466,11 +468,10 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 			termination = probe.TerminationStreamExhausted
 			break
 		}
-		buf = append(buf, chunk...)
 		bytesRead += int64(len(chunk))
 		atReadLimit := bytesRead >= readLimit
 
-		res, err := prober.ProbeDetailedAllowIncompleteWithVars(buf, bytesRead, "", initialVars, func(err error) bool {
+		res, err := session.FeedChunk(chunk, bytesRead, "", atReadLimit, func(err error) bool {
 			return !atReadLimit && isIncompleteProbeParseError(err)
 		})
 		if err != nil {
@@ -511,7 +512,7 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 	if bytesRead >= cfg.ReadStrategy.MaxBytesValue && !exhaustsObject {
 		termination = probe.TerminationMaxBytesReached
 	}
-	res, err := prober.ProbeDetailedWithVars(buf, bytesRead, termination, initialVars)
+	res, err := session.Finalize(bytesRead, termination)
 	if err != nil {
 		if termination != probe.TerminationMaxBytesReached && termination != probe.TerminationParseError && isIncompleteProbeParseError(err) {
 			termination = probe.TerminationParseError
