@@ -108,7 +108,7 @@ jobs:
           set -euo pipefail
           make contract-fixture-integrity
       - name: Install golangci-lint (v2)
-        # goneat-tools-runner does not ship golangci-lint yet.
+        # Runner v0.5.18 ships golangci-lint v2.14.0; CI deliberately pins v2.15.0.
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
         with:
           version: v2.15.0

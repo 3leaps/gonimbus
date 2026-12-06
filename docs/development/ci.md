@@ -126,16 +126,19 @@ Pick one per workflow file; both are correct. The job-level default is preferred
 
 ### `CGO_ENABLED=0` for release cross-compiles
 
-The `-glibc` image sets `CGO_ENABLED=1` image-wide. That image-wide pin cascades into the cross-compile targets in `make release-build` — a step like `GOOS=darwin GOARCH=amd64 go build` inherits `CGO_ENABLED=1` and asks for `clang` (cgo's default C compiler for the darwin target). The image does not ship clang, and the non-root runner user cannot `apt-get install` it. The release workflow fails with:
+This repository's `.github/workflows/release.yml` builds on plain `ubuntu-24.04` with `actions/setup-go` (`1.26.11`) and `CGO_ENABLED=0`.
+
+For downstream workflows that run release cross-compiles inside the `-glibc` container image, note that the image sets `CGO_ENABLED=1` image-wide. That image-wide pin cascades into cross-compile targets in `make release-build` — a step like `GOOS=darwin GOARCH=amd64 go build` inherits `CGO_ENABLED=1` and asks for `clang` (cgo's default C compiler for the darwin target). The image does not ship clang, and the non-root runner user cannot `apt-get install` it. The workflow fails with:
 
 ```
 cgo: C compiler "clang" not found: exec: "clang": executable file not found in $PATH
 make: *** [Makefile:199: release-build] Error 1
 ```
 
-Pin `CGO_ENABLED=0` at the release job's `env:` block so all release cross-compiles default to the pure-Go path:
+In downstream container-based release jobs, pin `CGO_ENABLED=0` at the job's `env:` block so all release cross-compiles default to the pure-Go path:
 
 ```yaml
+# Downstream example: release cross-compile inside the -glibc container
 jobs:
   release:
     container:
@@ -171,7 +174,7 @@ Add `set -euo pipefail` at the top of every multi-line `run` script. This catche
 2. **build-test**: Builds and tests the application using container tools + goneat
 3. **cloud-integration**: Runs cloud integration tests against moto (S3 emulation)
 
-Note: `actions/setup-go` installs Go inside the container job, and `golangci-lint-action` installs `golangci-lint` (not currently included in the runner image).
+Note: `actions/setup-go` installs Go inside the container job, and `golangci-lint-action` pins `golangci-lint v2.15.0` (overriding the `v2.14.0` bundled in `goneat-tools-runner-glibc:v0.5.18`).
 
 ### CGO Parity Tests
 
