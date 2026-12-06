@@ -16,10 +16,10 @@ import (
 // fall back to full-buffer evaluation.
 const maxBoundedRegexWindow = 64 * 1024
 
-// StreamStats records incremental parse work performed during a StreamSession.
-// It is intended for deterministic scaling verification without wall-clock
+// streamStats records incremental parse work performed during a StreamSession.
+// It is unexported and used for deterministic scaling tests without wall-clock
 // assertions.
-type StreamStats struct {
+type streamStats struct {
 	XMLBytesFed     int64
 	XMLTokenCount   int64
 	RegexScanBytes  int64
@@ -39,7 +39,7 @@ type StreamSession struct {
 	regexStates []*regexStreamState
 	regexBuf    []byte
 
-	stats  StreamStats
+	stats  streamStats
 	closed bool
 }
 
@@ -86,8 +86,8 @@ func (p *Prober) NewStreamSession(initialVars map[string]string) *StreamSession 
 	return s
 }
 
-// Stats returns a snapshot of the incremental parse work counters.
-func (s *StreamSession) Stats() StreamStats {
+// statsSnapshot returns a snapshot of the incremental parse work counters.
+func (s *StreamSession) statsSnapshot() streamStats {
 	stats := s.stats
 	if s.xmlRunner != nil {
 		stats.XMLBytesFed = s.xmlRunner.bytesFed
@@ -575,10 +575,11 @@ type regexStreamState struct {
 	maxBytes int
 	prefix   []byte
 
-	prefixSeen bool
-	hasMatch   bool
-	matchStart int
-	finalized  bool
+	prefixSeen   bool
+	hasMatch     bool
+	matchStart   int
+	minScanStart int
+	finalized    bool
 
 	value    string
 	resolved bool
@@ -595,14 +596,14 @@ func newRegexStreamState(ex *regexExtractor) *regexStreamState {
 		rs.maxBytes = maxBytes
 		return rs
 	}
-	if prefix, _ := ex.re.LiteralPrefix(); len(prefix) > 0 {
+	if prefix, _ := ex.re.LiteralPrefix(); len(prefix) > 0 && !strings.ContainsRune(prefix, utf8.RuneError) {
 		rs.mode = regexModePrefixGated
 		rs.prefix = []byte(prefix)
 	}
 	return rs
 }
 
-func (rs *regexStreamState) advance(buf []byte, prevLen int, stats *StreamStats) {
+func (rs *regexStreamState) advance(buf []byte, prevLen int, stats *streamStats) {
 	if rs.ex == nil || rs.ex.re == nil {
 		rs.err = fmt.Errorf("regex is nil")
 		return
@@ -617,7 +618,7 @@ func (rs *regexStreamState) advance(buf []byte, prevLen int, stats *StreamStats)
 	}
 }
 
-func (rs *regexStreamState) advanceBounded(buf []byte, prevLen int, stats *StreamStats) {
+func (rs *regexStreamState) advanceBounded(buf []byte, prevLen int, stats *streamStats) {
 	if rs.finalized {
 		return
 	}
@@ -627,10 +628,35 @@ func (rs *regexStreamState) advanceBounded(buf []byte, prevLen int, stats *Strea
 		if end > curLen {
 			end = curLen
 		}
-		window := buf[rs.matchStart:end]
+		window := buf[rs.minScanStart:end]
 		stats.RegexScanBytes += int64(len(window))
 		stats.RegexScanCalls++
-		rs.applySubmatchIndex(window, 0)
+		loc := rs.ex.re.FindSubmatchIndex(window)
+		if loc != nil {
+			rs.matchStart = rs.minScanStart + loc[0]
+			rs.setFromSubmatchIndex(window, loc)
+			if rs.matchStart+rs.maxBytes+utf8.UTFMax <= curLen {
+				rs.finalized = true
+			}
+			return
+		}
+		// Tentative match vanished (e.g., a cut UTF-8 byte sequence at the
+		// previous chunk boundary decoded as U+FFFD and completed into a real
+		// rune). Clear hasMatch and scan forward from minScanStart to curLen.
+		rs.hasMatch = false
+		rs.value = ""
+		rs.resolved = false
+		rs.err = nil
+		forwardWindow := buf[rs.minScanStart:]
+		stats.RegexScanBytes += int64(len(forwardWindow))
+		stats.RegexScanCalls++
+		loc = rs.ex.re.FindSubmatchIndex(forwardWindow)
+		if loc == nil {
+			return
+		}
+		rs.hasMatch = true
+		rs.matchStart = rs.minScanStart + loc[0]
+		rs.setFromSubmatchIndex(forwardWindow, loc)
 		if rs.matchStart+rs.maxBytes+utf8.UTFMax <= curLen {
 			rs.finalized = true
 		}
@@ -652,6 +678,7 @@ func (rs *regexStreamState) advanceBounded(buf []byte, prevLen int, stats *Strea
 		return
 	}
 	rs.hasMatch = true
+	rs.minScanStart = windowStart
 	rs.matchStart = windowStart + loc[0]
 	rs.setFromSubmatchIndex(window, loc)
 	if rs.matchStart+rs.maxBytes+utf8.UTFMax <= curLen {
@@ -659,7 +686,7 @@ func (rs *regexStreamState) advanceBounded(buf []byte, prevLen int, stats *Strea
 	}
 }
 
-func (rs *regexStreamState) advancePrefixGated(buf []byte, prevLen int, stats *StreamStats) {
+func (rs *regexStreamState) advancePrefixGated(buf []byte, prevLen int, stats *streamStats) {
 	if !rs.prefixSeen {
 		tailStart := prevLen - len(rs.prefix) + 1
 		if tailStart < 0 {
@@ -676,7 +703,7 @@ func (rs *regexStreamState) advancePrefixGated(buf []byte, prevLen int, stats *S
 	rs.scanFull(buf, stats)
 }
 
-func (rs *regexStreamState) scanFull(buf []byte, stats *StreamStats) {
+func (rs *regexStreamState) scanFull(buf []byte, stats *streamStats) {
 	stats.RegexScanBytes += int64(len(buf))
 	stats.RegexScanCalls++
 	stats.FullBufferScans++

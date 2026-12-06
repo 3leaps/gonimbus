@@ -17,7 +17,7 @@ changes.
 
 ### Fixed
 
-- `content probe` `until_resolved` now parses incrementally in time linear in bytes read instead of re-parsing the accumulated buffer on every chunk (no output change for valid inputs), and no longer emits a false `parse_error` when a multi-byte UTF-8 character in XML element text spans a chunk boundary.
+- `content probe` `until_resolved` now parses incrementally in time linear in bytes read for `xml_xpath` (including `xpath_priority`) and fixed-length unanchored `regex` patterns (other `regex` patterns skip full scans until their leading literal text appears, then evaluate against the accumulated buffer), and no longer emits a false `parse_error` when a multi-byte UTF-8 character in XML element text spans a chunk boundary.
 
 ## [0.5.2] - 2026-12-02
 

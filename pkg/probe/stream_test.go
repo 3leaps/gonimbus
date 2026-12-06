@@ -164,7 +164,7 @@ func runReferenceFullBuffer(p *Prober, data []byte, chunkBytes, maxBytes int, in
 	}
 }
 
-func runStreamSessionLoop(p *Prober, data []byte, chunkBytes, maxBytes int, initialVars map[string]string) (referenceRunOutcome, StreamStats) {
+func runStreamSessionLoop(p *Prober, data []byte, chunkBytes, maxBytes int, initialVars map[string]string) (referenceRunOutcome, streamStats) {
 	readLimit := maxBytes
 	exhaustsObject := false
 	if len(data) > 0 && len(data) <= readLimit {
@@ -220,7 +220,7 @@ func runStreamSessionLoop(p *Prober, data []byte, chunkBytes, maxBytes int, init
 				finalRes:    res,
 				termination: TerminationAllRequiredResolved,
 				bytesRead:   bytesRead,
-			}, session.Stats()
+			}, session.statsSnapshot()
 		}
 		if atReadLimit {
 			if exhaustsObject {
@@ -257,7 +257,7 @@ func runStreamSessionLoop(p *Prober, data []byte, chunkBytes, maxBytes int, init
 		finalErr:    lastErr,
 		termination: termination,
 		bytesRead:   bytesRead,
-	}, session.Stats()
+	}, session.statsSnapshot()
 }
 
 func assertOutcomesEquivalent(t *testing.T, label string, want, got referenceRunOutcome) {
@@ -265,6 +265,9 @@ func assertOutcomesEquivalent(t *testing.T, label string, want, got referenceRun
 	require.Equal(t, want.termination, got.termination, "%s: termination", label)
 	require.Equal(t, want.bytesRead, got.bytesRead, "%s: bytesRead", label)
 	require.Equal(t, want.finalErr != nil, got.finalErr != nil, "%s: finalErr presence (want=%v got=%v)", label, want.finalErr, got.finalErr)
+	if want.finalErr != nil && got.finalErr != nil {
+		require.Equal(t, want.finalErr.Error(), got.finalErr.Error(), "%s: finalErr text", label)
+	}
 	require.Equal(t, want.finalRes.Vars, got.finalRes.Vars, "%s: final vars", label)
 	require.Equal(t, want.finalRes.Audit, got.finalRes.Audit, "%s: final audit", label)
 	require.Equal(t, len(want.snapshots), len(got.snapshots), "%s: snapshot count", label)
@@ -273,6 +276,9 @@ func assertOutcomesEquivalent(t *testing.T, label string, want, got referenceRun
 		gs := got.snapshots[i]
 		require.Equal(t, ws.bytesRead, gs.bytesRead, "%s: snap[%d] bytesRead", label, i)
 		require.Equal(t, ws.err != nil, gs.err != nil, "%s: snap[%d] err presence (want=%v got=%v)", label, i, ws.err, gs.err)
+		if ws.err != nil && gs.err != nil {
+			require.Equal(t, ws.err.Error(), gs.err.Error(), "%s: snap[%d] err text", label, i)
+		}
 		if ws.res != nil && gs.res != nil {
 			require.Equal(t, ws.res.Vars, gs.res.Vars, "%s: snap[%d] vars", label, i)
 			require.Equal(t, ws.res.Audit, gs.res.Audit, "%s: snap[%d] audit", label, i)
@@ -448,6 +454,58 @@ func TestStreamSessionPrefixEquivalenceCorpus(t *testing.T) {
 			},
 			data:       []byte(`01234567890id=1234`),
 			chunkBytes: 16,
+			maxBytes:   512,
+		},
+		{
+			name: "regex bounded earlier alternation candidate overtakes later tentative match",
+			cfg: Config{
+				ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "512", ChunkBytes: "3"},
+				Extract: []ExtractorConfig{
+					{Name: "opt", Type: "regex", Pattern: `ab.{0,3}z|x`, Group: 0, Required: false},
+					{Name: "end", Type: "regex", Pattern: `END`, Group: 0, Required: true, OnMissing: OnMissingFail},
+				},
+			},
+			data:       []byte(`abxz..END`),
+			chunkBytes: 3,
+			maxBytes:   512,
+		},
+		{
+			name: "regex bounded earlier alternation candidate with leading padding",
+			cfg: Config{
+				ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "512", ChunkBytes: "8"},
+				Extract: []ExtractorConfig{
+					{Name: "opt", Type: "regex", Pattern: `ab.{0,3}z|x`, Group: 0, Required: false},
+					{Name: "end", Type: "regex", Pattern: `END`, Group: 0, Required: true, OnMissing: OnMissingFail},
+				},
+			},
+			data:       []byte(strings.Repeat(".", 21) + `abxz....END`),
+			chunkBytes: 8,
+			maxBytes:   512,
+		},
+		{
+			name: "regex bounded vanishing match on split UTF-8 recovers later match",
+			cfg: Config{
+				ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "512", ChunkBytes: "9"},
+				Extract: []ExtractorConfig{
+					{Name: "k", Type: "regex", Pattern: `k=\PL`, Group: 0, Required: true, OnMissing: OnMissingFail},
+					{Name: "end", Type: "regex", Pattern: `END=[0-9]{2}`, Group: 0, Required: true, OnMissing: OnMissingFail},
+				},
+			},
+			data:       []byte("row 1 k=été filler; row 2 k=1 and more text here; END=42 trailer"),
+			chunkBytes: 9,
+			maxBytes:   512,
+		},
+		{
+			name: "regex literal U+FFFD prefix falls back to full buffer",
+			cfg: Config{
+				ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "512", ChunkBytes: "5"},
+				Extract: []ExtractorConfig{
+					{Name: "bad", Type: "regex", Pattern: "\uFFFD.+", Group: 0, Required: false},
+					{Name: "end", Type: "regex", Pattern: `END`, Group: 0, Required: true, OnMissing: OnMissingFail},
+				},
+			},
+			data:       []byte("abcdété END"),
+			chunkBytes: 5,
 			maxBytes:   512,
 		},
 		{
@@ -669,10 +727,19 @@ func TestStreamSessionDifferentialAgainstFullBuffer(t *testing.T) {
 				{Name: "tail", Type: "regex", Pattern: `\bEND=([0-9]{2})$`, Group: 1, Required: false},
 			},
 		},
+		{
+			ReadStrategy:     ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "512", ChunkBytes: "32"},
+			QuarantinePrefix: "_unresolved/",
+			Extract: []ExtractorConfig{
+				{Name: "k", Type: "regex", Pattern: `k=\PL`, Group: 0, Required: true, OnMissing: OnMissingQuarantine},
+				{Name: "alt", Type: "regex", Pattern: `ab.{0,3}z|x`, Group: 0, Required: false},
+				{Name: "end", Type: "regex", Pattern: `END=[0-9]{2}`, Group: 0, Required: true, OnMissing: OnMissingQuarantine},
+			},
+		},
 	}
 
 	tags := []string{"A", "P1", "P2", "Opt", "Code", "Noise"}
-	chunkSizes := []int{7, 13, 24, 32, 64, 128}
+	chunkSizes := []int{3, 7, 9, 13, 24, 32, 64}
 
 	for rIdx := range recipes {
 		cfg := recipes[rIdx]
@@ -680,32 +747,70 @@ func TestStreamSessionDifferentialAgainstFullBuffer(t *testing.T) {
 		p, err := New(cfg)
 		require.NoError(t, err)
 
-		for iter := 0; iter < 40; iter++ {
+		for iter := 0; iter < 80; iter++ {
 			var doc bytes.Buffer
-			doc.WriteString("<Root>")
-			elems := 3 + rng.Intn(12)
-			for e := 0; e < elems; e++ {
-				tag := tags[rng.Intn(len(tags))]
-				doc.WriteString("<" + tag + ">")
-				switch rng.Intn(5) {
-				case 0:
-					doc.WriteString("   ")
-				case 1:
-					fmt.Fprintf(&doc, "id=%d", rng.Intn(99999))
-				case 2:
-					fmt.Fprintf(&doc, "val-%d", rng.Intn(1000))
-				case 3:
-					doc.WriteString(strings.Repeat("x", 1+rng.Intn(30)))
-				case 4:
-					fmt.Fprintf(&doc, "END=%02d", rng.Intn(99))
+			hasXML := false
+			for _, ex := range cfg.Extract {
+				if ex.Type == "xml_xpath" {
+					hasXML = true
+					break
 				}
-				doc.WriteString("</" + tag + ">")
 			}
-			if rng.Intn(6) == 0 {
-				// Inject late malformed XML in some iterations.
-				doc.WriteString("<Bad></Wrong>")
+			if hasXML {
+				doc.WriteString("<Root>")
+				elems := 3 + rng.Intn(12)
+				for e := 0; e < elems; e++ {
+					tag := tags[rng.Intn(len(tags))]
+					if rng.Intn(8) == 0 {
+						doc.WriteString("<" + tag + " attr=\"1\"/>")
+						continue
+					}
+					if rng.Intn(10) == 0 {
+						doc.WriteString("<!-- comment -->")
+					}
+					doc.WriteString("<" + tag + ">")
+					switch rng.Intn(6) {
+					case 0:
+						doc.WriteString("   ")
+					case 1:
+						fmt.Fprintf(&doc, "id=%d", rng.Intn(99999))
+					case 2:
+						fmt.Fprintf(&doc, "<Nested>val-%d</Nested>", rng.Intn(1000))
+					case 3:
+						doc.WriteString(strings.Repeat("x", 1+rng.Intn(30)))
+					case 4:
+						fmt.Fprintf(&doc, "END=%02d", rng.Intn(99))
+					case 5:
+						fmt.Fprintf(&doc, "<![CDATA[cd-%d]]>", rng.Intn(100))
+					}
+					doc.WriteString("</" + tag + ">")
+				}
+				if rng.Intn(6) == 0 {
+					doc.WriteString("<Bad></Wrong>")
+				}
+				doc.WriteString("</Root>")
+			} else {
+				// Regex-only documents include multi-byte UTF-8 and alternation tokens.
+				parts := 3 + rng.Intn(10)
+				for e := 0; e < parts; e++ {
+					switch rng.Intn(7) {
+					case 0:
+						doc.WriteString("row k=été filler; ")
+					case 1:
+						fmt.Fprintf(&doc, "row k=%d; ", rng.Intn(9))
+					case 2:
+						doc.WriteString("abxz ")
+					case 3:
+						doc.WriteString("abx ")
+					case 4:
+						fmt.Fprintf(&doc, "id=%d ", rng.Intn(99999))
+					case 5:
+						fmt.Fprintf(&doc, "<Code>c-%d</Code> ", rng.Intn(99))
+					case 6:
+						fmt.Fprintf(&doc, "END=%02d ", rng.Intn(99))
+					}
+				}
 			}
-			doc.WriteString("</Root>")
 
 			data := doc.Bytes()
 			chunkBytes := chunkSizes[rng.Intn(len(chunkSizes))]
