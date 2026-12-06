@@ -496,6 +496,19 @@ func TestStreamSessionPrefixEquivalenceCorpus(t *testing.T) {
 			maxBytes:   512,
 		},
 		{
+			name: "regex bounded no synthetic U+FFFD from capped right edge",
+			cfg: Config{
+				ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "512", ChunkBytes: "6"},
+				Extract: []ExtractorConfig{
+					{Name: "opt", Type: "regex", Pattern: `(\x{FFFD}|x)`, Group: 1, Required: false},
+					{Name: "req", Type: "regex", Pattern: `bbb`, Group: 0, Required: true, OnMissing: OnMissingFail},
+				},
+			},
+			data:       []byte("K😊bbbé"),
+			chunkBytes: 6,
+			maxBytes:   512,
+		},
+		{
 			name: "regex literal U+FFFD prefix falls back to full buffer",
 			cfg: Config{
 				ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "512", ChunkBytes: "5"},

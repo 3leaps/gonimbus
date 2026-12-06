@@ -623,63 +623,42 @@ func (rs *regexStreamState) advanceBounded(buf []byte, prevLen int, stats *strea
 		return
 	}
 	curLen := len(buf)
-	if rs.hasMatch {
-		end := rs.matchStart + rs.maxBytes + utf8.UTFMax
-		if end > curLen {
-			end = curLen
-		}
-		window := buf[rs.minScanStart:end]
-		stats.RegexScanBytes += int64(len(window))
-		stats.RegexScanCalls++
-		loc := rs.ex.re.FindSubmatchIndex(window)
-		if loc != nil {
-			rs.matchStart = rs.minScanStart + loc[0]
-			rs.setFromSubmatchIndex(window, loc)
-			if rs.matchStart+rs.maxBytes+utf8.UTFMax <= curLen {
-				rs.finalized = true
-			}
-			return
-		}
-		// Tentative match vanished (e.g., a cut UTF-8 byte sequence at the
-		// previous chunk boundary decoded as U+FFFD and completed into a real
-		// rune). Clear hasMatch and scan forward from minScanStart to curLen.
-		rs.hasMatch = false
-		rs.value = ""
-		rs.resolved = false
-		rs.err = nil
-		forwardWindow := buf[rs.minScanStart:]
-		stats.RegexScanBytes += int64(len(forwardWindow))
-		stats.RegexScanCalls++
-		loc = rs.ex.re.FindSubmatchIndex(forwardWindow)
-		if loc == nil {
-			return
-		}
-		rs.hasMatch = true
-		rs.matchStart = rs.minScanStart + loc[0]
-		rs.setFromSubmatchIndex(forwardWindow, loc)
-		if rs.matchStart+rs.maxBytes+utf8.UTFMax <= curLen {
-			rs.finalized = true
-		}
-		return
+	wasMatch := rs.hasMatch
+	suffixStart := prevLen - rs.maxBytes - utf8.UTFMax
+	if suffixStart < 0 {
+		suffixStart = 0
+	}
+	for steps := 0; steps < utf8.UTFMax-1 && suffixStart > 0 && !utf8.RuneStart(buf[suffixStart]); steps++ {
+		suffixStart--
 	}
 
-	windowStart := prevLen - rs.maxBytes - utf8.UTFMax
-	if windowStart < 0 {
-		windowStart = 0
+	scanStart := suffixStart
+	if wasMatch && rs.minScanStart < scanStart {
+		scanStart = rs.minScanStart
 	}
-	for steps := 0; steps < utf8.UTFMax-1 && windowStart > 0 && !utf8.RuneStart(buf[windowStart]); steps++ {
-		windowStart--
-	}
-	window := buf[windowStart:]
+
+	// Scan through the true prefix end with no artificial right edge so a
+	// complete multi-byte UTF-8 rune in buf is never sliced into a synthetic
+	// U+FFFD.
+	window := buf[scanStart:]
 	stats.RegexScanBytes += int64(len(window))
 	stats.RegexScanCalls++
 	loc := rs.ex.re.FindSubmatchIndex(window)
 	if loc == nil {
+		rs.hasMatch = false
+		rs.minScanStart = 0
+		rs.value = ""
+		rs.resolved = false
+		rs.err = nil
 		return
 	}
 	rs.hasMatch = true
-	rs.minScanStart = windowStart
-	rs.matchStart = windowStart + loc[0]
+	rs.matchStart = scanStart + loc[0]
+	if !wasMatch {
+		rs.minScanStart = scanStart
+	} else if rs.matchStart >= suffixStart {
+		rs.minScanStart = suffixStart
+	}
 	rs.setFromSubmatchIndex(window, loc)
 	if rs.matchStart+rs.maxBytes+utf8.UTFMax <= curLen {
 		rs.finalized = true
