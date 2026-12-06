@@ -7,10 +7,10 @@ This document explains the CI/CD setup for this repository.
 This repository uses the **goneat-tools-runner container** for CI jobs. Specifically the **glibc variant** at the current fulmen-toolbox release:
 
 ```
-ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
 ```
 
-That image ships **goneat v0.6.8** (fulmen-toolbox v0.5.15); the local/bootstrap pin is **goneat v0.6.8** (`Makefile` `GONEAT_VERSION` / sfetch).
+That image ships **goneat v0.6.11** (fulmen-toolbox v0.5.18); the local/bootstrap pin is **goneat v0.6.11** (`Makefile` `GONEAT_VERSION` / sfetch).
 
 See [Image variant](#image-variant-musl-default-vs--glibc) below for why gonimbus uses `-glibc` rather than the default musl image.
 
@@ -45,7 +45,7 @@ This template uses `options: --user 1001` for `goneat-tools-runner` container jo
 
 ```yaml
 container:
-  image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+  image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
   options: --user 1001
 ```
 
@@ -65,7 +65,7 @@ The workaround is small but mandatory for every job that runs Go:
 jobs:
   build-test:
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
       options: --user 1001
     env:
       GOPATH: ${{ github.workspace }}/../_go
@@ -139,7 +139,7 @@ Pin `CGO_ENABLED=0` at the release job's `env:` block so all release cross-compi
 jobs:
   release:
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
       options: --user 1001
     env:
       GOPATH: ${{ github.workspace }}/../_go
@@ -316,7 +316,7 @@ For local development, you have two options:
 
    ```bash
    docker run --rm -v "$(pwd)":/work -w /work --entrypoint "" \
-     ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15 yamlfmt -lint .
+     ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18 yamlfmt -lint .
    ```
 
 2. **Install tools locally via sfetch + goneat**:
@@ -330,7 +330,7 @@ For local development, you have two options:
    sfetch --self-verify
 
    # Install goneat via sfetch
-   sfetch --repo fulmenhq/goneat --tag v0.6.8 --dest-dir "$HOME/.local/bin"
+   sfetch --repo fulmenhq/goneat --tag v0.6.11 --dest-dir "$HOME/.local/bin"
 
    # Install foundation tools via goneat
    goneat doctor tools --scope foundation --install --install-package-managers --yes
