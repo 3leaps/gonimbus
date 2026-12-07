@@ -50,7 +50,7 @@ gonimbus version
 **Exact-version / verified binary install (`sfetch` or GitHub Releases):**
 
 ```bash
-sfetch --repo 3leaps/gonimbus --tag v0.5.2 --dest-dir ~/.local/bin
+sfetch --repo 3leaps/gonimbus --tag v0.5.3 --dest-dir ~/.local/bin
 ```
 
 Prebuilt standalone executables for `darwin-arm64`, `linux-amd64`, `linux-arm64`, `windows-amd64`, and `windows-arm64` are attached to each immutable [GitHub release](https://github.com/3leaps/gonimbus/releases), alongside `SHA256SUMS` and `SHA512SUMS` manifests, detached minisign (`.minisig`) and OpenPGP (`.asc`) signatures, the tagged public verification keys (`gonimbus-minisign.pub`, `gonimbus-release-signing-key.asc`), and Decernor fingerprint anchors (`expected-fingerprints.txt`, `expected-fingerprints.ndjson`). See [docs/security/README.md](docs/security/README.md) to verify the signed tag, release assets, and published registries.
@@ -214,6 +214,7 @@ flag > env > config > default). See
 [Durable Index Format](docs/user-guide/durable-index.md),
 [Reuse a finished inventory](docs/user-guide/durable-index.md#reuse-a-finished-inventory-do-not-list-the-bucket-again),
 [Version-gated downstream inventory](docs/user-guide/durable-index.md#version-gated-downstream-inventory),
+[v0.5.3 release notes](docs/releases/v0.5.3.md),
 [v0.5.2 release notes](docs/releases/v0.5.2.md),
 [v0.5.1 release notes](docs/releases/v0.5.1.md),
 [v0.5.0 release notes](docs/releases/v0.5.0.md),

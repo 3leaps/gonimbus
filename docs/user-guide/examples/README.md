@@ -21,6 +21,7 @@ When dogfooding against real buckets, consider running with the global safety la
 
 - Local index (large buckets): `docs/user-guide/index.md`
 - Content streaming (metadata/content access): `docs/user-guide/streaming.md`
+- Reflow and content routing: `docs/user-guide/reflow.md`
 - Tree (prefix summary): `docs/user-guide/examples/tree.md`
 - Advanced filtering (size/date/regex): `docs/user-guide/examples/advanced-filtering.md`
 - Transfer operations (copy/move/reflow): `docs/user-guide/transfer.md`
@@ -29,23 +30,49 @@ When dogfooding against real buckets, consider running with the global safety la
 
 ### Reorganize by Content Date
 
-Files often arrive organized by processing date but need reorganization by business date embedded in content:
+Files often arrive organized by processing date (or under a flat staging prefix) but need reorganization by a business date embedded inside each document. Content routing with `content probe` extracts the routing fields once — reading only as far into each object as needed — and routes unresolved documents to a quarantine prefix so `transfer reflow` can move the whole batch deterministically:
+
+```yaml
+# probe.yaml — incremental XML probe with derived date parts and quarantine routing
+read_strategy:
+  mode: until_resolved
+  max_bytes: 16MB
+  chunk_bytes: 512KB
+quarantine_prefix: "_unresolved/"
+
+extract:
+  - name: business_date
+    type: xml_xpath
+    xpath: //BusinessDate
+    required: true
+    on_missing: quarantine
+
+derived:
+  - name: year
+    from: business_date
+    transform: substring
+    args: { start: 0, end: 4 }
+  - name: month
+    from: business_date
+    transform: substring
+    args: { start: 5, end: 7 }
+```
 
 ```bash
 # 1. Spot-check or list up to --limit objects (inspect defaults to --limit 100;
 #    raise --limit or use 'crawl' / 'index query' for full enumeration)
 gonimbus inspect 's3://bucket/arrivals/' --json --limit 1000 > objects.jsonl
 
-# 2. Extract business date from XML content
+# 2. Extract business date from XML content (emits reflow-input JSONL)
 jq -r 'select(.key?) | "s3://bucket/" + .key' objects.jsonl | \
   gonimbus content probe --stdin --config probe.yaml --emit reflow-input \
   > probe.jsonl
 
-# 3. Reorganize by extracted date
+# 3. Reorganize by extracted date (unresolved objects route under _unresolved/)
 gonimbus transfer reflow --stdin \
   --dest 's3://bucket/by-business-date/' \
   --rewrite-from 'arrivals/{store}/{arrival_date}/{file}' \
-  --rewrite-to '{business_date}/{store}/{file}' \
+  --rewrite-to '{year}/{month}/{business_date}/{store}/{file}' \
   --dry-run < probe.jsonl
 ```
 

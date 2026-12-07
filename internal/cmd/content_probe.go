@@ -64,6 +64,18 @@ xml_xpath extractors may use xpath_priority for ordered fallback paths. json_pat
 remains available in fixed_window mode and is rejected under until_resolved.
 on_missing supports fail and quarantine.
 
+Extractor structure limits and cost:
+- xml_xpath: narrow selector grammar (//TagName or exact /a/b/c); predicates,
+  attributes, namespaces, and nested descendant paths are not supported.
+  Under until_resolved, XML is parsed incrementally in time linear in bytes read.
+- regex: RE2 syntax. Under until_resolved, fixed-length unanchored patterns up
+  to 64 KiB without word boundaries scan incrementally in linear time; other
+  patterns defer full-buffer scans until a usable leading literal prefix appears.
+- json_path: fixed_window only; requires valid complete JSON within --bytes.
+- Remote round trips: under until_resolved, each chunk is one range request
+  (up to ceil(max_bytes / chunk_bytes)). Size chunk_bytes relative to max_bytes
+  (for example 256KB-1MB for a 16MB budget) on remote object stores.
+
 Use --rewrite-from when derived fields reference source-key captures. The
 template is applied to the parsed object key, not the full URI, and its captures
 seed the variable map before content extraction and derived evaluation.

@@ -675,11 +675,12 @@ documents whose target field arrives early still complete in one or two
 GETs.
 
 Parse cost under `until_resolved` is linear in the bytes read for `xml_xpath`
-(including `xpath_priority`) and for `regex` patterns with a fixed maximum
-length and no anchors or word boundaries. Other `regex` patterns skip full
-scans until their leading literal text appears, then evaluate against the
-accumulated buffer (patterns without leading literal text evaluate against the
-accumulated buffer on each chunk).
+(including `xpath_priority`) and for `regex` patterns with a positive fixed
+maximum length up to 64 KiB and no anchors or word boundaries. Other `regex`
+patterns defer full scans until a usable leading literal prefix appears (when
+one exists), then evaluate against the accumulated buffer; patterns without a
+usable leading literal prefix evaluate against the accumulated buffer on each
+chunk.
 Because every chunk is a separate range request, `chunk_bytes` also governs the
 number of round trips on a remote provider (up to `ceil(max_bytes / chunk_bytes)`
 requests per unresolved object). Size `chunk_bytes` relative to `max_bytes` —

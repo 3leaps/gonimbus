@@ -15,9 +15,23 @@ changes.
 
 ## [Unreleased]
 
+## [0.5.3] - 2026-12-07
+
+**Linear-time `content probe` `until_resolved` parsing, split multi-byte UTF-8 XML chunk fix, and cooled dependency and tooling pin updates.**
+
+Replaces full-buffer re-parsing on every chunk in `content probe` `until_resolved` with incremental parsing so probe parse cost grows linearly in bytes read (no output change for valid inputs), fixes false `parse_error` when a multi-byte UTF-8 character in XML element text spans a chunk boundary, clarifies `content probe` extractor limits and `chunk_bytes` sizing in CLI help and user guides, and refreshes cooled Go dependencies and tooling pins.
+
+See [`docs/releases/v0.5.3.md`](docs/releases/v0.5.3.md) for the release notes.
+
 ### Fixed
 
-- `content probe` `until_resolved` now parses incrementally in time linear in bytes read for `xml_xpath` (including `xpath_priority`) and fixed-length unanchored `regex` patterns (other `regex` patterns skip full scans until their leading literal text appears, then evaluate against the accumulated buffer), and no longer emits a false `parse_error` when a multi-byte UTF-8 character in XML element text spans a chunk boundary.
+- `content probe` `until_resolved` now parses incrementally in time linear in bytes read for `xml_xpath` (including `xpath_priority`) and unanchored `regex` patterns with a positive fixed maximum length up to 64 KiB and no word boundaries (other `regex` patterns defer full-buffer scans until a usable leading literal prefix appears when one exists, then evaluate against the accumulated buffer), with no output change for valid inputs.
+- `content probe` `until_resolved` no longer emits a false `parse_error` when a multi-byte UTF-8 character in XML element text spans a chunk boundary.
+
+### Dependencies
+
+- Refreshed cooled Go module dependencies (`cloud.google.com/go/auth` v0.24.5, `cloud.google.com/go/storage` v1.71.1, `github.com/parquet-go/parquet-go` v0.33.0, `google.golang.org/api` v0.317.0, and cooled transitive updates).
+- Updated `goneat` pin to `v0.6.11` and CI runner image pin to digest-pinned `ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18`.
 
 ## [0.5.2] - 2026-12-02
 
