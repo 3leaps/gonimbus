@@ -30,7 +30,7 @@ When dogfooding against real buckets, consider running with the global safety la
 
 ### Reorganize by Content Date
 
-Files often arrive organized by processing date (or under a flat staging prefix) but need reorganization by a business date embedded inside each document. Content routing with `content probe` extracts the routing fields once — reading only as far into each object as needed — and routes unresolved documents to a quarantine prefix so `transfer reflow` can move the whole batch deterministically:
+Files often arrive organized by processing date (or under a flat staging prefix) but need reorganization by a business date embedded inside each document. Content routing with `content probe` extracts the routing fields once — reading only as far into each object as needed — and routes unresolved documents to a quarantine prefix so `transfer reflow` can copy the whole batch deterministically:
 
 ```yaml
 # probe.yaml — incremental XML probe with derived date parts and quarantine routing
