@@ -68,9 +68,11 @@ Extractor structure limits and cost:
 - xml_xpath: narrow selector grammar (//TagName or exact /a/b/c); predicates,
   attributes, namespaces, and nested descendant paths are not supported.
   Under until_resolved, XML is parsed incrementally in time linear in bytes read.
-- regex: RE2 syntax. Under until_resolved, fixed-length unanchored patterns up
-  to 64 KiB without word boundaries scan incrementally in linear time; other
-  patterns defer full-buffer scans until a usable leading literal prefix appears.
+- regex: RE2 syntax. Under until_resolved, unanchored patterns with a positive
+  maximum match width up to 64 KiB and no word boundaries scan incrementally in
+  linear time; other patterns defer full-buffer scans until a usable leading
+  literal prefix appears (when one exists), and patterns without a usable
+  leading literal prefix scan the accumulated buffer on each chunk.
 - json_path: fixed_window only; requires valid complete JSON within --bytes.
 - Remote round trips: under until_resolved, each chunk is one range request
   (up to ceil(max_bytes / chunk_bytes)). Size chunk_bytes relative to max_bytes
