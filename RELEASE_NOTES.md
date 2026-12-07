@@ -4,6 +4,27 @@ This file contains release notes for up to the three most recent releases in rev
 
 ---
 
+## [0.5.4] - 2026-12-07
+
+**Two-request bounded transport for `content probe` `until_resolved` (output-neutral) and throughput test stability fix**
+
+v0.5.4 decouples `content probe` `until_resolved` transport range requests from logical `chunk_bytes` resolution steps (at most two range requests per object, excluding bounded retries on transient mid-stream read errors) with no output change, and hardens `TestLaneCapDoesNotReduceListBudgetUtilization` against scheduling jitter on loaded runners.
+
+- **Two-request bounded `until_resolved` transport.** Request 1 reads `[0, min(chunk_bytes, read_limit)-1]` drained to EOF so HTTP keep-alive connection reuse stays intact for early-resolving objects. When required extractors remain unresolved, Request 2 opens one bounded range `[bytes_read, read_limit-1]` wrapped in `io.LimitReader`, stepped in exact `chunk_bytes` logical chunks with bounded offset-preserving retries on transient mid-stream read errors. Output records are unchanged.
+- **Connection-setup and transfer trade.** Objects resolving during the second read close their body early (giving up the connection) and can transfer additional buffered bytes past `bytes_read` (bounded by `max_bytes`, subject to retries and server `Range` compliance). On high-latency TLS paths, chunk-2 resolutions can be slower than `v0.5.3`, chunk-3 resolutions are roughly break-even, and chunk-4 onward through unresolved objects are faster. Size `chunk_bytes` so typical objects resolve in the first chunk.
+- **Test stability.** Hardened `TestLaneCapDoesNotReduceListBudgetUtilization` (`test/indexlanethroughput/sweep_test.go`) against scheduling jitter on loaded runners.
+
+### Upgrade
+
+```bash
+brew install 3leaps/tap/gonimbus
+go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.5.4
+```
+
+See [docs/releases/v0.5.4.md](docs/releases/v0.5.4.md) for the complete release notes.
+
+---
+
 ## [0.5.3] - 2026-12-07
 
 **Linear-time `content probe` `until_resolved` parsing, split multi-byte UTF-8 XML chunk fix, and cooled dependency and tooling pin updates**
@@ -46,26 +67,3 @@ go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.5.2
 ```
 
 See [docs/releases/v0.5.2.md](docs/releases/v0.5.2.md) for the complete release notes.
-
----
-
-## [0.5.1] - 2026-11-20
-
-**Opt-in `--require-source-match` source-read binding and input `source_version_id` native version pinning for `transfer reflow`, additive `provider.RevisionHeader` (`HeadRevision`), Go `1.26.11` security and dependency updates, and retirement of `-tags gonimbus_libsql`**
-
-v0.5.1 adds opt-in strict source-read binding (`--require-source-match`) and input-side native version pinning (`source_version_id`) for `transfer reflow` across both `pkg/reflow` and the CLI pool so copied bytes match the admitted source revision before destination writes, adds `provider.RevisionHeader` (`HeadRevision`) on S3 and GCS providers, updates the Go toolchain pin to `go1.26.11` (`GO-2026-6859`) with cooled Go module refreshes, and retires the opt-in `-tags gonimbus_libsql` build tag.
-
-- **Strict source-read binding (`--require-source-match`).** Binds `transfer reflow` source reads to the admitted ETag or native object version via `provider.RevisionGetter` across copy, conditional copy, quarantine copy, and duplicate body comparisons. Refuses non-`RevisionGetter` sources at preflight (exit code `40`, `reason: "replay_unverifiable"`), fails closed on missing expected tokens (`reason: "source_token_missing"`), separates `source_changed` from `not_found` without misclassifying source `412` responses as destination collisions, and records read-bound `source_etag`, optional `source_version_id`, and `source_match` on pinned terminal records while preserving byte-identical unpinned output.
-- **Native input version pinning (`source_version_id`) and `provider.RevisionHeader`.** Honors optional `source_version_id` on `gonimbus.reflow.input.v1` via S3 `VersionId` and GCS generation-pinned reads (including historical versions after overwrite or behind S3 delete markers), performs dual-token ETag verification before writing destination bytes, routes mandatory metadata and `overwrite-if-source-newer` timestamp lookups through `HeadRevision` rather than unversioned `Head`, and fails closed (`replay_unverifiable`) on blank/null tokens, S3 `"null"`, non-positive GCS generations, and non-versioned (`file://`) providers.
-  - **Compatibility guard:** If you rely on source binding, including `source_version_id`, pass `--require-source-match`. gonimbus 0.5.0 and earlier reject the flag, so the run fails closed. Without the flag, 0.5.0 ignores `source_version_id` and copies the current object.
-- **Go `1.26.11` toolchain (`GO-2026-6859`) and cooled dependency updates.** Updates the Go toolchain pin to `go1.26.11` (keeping the `go 1.26.0` directive), refreshes cooled Go module dependencies (`aws-sdk-go-v2`, `cloud.google.com/go/storage`, `google.golang.org/api`, `modernc.org/sqlite`, `doublestar`, `chi`, `pflag`, `golang.org/x/*`, `grpc`), and bumps CI `golangci-lint` to `v2.15.0`.
-- **Retirement of opt-in `-tags gonimbus_libsql`.** Removes the opt-in `-tags gonimbus_libsql` build tag and `github.com/tursodatabase/go-libsql` dependency because Go `1.26.11` rejects precompiled LTO bitcode sections in `#cgo LDFLAGS` static archives. Local SQLite indexes continue using pure-Go `modernc.org/sqlite`; remote `libsql://` and `https://` index URLs fail closed with `"remote libsql is not supported in this release"`.
-
-### Upgrade
-
-```bash
-brew install 3leaps/tap/gonimbus
-go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.5.1
-```
-
-See [docs/releases/v0.5.1.md](docs/releases/v0.5.1.md) for the complete release notes.

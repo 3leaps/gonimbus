@@ -15,6 +15,22 @@ changes.
 
 ## [Unreleased]
 
+## [0.5.4] - 2026-12-07
+
+**Two-request bounded transport for `content probe` `until_resolved` (output-neutral) and throughput test stability fix.**
+
+Decouples `content probe` `until_resolved` transport requests from logical `chunk_bytes` resolution steps (at most two range requests per object, excluding bounded retries on transient mid-stream read errors) with no output change, and hardens `TestLaneCapDoesNotReduceListBudgetUtilization` against scheduling jitter on loaded runners.
+
+See [`docs/releases/v0.5.4.md`](docs/releases/v0.5.4.md) for the release notes.
+
+### Changed
+
+- `content probe` `until_resolved` keeps Request 1 at `[0, min(chunk_bytes, read_limit)-1]` drained to EOF for HTTP keep-alive reuse, and when required extractors remain unresolved opens at most one bounded Request 2 `[bytes_read, read_limit-1]` wrapped in `io.LimitReader`, stepped in exact `chunk_bytes` logical chunks with bounded offset-preserving retries on transient mid-stream read errors (no output change). Objects resolving during the second read close their body early (giving up the connection and transferring additional buffered bytes past `bytes_read`, bounded by `max_bytes`): chunk-2 resolutions can be slower on high-latency TLS paths, chunk-3 resolutions are roughly break-even, and chunk-4 onward through unresolved objects are faster. Choose `chunk_bytes` so typical objects resolve in the first chunk.
+
+### Fixed
+
+- Raised `PageLatency` from `5ms` to `25ms` in `TestLaneCapDoesNotReduceListBudgetUtilization` (`test/indexlanethroughput/sweep_test.go`) to avoid scheduling-jitter flakes on loaded runners.
+
 ## [0.5.3] - 2026-12-07
 
 **Linear-time `content probe` `until_resolved` parsing, split multi-byte UTF-8 XML chunk fix, and cooled dependency and tooling pin updates.**
@@ -2350,7 +2366,9 @@ Initial public release of Gonimbus - a Go-first library + CLI + server for large
 - ADR-0001: Embedded assets over directory walking
 - ADR-0002: Pathfinder boundary constraints in tests
 
-[Unreleased]: https://github.com/3leaps/gonimbus/compare/v0.5.2...HEAD
+[Unreleased]: https://github.com/3leaps/gonimbus/compare/v0.5.4...HEAD
+[0.5.4]: https://github.com/3leaps/gonimbus/compare/v0.5.3...v0.5.4
+[0.5.3]: https://github.com/3leaps/gonimbus/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/3leaps/gonimbus/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/3leaps/gonimbus/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/3leaps/gonimbus/compare/v0.4.7...v0.5.0
