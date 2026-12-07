@@ -674,6 +674,19 @@ stops at the first chunk that satisfies every required extractor, so
 documents whose target field arrives early still complete in one or two
 GETs.
 
+Parse cost under `until_resolved` is linear in the bytes read for `xml_xpath`
+(including `xpath_priority`) and for `regex` patterns with a fixed maximum
+length and no anchors or word boundaries. Other `regex` patterns skip full
+scans until their leading literal text appears, then evaluate against the
+accumulated buffer (patterns without leading literal text evaluate against the
+accumulated buffer on each chunk).
+Because every chunk is a separate range request, `chunk_bytes` also governs the
+number of round trips on a remote provider (up to `ceil(max_bytes / chunk_bytes)`
+requests per unresolved object). Size `chunk_bytes` relative to `max_bytes` —
+typically 1/16 to 1/32 of `max_bytes` (for example `256KB`–`1MB` when
+`max_bytes` is `16MB`) — so unresolved objects do not incur hundreds of serial
+range requests.
+
 MVP streaming extractor support is `xml_xpath` and `regex`; `json_path`
 continues to work under `fixed_window` and is rejected under
 `until_resolved`. For JSON-bodied content where the routing field sits past
