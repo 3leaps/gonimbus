@@ -39,8 +39,9 @@ func TestRunContentProbeUntilResolvedReadsMonotonicRanges(t *testing.T) {
 	require.Equal(t, "normal", got.routingClass)
 	require.Equal(t, probe.TerminationAllRequiredResolved, got.audit.TerminationReason)
 	require.LessOrEqual(t, got.bytesRead, cfg.ReadStrategy.MaxBytesValue)
-	require.Len(t, prov.ranges, 5)
-	require.Equal(t, []rangeCall{{0, 15}, {16, 31}, {32, 47}, {48, 63}, {64, 79}}, prov.ranges)
+	require.Equal(t, int64(80), got.bytesRead)
+	require.Len(t, prov.ranges, 2)
+	require.Equal(t, []rangeCall{{0, 15}, {16, int64(len(data) - 1)}}, prov.ranges)
 	require.NotNil(t, got.audit.Extractors[0].BytesAtResolution)
 	require.Equal(t, got.bytesRead, *got.audit.Extractors[0].BytesAtResolution)
 }
@@ -205,7 +206,8 @@ func TestRunContentProbeUntilResolvedPriorityWaitsForPrimaryAndDerivedUsesWinner
 	require.Equal(t, "2027-06-15", got.vars["routing_date"])
 	require.Equal(t, "2027", got.vars["year"])
 	require.Equal(t, probe.TerminationAllRequiredResolved, got.audit.TerminationReason)
-	require.Greater(t, len(prov.ranges), 3)
+	require.Greater(t, got.bytesRead, 3*cfg.ReadStrategy.ChunkBytesValue)
+	require.Len(t, prov.ranges, 2)
 	item := got.audit.Extractors[0]
 	require.NotNil(t, item.ResolvedPriority)
 	require.Equal(t, 1, *item.ResolvedPriority)
