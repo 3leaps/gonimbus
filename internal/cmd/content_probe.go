@@ -74,9 +74,15 @@ Extractor structure limits and cost:
   literal prefix appears (when one exists), and patterns without a usable
   leading literal prefix scan the accumulated buffer on each chunk.
 - json_path: fixed_window only; requires valid complete JSON within --bytes.
-- Remote round trips: under until_resolved, each chunk is one range request
-  (up to ceil(max_bytes / chunk_bytes)). Size chunk_bytes relative to max_bytes
-  (for example 256KB-1MB for a 16MB budget) on remote object stores.
+- Remote round trips: under until_resolved, chunk_bytes is the logical
+  resolution step; transport uses the first chunk [0, chunk_bytes) plus at most
+  one bounded range read [chunk_bytes, read_limit) for the remainder (at most
+  two range requests per object, excluding bounded retries on transient
+  mid-stream read errors). bytes_read records the bytes the probe consumed;
+  bytes transferred can exceed bytes_read on an object that resolves during
+  the second read (bounded by transport buffering, retries, and server Range
+  compliance), while requested ranges and probe consumption never exceed
+  max_bytes.
 
 Use --rewrite-from when derived fields reference source-key captures. The
 template is applied to the parsed object key, not the full URI, and its captures
@@ -434,6 +440,79 @@ func runContentProbeTask(ctx context.Context, prov contentProbeProvider, task pr
 	return &contentProbeTaskResult{vars: res.Vars, audit: &res.Audit, meta: meta, bytesRequested: contentProbeBytes, bytesRead: int64(len(b)), routingClass: routingClass, quarantinePrefix: quarantinePrefixForRouting(routingClass, cfg)}, nil
 }
 
+const (
+	maxUntilResolvedMidBodyRetries = 3
+	maxConsecutiveEmptyReads       = 100
+)
+
+var untilResolvedMidBodyBackoff = []time.Duration{
+	50 * time.Millisecond,
+	150 * time.Millisecond,
+	450 * time.Millisecond,
+}
+
+// readExactOrEOF fills dst from r until len(dst) bytes are read, r returns
+// io.EOF (clean end of stream), or r returns a non-EOF error (transport failure).
+// Unlike io.ReadFull, a clean io.EOF after a partial read returns (n, true, nil)
+// instead of io.ErrUnexpectedEOF so callers distinguish short objects from
+// mid-stream transport drops.
+func readExactOrEOF(r io.Reader, dst []byte) (int, bool, error) {
+	var (
+		total      int
+		emptyReads int
+	)
+	for total < len(dst) {
+		n, err := r.Read(dst[total:])
+		if n > 0 {
+			total += n
+			emptyReads = 0
+		}
+		if err == io.EOF {
+			return total, true, nil
+		}
+		if err != nil {
+			return total, false, err
+		}
+		if n == 0 {
+			emptyReads++
+			if emptyReads >= maxConsecutiveEmptyReads {
+				return total, false, io.ErrNoProgress
+			}
+		}
+	}
+	return total, false, nil
+}
+
+func isRetryableMidBodyReadErr(err error) bool {
+	if err == nil || errors.Is(err, io.EOF) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if provider.IsNotFound(err) || provider.IsAccessDenied(err) || provider.IsInvalidCredentials(err) || credentialErrCode(err) != "" {
+		return false
+	}
+	return errors.Is(err, io.ErrUnexpectedEOF) ||
+		transfer.IsTransientNetworkError(err) ||
+		provider.IsThrottled(err) ||
+		provider.IsProviderUnavailable(err)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider, key string, prober *probe.Prober, cfg *probe.Config, initialVars map[string]string) (*contentProbeTaskResult, error) {
 	ranger, ok := prov.(provider.ObjectRanger)
 	if !ok {
@@ -464,38 +543,25 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 		lastProbeRes *probe.Result
 	)
 	termination := probe.TerminationStreamExhausted
-	for start := int64(0); start < readLimit; {
-		end := start + chunkBytes - 1
-		if end >= readLimit {
-			end = readLimit - 1
-		}
-		body, _, err := ranger.GetRange(ctx, key, start, end)
-		if err != nil {
-			return &contentProbeTaskResult{meta: meta, bytesRead: bytesRead}, err
-		}
-		chunk, readErr := io.ReadAll(body)
-		_ = body.Close()
-		if readErr != nil {
-			return &contentProbeTaskResult{meta: meta, bytesRead: bytesRead + int64(len(chunk))}, readErr
-		}
-		if len(chunk) == 0 {
-			termination = probe.TerminationStreamExhausted
-			break
-		}
+
+	// feedChunk advances the stream session by one logical chunk and returns:
+	// - doneResult != nil when all required extractors resolved (caller returns immediately);
+	// - stop == true when a parse error or readLimit ends the loop.
+	feedChunk := func(chunk []byte) (doneResult *contentProbeTaskResult, stop bool) {
 		bytesRead += int64(len(chunk))
 		atReadLimit := bytesRead >= readLimit
 
-		res, err := session.FeedChunk(chunk, bytesRead, "", atReadLimit, func(err error) bool {
+		res, feedErr := session.FeedChunk(chunk, bytesRead, "", atReadLimit, func(err error) bool {
 			return !atReadLimit && isIncompleteProbeParseError(err)
 		})
-		if err != nil {
-			lastErr = err
-			if isIncompleteProbeParseError(err) && atReadLimit && !exhaustsObject {
+		if feedErr != nil {
+			lastErr = feedErr
+			if isIncompleteProbeParseError(feedErr) && atReadLimit && !exhaustsObject {
 				termination = probe.TerminationMaxBytesReached
 			} else {
 				termination = probe.TerminationParseError
 			}
-			break
+			return nil, true
 		}
 		rememberBytesAtResolution(res, resolvedAt)
 		lastProbeRes = res
@@ -508,9 +574,9 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 				if failureErr == nil {
 					failureErr = fmt.Errorf("required extractors unresolved")
 				}
-				return &contentProbeTaskResult{vars: res.Vars, audit: &res.Audit, meta: meta, bytesRequested: cfg.ReadStrategy.MaxBytesValue, bytesRead: bytesRead, routingClass: routingClass, extractErr: failureErr}, nil
+				return &contentProbeTaskResult{vars: res.Vars, audit: &res.Audit, meta: meta, bytesRequested: cfg.ReadStrategy.MaxBytesValue, bytesRead: bytesRead, routingClass: routingClass, extractErr: failureErr}, true
 			}
-			return &contentProbeTaskResult{vars: res.Vars, audit: &res.Audit, meta: meta, bytesRequested: cfg.ReadStrategy.MaxBytesValue, bytesRead: bytesRead, routingClass: routingClass, quarantinePrefix: quarantinePrefixForRouting(routingClass, cfg)}, nil
+			return &contentProbeTaskResult{vars: res.Vars, audit: &res.Audit, meta: meta, bytesRequested: cfg.ReadStrategy.MaxBytesValue, bytesRead: bytesRead, routingClass: routingClass, quarantinePrefix: quarantinePrefixForRouting(routingClass, cfg)}, true
 		}
 		if atReadLimit {
 			if exhaustsObject {
@@ -518,9 +584,109 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 			} else {
 				termination = probe.TerminationMaxBytesReached
 			}
-			break
+			return nil, true
 		}
-		start += int64(len(chunk))
+		return nil, false
+	}
+
+	// Request 1: read the first logical chunk [0, min(chunkBytes, readLimit)-1]
+	// and drain it to EOF so HTTP/1.1 keep-alive connection reuse stays intact
+	// for the common early-resolving case.
+	if readLimit > 0 {
+		firstEnd := chunkBytes - 1
+		if firstEnd >= readLimit {
+			firstEnd = readLimit - 1
+		}
+		firstExpected := firstEnd + 1
+		firstBody, _, err := ranger.GetRange(ctx, key, 0, firstEnd)
+		if err != nil {
+			return &contentProbeTaskResult{meta: meta, bytesRead: bytesRead}, err
+		}
+		firstBuf := make([]byte, firstExpected)
+		firstN, firstEOF, firstErr := readExactOrEOF(firstBody, firstBuf)
+		_ = firstBody.Close()
+		if firstErr != nil {
+			return &contentProbeTaskResult{meta: meta, bytesRead: bytesRead + int64(firstN)}, firstErr
+		}
+		if firstN == 0 {
+			termination = probe.TerminationStreamExhausted
+		} else if doneResult, stop := feedChunk(firstBuf[:firstN]); doneResult != nil {
+			return doneResult, nil
+		} else if !stop && firstEOF && int64(firstN) < firstExpected {
+			// Object ended cleanly before firstExpected (e.g., unknown meta.Size
+			// shorter than chunk_bytes): do not open a second request.
+			termination = probe.TerminationStreamExhausted
+		} else if !stop && bytesRead < readLimit {
+			// Request 2: open at most one bounded ranged read [bytesRead, readLimit-1]
+			// and consume it in exact chunkBytes logical steps.
+			streamOffset := bytesRead
+			streamBody, _, openErr := ranger.GetRange(ctx, key, streamOffset, readLimit-1)
+			if openErr != nil {
+				return &contentProbeTaskResult{meta: meta, bytesRead: bytesRead}, openErr
+			}
+			limitedBody := io.LimitReader(streamBody, readLimit-streamOffset)
+			closeStreamBody := func() {
+				if streamBody != nil {
+					_ = streamBody.Close()
+					streamBody = nil
+					limitedBody = nil
+				}
+			}
+			defer closeStreamBody()
+
+			midBodyRetries := 0
+			for bytesRead < readLimit {
+				want := chunkBytes
+				if rem := readLimit - bytesRead; rem < want {
+					want = rem
+				}
+				chunkBuf := make([]byte, want)
+				filled := 0
+				streamEOF := false
+				for filled < int(want) {
+					n, eof, readErr := readExactOrEOF(limitedBody, chunkBuf[filled:])
+					filled += n
+					streamOffset += int64(n)
+					if eof {
+						streamEOF = true
+						break
+					}
+					if readErr == nil {
+						break
+					}
+					if !isRetryableMidBodyReadErr(readErr) || midBodyRetries >= maxUntilResolvedMidBodyRetries || streamOffset >= readLimit {
+						return &contentProbeTaskResult{meta: meta, bytesRead: bytesRead + int64(filled)}, readErr
+					}
+					closeStreamBody()
+					backoff := untilResolvedMidBodyBackoff[midBodyRetries]
+					midBodyRetries++
+					if err := sleepWithContext(ctx, backoff); err != nil {
+						return &contentProbeTaskResult{meta: meta, bytesRead: bytesRead + int64(filled)}, err
+					}
+					nextBody, _, reopenErr := ranger.GetRange(ctx, key, streamOffset, readLimit-1)
+					if reopenErr != nil {
+						return &contentProbeTaskResult{meta: meta, bytesRead: bytesRead + int64(filled)}, reopenErr
+					}
+					streamBody = nextBody
+					limitedBody = io.LimitReader(streamBody, readLimit-streamOffset)
+				}
+				if filled == 0 {
+					termination = probe.TerminationStreamExhausted
+					break
+				}
+				doneResult, stop := feedChunk(chunkBuf[:filled])
+				if doneResult != nil {
+					return doneResult, nil
+				}
+				if stop {
+					break
+				}
+				if streamEOF {
+					termination = probe.TerminationStreamExhausted
+					break
+				}
+			}
+		}
 	}
 
 	if bytesRead >= cfg.ReadStrategy.MaxBytesValue && !exhaustsObject {

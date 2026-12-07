@@ -122,7 +122,7 @@ func TestAggregateRequestRateCeiling(t *testing.T) {
 // leave listing permits idle. Lanes bound journal writers, not listing capacity.
 func TestLaneCapDoesNotReduceListBudgetUtilization(t *testing.T) {
 	const concurrency = 8
-	corpus := Corpus{Prefixes: 16, ObjectsPerPrefix: 200, PageSize: 100, PageLatency: 5 * time.Millisecond}
+	corpus := Corpus{Prefixes: 16, ObjectsPerPrefix: 200, PageSize: 100, PageLatency: 25 * time.Millisecond}
 
 	for _, lanes := range []int{1, 2, 8} {
 		res, err := Run(context.Background(), RunSpec{
