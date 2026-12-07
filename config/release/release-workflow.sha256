@@ -1,3 +1,3 @@
-4e34d01e07d217bd86970bad96bd67f05b69747a1fccf29ed42d17ce6738993d  .github/workflows/ci.yml
-c09852fe46951470c639275777cea663ddb4ebbbee9adbb1158c1f9872c94e31  .github/workflows/dependency-security.yml
+a1c28e7527a07bc9757c47486217bbae8efc1a742827c466c3ce5971fd374b27  .github/workflows/ci.yml
+345c74c8a332d4cbc36467eb31fa809d2fcfc9d672b95389a45342f9b9316c3f  .github/workflows/dependency-security.yml
 9948b3b4800d1f36af5937e1e5a9ee7ca9f399721013d3bcedcbe0619f65b44a  .github/workflows/release.yml

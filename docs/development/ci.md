@@ -7,10 +7,10 @@ This document explains the CI/CD setup for this repository.
 This repository uses the **goneat-tools-runner container** for CI jobs. Specifically the **glibc variant** at the current fulmen-toolbox release:
 
 ```
-ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
 ```
 
-That image ships **goneat v0.6.8** (fulmen-toolbox v0.5.15); the local/bootstrap pin is **goneat v0.6.8** (`Makefile` `GONEAT_VERSION` / sfetch).
+That image ships **goneat v0.6.11** (fulmen-toolbox v0.5.18); the local/bootstrap pin is **goneat v0.6.11** (`Makefile` `GONEAT_VERSION` / sfetch).
 
 See [Image variant](#image-variant-musl-default-vs--glibc) below for why gonimbus uses `-glibc` rather than the default musl image.
 
@@ -45,7 +45,7 @@ This template uses `options: --user 1001` for `goneat-tools-runner` container jo
 
 ```yaml
 container:
-  image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+  image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
   options: --user 1001
 ```
 
@@ -65,7 +65,7 @@ The workaround is small but mandatory for every job that runs Go:
 jobs:
   build-test:
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
       options: --user 1001
     env:
       GOPATH: ${{ github.workspace }}/../_go
@@ -126,20 +126,23 @@ Pick one per workflow file; both are correct. The job-level default is preferred
 
 ### `CGO_ENABLED=0` for release cross-compiles
 
-The `-glibc` image sets `CGO_ENABLED=1` image-wide. That image-wide pin cascades into the cross-compile targets in `make release-build` — a step like `GOOS=darwin GOARCH=amd64 go build` inherits `CGO_ENABLED=1` and asks for `clang` (cgo's default C compiler for the darwin target). The image does not ship clang, and the non-root runner user cannot `apt-get install` it. The release workflow fails with:
+This repository's `.github/workflows/release.yml` builds on plain `ubuntu-24.04` with `actions/setup-go` (`1.26.11`) and `CGO_ENABLED=0`.
+
+For downstream workflows that run release cross-compiles inside the `-glibc` container image, note that the image sets `CGO_ENABLED=1` image-wide. That image-wide pin cascades into cross-compile targets in `make release-build` — a step like `GOOS=darwin GOARCH=amd64 go build` inherits `CGO_ENABLED=1` and asks for `clang` (cgo's default C compiler for the darwin target). The image does not ship clang, and the non-root runner user cannot `apt-get install` it. The workflow fails with:
 
 ```
 cgo: C compiler "clang" not found: exec: "clang": executable file not found in $PATH
 make: *** [Makefile:199: release-build] Error 1
 ```
 
-Pin `CGO_ENABLED=0` at the release job's `env:` block so all release cross-compiles default to the pure-Go path:
+In downstream container-based release jobs, pin `CGO_ENABLED=0` at the job's `env:` block so all release cross-compiles default to the pure-Go path:
 
 ```yaml
+# Downstream example: release cross-compile inside the -glibc container
 jobs:
   release:
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15@sha256:8c6324556e0e8c951b0ad2225f1cb87fad13445b6dcbc83717ace41c6959608e
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
       options: --user 1001
     env:
       GOPATH: ${{ github.workspace }}/../_go
@@ -171,7 +174,7 @@ Add `set -euo pipefail` at the top of every multi-line `run` script. This catche
 2. **build-test**: Builds and tests the application using container tools + goneat
 3. **cloud-integration**: Runs cloud integration tests against moto (S3 emulation)
 
-Note: `actions/setup-go` installs Go inside the container job, and `golangci-lint-action` installs `golangci-lint` (not currently included in the runner image).
+Note: `actions/setup-go` installs Go inside the container job, and `golangci-lint-action` pins `golangci-lint v2.15.0` (overriding the `v2.14.0` bundled in `goneat-tools-runner-glibc:v0.5.18`).
 
 ### CGO Parity Tests
 
@@ -316,7 +319,7 @@ For local development, you have two options:
 
    ```bash
    docker run --rm -v "$(pwd)":/work -w /work --entrypoint "" \
-     ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.15 yamlfmt -lint .
+     ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18 yamlfmt -lint .
    ```
 
 2. **Install tools locally via sfetch + goneat**:
@@ -330,7 +333,7 @@ For local development, you have two options:
    sfetch --self-verify
 
    # Install goneat via sfetch
-   sfetch --repo fulmenhq/goneat --tag v0.6.8 --dest-dir "$HOME/.local/bin"
+   sfetch --repo fulmenhq/goneat --tag v0.6.11 --dest-dir "$HOME/.local/bin"
 
    # Install foundation tools via goneat
    goneat doctor tools --scope foundation --install --install-package-managers --yes

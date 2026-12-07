@@ -59,7 +59,7 @@ BINDIR_RESOLVE = \
 	fi
 
 # Tooling - minimum versions (won't downgrade existing installs)
-GONEAT_VERSION ?= v0.6.8
+GONEAT_VERSION ?= v0.6.11
 
 SFETCH_RESOLVE = \
 	$(BINDIR_RESOLVE); \
