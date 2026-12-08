@@ -266,7 +266,7 @@ func (s *StreamSession) evaluate(bytesRead int64, terminationReason string, inco
 				})
 				continue
 			}
-			return nil, fmt.Errorf("extract %s: %w", ex.Name(), err)
+			return nil, &ExtractError{Extractor: ex.Name(), Err: err}
 		}
 		item := ExtractorAudit{
 			Name:      entry.cfg.Name,

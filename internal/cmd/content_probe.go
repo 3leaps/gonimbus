@@ -800,6 +800,13 @@ func isIncompleteProbeParseError(err error) bool {
 	if err == nil {
 		return false
 	}
+	var extractErr *probe.ExtractError
+	for errors.As(err, &extractErr) && extractErr.Err != nil {
+		err = extractErr.Err
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "unexpected eof") ||
 		strings.Contains(msg, "unexpected end") ||

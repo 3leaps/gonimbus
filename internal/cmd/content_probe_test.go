@@ -911,6 +911,22 @@ func TestContentProbeUntilResolvedJSONPath(t *testing.T) {
 		require.Equal(t, probe.TerminationParseError, got.audit.TerminationReason)
 	})
 
+	t.Run("extractor name containing eof does not misclassify syntax error as incomplete", func(t *testing.T) {
+		data := []byte(`{"id": ]}`)
+		prov := newRangeProbeProvider("source/dob-bad.json", data)
+		cfg := &probe.Config{
+			ReadStrategy: probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "8", ChunkBytes: "8"},
+			Extract:      []probe.ExtractorConfig{{Name: "dateofbirth", Type: "json_path", JSONPath: "$.id", Required: true}},
+		}
+		p, err := probe.NewNormalizedWithRewriteCaptures(cfg, nil)
+		require.NoError(t, err)
+
+		got, err := runContentProbeUntilResolved(context.Background(), prov, "source/dob-bad.json", p, cfg, nil)
+		require.NoError(t, err)
+		require.Error(t, got.extractErr)
+		require.Equal(t, probe.TerminationParseError, got.audit.TerminationReason)
+	})
+
 	t.Run("optional missing field at max_bytes preserves resolved required field", func(t *testing.T) {
 		data := []byte(`{"id":"ok","padding":"` + strings.Repeat("0123456789", 8) + `"}`)
 		prov := newRangeProbeProvider("source/opt.json", data)

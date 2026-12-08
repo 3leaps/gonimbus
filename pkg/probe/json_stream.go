@@ -9,6 +9,11 @@ import (
 	"strings"
 )
 
+// maxJSONNestingDepth caps JSON container nesting depth in the streaming token
+// walker (matching encoding/json's Decoder.Decode limit) so deeply nested
+// inputs fail cleanly with parse_error instead of exhausting stack or memory.
+const maxJSONNestingDepth = 10000
+
 // jsonIntegerPattern matches canonical RFC 8259 integer literals with no
 // fraction or exponent. Matching literals are emitted verbatim so integers
 // above 2^53 do not lose precision through float64 conversion.
@@ -133,6 +138,7 @@ const (
 type jsonTokenWalker struct {
 	dec          *json.Decoder
 	eofCheck     func() bool
+	maxDepth     int
 	stack        []jsonFrame
 	tokenCount   int64
 	topLevelDone bool
@@ -144,6 +150,7 @@ func newJSONTokenWalker(r io.Reader, eofCheck func() bool) *jsonTokenWalker {
 	return &jsonTokenWalker{
 		dec:      dec,
 		eofCheck: eofCheck,
+		maxDepth: maxJSONNestingDepth,
 	}
 }
 
@@ -171,6 +178,9 @@ func (w *jsonTokenWalker) walk(shouldStop func() bool, onEvent func(kind jsonTok
 		case json.Delim:
 			switch t {
 			case '{':
+				if w.maxDepth > 0 && len(w.stack) >= w.maxDepth {
+					return fmt.Errorf("exceeded max nesting depth %d", w.maxDepth)
+				}
 				if onEvent != nil {
 					if err := onEvent(jsonEventObjectStart, w.stack, nil); err != nil {
 						return err
@@ -178,6 +188,9 @@ func (w *jsonTokenWalker) walk(shouldStop func() bool, onEvent func(kind jsonTok
 				}
 				w.stack = append(w.stack, jsonFrame{kind: jsonFrameObject, expectKey: true})
 			case '[':
+				if w.maxDepth > 0 && len(w.stack) >= w.maxDepth {
+					return fmt.Errorf("exceeded max nesting depth %d", w.maxDepth)
+				}
 				if onEvent != nil {
 					if err := onEvent(jsonEventArrayStart, w.stack, nil); err != nil {
 						return err
@@ -216,6 +229,9 @@ func (w *jsonTokenWalker) walk(shouldStop func() bool, onEvent func(kind jsonTok
 				}
 				continue
 			}
+			if err := validatePostValueDelimiter(w.dec, w.stack); err != nil {
+				return err
+			}
 			if onEvent != nil {
 				if err := onEvent(jsonEventValue, w.stack, t); err != nil {
 					return err
@@ -230,6 +246,9 @@ func (w *jsonTokenWalker) walk(shouldStop func() bool, onEvent func(kind jsonTok
 			if len(w.stack) > 0 && w.eofCheck != nil && w.eofCheck() && !decoderHasBufferedBytes(w.dec) {
 				return io.ErrUnexpectedEOF
 			}
+			if err := validatePostValueDelimiter(w.dec, w.stack); err != nil {
+				return err
+			}
 			if onEvent != nil {
 				if err := onEvent(jsonEventValue, w.stack, t); err != nil {
 					return err
@@ -238,6 +257,9 @@ func (w *jsonTokenWalker) walk(shouldStop func() bool, onEvent func(kind jsonTok
 			w.advanceParent()
 		default:
 			// bool or nil (JSON null)
+			if err := validatePostValueDelimiter(w.dec, w.stack); err != nil {
+				return err
+			}
 			if onEvent != nil {
 				if err := onEvent(jsonEventValue, w.stack, t); err != nil {
 					return err
@@ -273,6 +295,43 @@ func decoderHasBufferedBytes(dec *json.Decoder) bool {
 	var b [1]byte
 	n, _ := dec.Buffered().Read(b[:])
 	return n > 0
+}
+
+func peekBufferedByte(dec *json.Decoder) (byte, bool) {
+	if dec == nil {
+		return 0, false
+	}
+	var b [1]byte
+	n, _ := dec.Buffered().Read(b[:])
+	return b[0], n > 0
+}
+
+// validatePostValueDelimiter checks that any buffered lookahead byte following
+// a scalar token is a legal JSON structural delimiter for the active container.
+// This rejects malformed suffixes such as 01, -01, 123x, 1.2.3, "ok"x, truex,
+// and nullx before early settlement can stop the decoder.
+func validatePostValueDelimiter(dec *json.Decoder, stack []jsonFrame) error {
+	b, ok := peekBufferedByte(dec)
+	if !ok {
+		return nil
+	}
+	switch b {
+	case ' ', '\t', '\r', '\n':
+		return nil
+	case ',':
+		if len(stack) > 0 {
+			return nil
+		}
+	case '}':
+		if len(stack) > 0 && stack[len(stack)-1].kind == jsonFrameObject {
+			return nil
+		}
+	case ']':
+		if len(stack) > 0 && stack[len(stack)-1].kind == jsonFrameArray {
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid character %q after JSON value", b)
 }
 
 // ---------------------------------------------------------------------------
@@ -463,48 +522,15 @@ const (
 )
 
 type jsonChunkReader struct {
-	cr       *chunkReader
-	lexState jsonLexState
-	wordBuf  [8]byte
-	wordLen  int
+	cr           *chunkReader
+	lexState     jsonLexState
+	wordBuf      [8]byte
+	wordLen      int
+	lastWasSpace bool
 }
 
 func newJSONChunkReader(cr *chunkReader) *jsonChunkReader {
 	return &jsonChunkReader{cr: cr}
-}
-
-func (r *jsonChunkReader) lexAdvance(p []byte) {
-	for _, b := range p {
-		switch r.lexState {
-		case jsonLexInString:
-			switch b {
-			case '\\':
-				r.lexState = jsonLexStringEscape
-			case '"':
-				r.lexState = jsonLexJustClosedString
-			}
-		case jsonLexStringEscape:
-			r.lexState = jsonLexInString
-		default:
-			switch b {
-			case '"':
-				r.lexState = jsonLexInString
-				r.wordLen = 0
-			case ' ', '\t', '\r', '\n', '{', '}', '[', ']', ':', ',':
-				r.lexState = jsonLexNormal
-				r.wordLen = 0
-			default:
-				if r.lexState != jsonLexInWord {
-					r.lexState = jsonLexInWord
-					r.wordLen = 0
-				}
-				if r.wordLen < len(r.wordBuf) {
-					r.wordBuf[r.wordLen] = b
-				}
-				r.wordLen++
-			}
-		}
-	}
 }
 
 func (r *jsonChunkReader) endsAtSelfDelimitedScalar() bool {
@@ -523,25 +549,91 @@ func (r *jsonChunkReader) endsAtSelfDelimitedScalar() bool {
 	return false
 }
 
+// Read copies bytes from the chunk stream into p while collapsing consecutive
+// insignificant JSON whitespace outside strings into at most one space byte.
+// Collapsing inter-token whitespace prevents encoding/json.Decoder.peek from
+// retaining and rescanning arbitrarily long whitespace runs in O(N^2) time.
 func (r *jsonChunkReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	for len(r.cr.pending) == 0 {
-		if !r.cr.eof && r.endsAtSelfDelimitedScalar() {
-			r.lexState = jsonLexNormal
-			r.wordLen = 0
-			p[0] = ' '
-			return 1, nil
+	for {
+		for len(r.cr.pending) == 0 {
+			if !r.cr.eof && r.endsAtSelfDelimitedScalar() {
+				r.lexState = jsonLexNormal
+				r.wordLen = 0
+				r.lastWasSpace = true
+				p[0] = ' '
+				return 1, nil
+			}
+			if err := r.cr.nextChunk(); err != nil {
+				return 0, err
+			}
 		}
-		if err := r.cr.nextChunk(); err != nil {
-			return 0, err
+
+		out := 0
+		consumed := 0
+		for consumed < len(r.cr.pending) && out < len(p) {
+			b := r.cr.pending[consumed]
+			consumed++
+			switch r.lexState {
+			case jsonLexInString:
+				p[out] = b
+				out++
+				r.lastWasSpace = false
+				switch b {
+				case '\\':
+					r.lexState = jsonLexStringEscape
+				case '"':
+					r.lexState = jsonLexJustClosedString
+				}
+			case jsonLexStringEscape:
+				p[out] = b
+				out++
+				r.lastWasSpace = false
+				r.lexState = jsonLexInString
+			default:
+				switch b {
+				case ' ', '\t', '\r', '\n':
+					r.lexState = jsonLexNormal
+					r.wordLen = 0
+					if !r.lastWasSpace {
+						p[out] = ' '
+						out++
+						r.lastWasSpace = true
+					}
+				case '"':
+					p[out] = b
+					out++
+					r.lastWasSpace = false
+					r.lexState = jsonLexInString
+					r.wordLen = 0
+				case '{', '}', '[', ']', ':', ',':
+					p[out] = b
+					out++
+					r.lastWasSpace = false
+					r.lexState = jsonLexNormal
+					r.wordLen = 0
+				default:
+					p[out] = b
+					out++
+					r.lastWasSpace = false
+					if r.lexState != jsonLexInWord {
+						r.lexState = jsonLexInWord
+						r.wordLen = 0
+					}
+					if r.wordLen < len(r.wordBuf) {
+						r.wordBuf[r.wordLen] = b
+					}
+					r.wordLen++
+				}
+			}
+		}
+		r.cr.pending = r.cr.pending[consumed:]
+		if out > 0 {
+			return out, nil
 		}
 	}
-	n := copy(p, r.cr.pending)
-	r.cr.pending = r.cr.pending[n:]
-	r.lexAdvance(p[:n])
-	return n, nil
 }
 
 type jsonStreamRunner struct {

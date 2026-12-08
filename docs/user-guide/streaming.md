@@ -706,9 +706,11 @@ Streaming extractor support covers `xml_xpath`, `json_path`, and `regex`. For
   `null` or an empty/whitespace string, the field settles as missing and the
   probe stops early once every required field is settled rather than scanning to
   `max_bytes`.
-- Strict RFC 8259 JSON is enforced (leading UTF-8 BOM is rejected as a syntax
-  error). Incomplete JSON at `max_bytes` reports `max_bytes_reached`; truncated
-  or malformed JSON at object EOF reports `parse_error`.
+- JSON parsing follows Go's `encoding/json` semantics: leading UTF-8 BOM is
+  rejected as `parse_error`, and invalid raw UTF-8 byte sequences inside JSON
+  strings are replaced with `U+FFFD` in both `fixed_window` and `until_resolved`.
+  Incomplete JSON at `max_bytes` reports `max_bytes_reached`; truncated or
+  malformed JSON at object EOF reports `parse_error`.
 
 For XML documents where the routing value may appear under one of several
 tag names, use `xpath_priority` instead of scalar `xpath`:

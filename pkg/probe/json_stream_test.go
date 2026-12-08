@@ -840,3 +840,141 @@ func TestJSONStreamSyntaxErrorAtMaxBytesPreservesParseError(t *testing.T) {
 	require.Error(t, out.finalErr)
 	require.Equal(t, TerminationParseError, out.termination)
 }
+
+func TestJSONStreamNestingDepthLimit(t *testing.T) {
+	deepDepth := maxJSONNestingDepth + 1
+	cases := []struct {
+		name string
+		path string
+		data []byte
+	}{
+		{
+			name: "unselected deeply nested array",
+			path: "$.target",
+			data: []byte(`{"pad":` + strings.Repeat("[", deepDepth) + `1` + strings.Repeat("]", deepDepth) + `,"target":"ok"}`),
+		},
+		{
+			name: "unselected deeply nested object",
+			path: "$.target",
+			data: []byte(`{"pad":` + strings.Repeat(`{"a":`, deepDepth) + `1` + strings.Repeat("}", deepDepth) + `,"target":"ok"}`),
+		},
+		{
+			name: "selected composite deeply nested array",
+			path: "$.target",
+			data: []byte(`{"target":` + strings.Repeat("[", deepDepth) + `1` + strings.Repeat("]", deepDepth) + `}`),
+		},
+		{
+			name: "selected composite deeply nested object",
+			path: "$.target",
+			data: []byte(`{"target":` + strings.Repeat(`{"a":`, deepDepth) + `1` + strings.Repeat("}", deepDepth) + `}`),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "1MB", ChunkBytes: "4KB"},
+				Extract:      []ExtractorConfig{{Name: "target", Type: "json_path", JSONPath: tc.path, Required: true}},
+			}
+			p, err := New(cfg)
+			require.NoError(t, err)
+
+			out, _ := runJSONStreamLoop(p, tc.data, 4096, 1<<20, nil)
+			require.Error(t, out.finalErr)
+			require.Contains(t, out.finalErr.Error(), "exceeded max")
+			require.Equal(t, TerminationParseError, out.termination)
+			_, hasTarget := out.finalRes.Vars["target"]
+			require.False(t, hasTarget)
+		})
+	}
+
+	t.Run("walker explicit maxDepth guard enforces cap independently of stdlib", func(t *testing.T) {
+		w := newJSONTokenWalker(bytes.NewReader([]byte(`{"a":{"b":{"c":1}}}`)), nil)
+		w.maxDepth = 2
+		err := w.walk(nil, nil)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "exceeded max nesting depth 2")
+	})
+}
+
+func TestJSONStreamInvalidPostValueDelimiterRejected(t *testing.T) {
+	cases := []struct {
+		name       string
+		path       string
+		data       []byte
+		chunkSizes []int
+	}{
+		{name: "leading zero number 01", path: "$.n", data: []byte(`{"n":01}`), chunkSizes: []int{64, 6, 3}},
+		{name: "negative leading zero -01", path: "$.n", data: []byte(`{"n":-01}`), chunkSizes: []int{64, 7, 3}},
+		{name: "number with trailing ident 123x", path: "$.n", data: []byte(`{"n":123x}`), chunkSizes: []int{64, 8, 4}},
+		{name: "malformed float 1.2.3", path: "$.n", data: []byte(`{"n":1.2.3}`), chunkSizes: []int{64, 8, 4}},
+		{name: "string with trailing ident", path: "$.s", data: []byte(`{"s":"ok"x}`), chunkSizes: []int{64, 7, 4}},
+		{name: "bool with trailing ident truex", path: "$.b", data: []byte(`{"b":truex}`), chunkSizes: []int{64, 8, 4}},
+		{name: "null with trailing ident nullx", path: "$.z", data: []byte(`{"z":nullx}`), chunkSizes: []int{64, 8, 4}},
+	}
+
+	for _, tc := range cases {
+		for _, cs := range tc.chunkSizes {
+			t.Run(fmt.Sprintf("%s/chunk=%d", tc.name, cs), func(t *testing.T) {
+				cfg := Config{
+					ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "1024", ChunkBytes: fmt.Sprintf("%d", cs)},
+					Extract:      []ExtractorConfig{{Name: "v", Type: "json_path", JSONPath: tc.path, Required: true}},
+				}
+				p, err := New(cfg)
+				require.NoError(t, err)
+
+				out, _ := runJSONStreamLoop(p, tc.data, cs, 1024, nil)
+				require.Error(t, out.finalErr)
+				require.Equal(t, TerminationParseError, out.termination)
+				_, hasVar := out.finalRes.Vars["v"]
+				require.False(t, hasVar)
+			})
+		}
+	}
+}
+
+func TestJSONStreamAdversarialWhitespaceLinearScaling(t *testing.T) {
+	cfg := Config{
+		ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "4MB", ChunkBytes: "4KB"},
+		Extract:      []ExtractorConfig{{Name: "target", Type: "json_path", JSONPath: "$.target", Required: true}},
+	}
+	p, err := New(cfg)
+	require.NoError(t, err)
+
+	// 1 MiB leading whitespace + 1 MiB inter-token whitespace fed in 4 KiB chunks.
+	ws := strings.Repeat(" \t\r\n", 256*1024) // 1 MiB
+	doc := []byte(ws + "{" + ws + `"target"` + " : " + `"resolved-after-ws"` + "}")
+
+	out, stats := runJSONStreamLoop(p, doc, 4096, 4<<20, nil)
+	require.NoError(t, out.finalErr)
+	require.Equal(t, TerminationAllRequiredResolved, out.termination)
+	require.Equal(t, "resolved-after-ws", out.finalRes.Vars["target"])
+	require.Equal(t, int64(len(doc)), stats.JSONBytesFed)
+	require.LessOrEqual(t, stats.JSONTokenCount, int64(4), "collapsed whitespace should not inflate token count")
+}
+
+func TestJSONInvalidUTF8InStringReplacedWithFFFDInBothModes(t *testing.T) {
+	// Raw invalid UTF-8 byte 0xFF inside a JSON string is replaced with U+FFFD
+	// by Go's encoding/json in both fixed_window and until_resolved.
+	data := []byte("{\"s\":\"bad\xffbyte\"}")
+
+	fixedCfg := Config{
+		Extract: []ExtractorConfig{{Name: "s", Type: "json_path", JSONPath: "$.s", Required: true}},
+	}
+	fixedProber, err := New(fixedCfg)
+	require.NoError(t, err)
+	fixedVars, err := fixedProber.Probe(data)
+	require.NoError(t, err)
+	require.Equal(t, "bad\uFFFDbyte", fixedVars["s"])
+
+	streamCfg := Config{
+		ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "1024", ChunkBytes: "5"},
+		Extract:      []ExtractorConfig{{Name: "s", Type: "json_path", JSONPath: "$.s", Required: true}},
+	}
+	streamProber, err := New(streamCfg)
+	require.NoError(t, err)
+	out, _ := runJSONStreamLoop(streamProber, data, 5, 1024, nil)
+	require.NoError(t, out.finalErr)
+	require.Equal(t, TerminationAllRequiredResolved, out.termination)
+	require.Equal(t, "bad\uFFFDbyte", out.finalRes.Vars["s"])
+}

@@ -59,6 +59,22 @@ type Result struct {
 	Failures map[string]error
 }
 
+// ExtractError wraps an underlying extractor error with the extractor name so
+// callers can classify the underlying parse error without matching substrings
+// in the extractor name.
+type ExtractError struct {
+	Extractor string
+	Err       error
+}
+
+func (e *ExtractError) Error() string {
+	return fmt.Sprintf("extract %s: %v", e.Extractor, e.Err)
+}
+
+func (e *ExtractError) Unwrap() error {
+	return e.Err
+}
+
 type extractorObservation struct {
 	value             string
 	resolved          bool
@@ -191,7 +207,7 @@ func (p *Prober) probeDetailed(data []byte, bytesRead int64, terminationReason s
 				})
 				continue
 			}
-			return nil, fmt.Errorf("extract %s: %w", ex.Name(), err)
+			return nil, &ExtractError{Extractor: ex.Name(), Err: err}
 		}
 		item := ExtractorAudit{
 			Name:      entry.cfg.Name,
