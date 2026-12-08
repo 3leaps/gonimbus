@@ -45,7 +45,7 @@ func runJSONStreamLoop(p *Prober, data []byte, chunkBytes, maxBytes int, initial
 		atReadLimit := int(bytesRead) >= readLimit
 
 		res, err := session.FeedChunk(chunk, bytesRead, "", atReadLimit, func(err error) bool {
-			return !atReadLimit && isIncompleteTestErr(err)
+			return (!atReadLimit || !exhaustsObject) && isIncompleteTestErr(err)
 		})
 		if err != nil {
 			lastErr = err
@@ -85,7 +85,7 @@ func runJSONStreamLoop(p *Prober, data []byte, chunkBytes, maxBytes int, initial
 		start += len(chunk)
 	}
 
-	if int(bytesRead) >= maxBytes && !exhaustsObject {
+	if termination != TerminationParseError && int(bytesRead) >= maxBytes && !exhaustsObject {
 		termination = TerminationMaxBytesReached
 	}
 	res, err := session.Finalize(bytesRead, termination)
@@ -738,4 +738,105 @@ func TestJSONStreamNoGoroutineLeak(t *testing.T) {
 	time.Sleep(20 * time.Millisecond)
 	after := runtime.NumGoroutine()
 	require.LessOrEqual(t, after, before+2, "JSON decoder goroutines leaked: before=%d after=%d", before, after)
+}
+
+func TestStreamSessionRegexDerivedDoesNotSettlePrematurely(t *testing.T) {
+	cfg := Config{
+		ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "64", ChunkBytes: "7"},
+		Extract: []ExtractorConfig{
+			{Name: "date", Type: "regex", Pattern: `DATE=([0-9]+)`, Group: 1, Required: true},
+		},
+		Derived: []DerivedConfig{
+			{Name: "year", From: "date", Transform: TransformSubstring, Args: map[string]any{"start": 0, "end": 4}},
+		},
+	}
+	p, err := New(cfg)
+	require.NoError(t, err)
+
+	// Chunk 1 (7 bytes) is "DATE=20": regex matches "20", year=substring(0,4)
+	// fails on chunk 1. The session must NOT treat the regex match as settled
+	// and must continue reading chunk 2 ("26;") so year resolves to "2026".
+	out, _ := runJSONStreamLoop(p, []byte("DATE=2026;"), 7, 64, nil)
+	require.NoError(t, out.finalErr)
+	require.Equal(t, TerminationAllRequiredResolved, out.termination)
+	require.Equal(t, "2026", out.finalRes.Vars["date"])
+	require.Equal(t, "2026", out.finalRes.Vars["year"])
+}
+
+func TestJSONStreamOptionalMissingDoesNotDiscardRequiredAtMaxBytes(t *testing.T) {
+	cfg := Config{
+		ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "32", ChunkBytes: "32"},
+		Extract: []ExtractorConfig{
+			{Name: "id", Type: "json_path", JSONPath: "$.id", Required: true},
+			{Name: "missing", Type: "json_path", JSONPath: "$.missing", Required: false},
+		},
+	}
+	p, err := New(cfg)
+	require.NoError(t, err)
+
+	// First 32 bytes: `{"id":"ok","padding":"0123456789` (truncated mid-string at max_bytes)
+	data := []byte(`{"id":"ok","padding":"` + strings.Repeat("0123456789", 8) + `"}`)
+	out, _ := runJSONStreamLoop(p, data, 32, 32, nil)
+	require.NoError(t, out.finalErr)
+	require.Equal(t, TerminationAllRequiredResolved, out.termination)
+	require.Equal(t, "ok", out.finalRes.Vars["id"])
+
+	routing, failed := p.ApplyMissingPolicies(out.finalRes.Vars, &out.finalRes.Audit)
+	require.False(t, failed)
+	require.Equal(t, "normal", routing)
+}
+
+func TestJSONStreamSelfDelimitedScalarsAtExactChunkBoundary(t *testing.T) {
+	pad := `,"padding":"` + strings.Repeat("x", 256) + `"}`
+	cases := []struct {
+		name            string
+		prefix          string
+		wantTermination string
+		wantVal         string
+	}{
+		{name: "null at exact boundary", prefix: `{"id":null`, wantTermination: TerminationAllRequiredSettled},
+		{name: "empty string at exact boundary", prefix: `{"id":""`, wantTermination: TerminationAllRequiredSettled},
+		{name: "whitespace string at exact boundary", prefix: `{"id":"   "`, wantTermination: TerminationAllRequiredSettled},
+		{name: "string value at exact boundary", prefix: `{"id":"ok"`, wantTermination: TerminationAllRequiredResolved, wantVal: "ok"},
+		{name: "true at exact boundary", prefix: `{"id":true`, wantTermination: TerminationAllRequiredResolved, wantVal: "true"},
+		{name: "false at exact boundary", prefix: `{"id":false`, wantTermination: TerminationAllRequiredResolved, wantVal: "false"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			chunkLen := len(tc.prefix)
+			cfg := Config{
+				ReadStrategy:     ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "4096", ChunkBytes: fmt.Sprintf("%d", chunkLen)},
+				QuarantinePrefix: "_unresolved/",
+				Extract:          []ExtractorConfig{{Name: "id", Type: "json_path", JSONPath: "$.id", Required: true, OnMissing: OnMissingQuarantine}},
+			}
+			p, err := New(cfg)
+			require.NoError(t, err)
+
+			data := []byte(tc.prefix + pad)
+			out, stats := runJSONStreamLoop(p, data, chunkLen, 4096, nil)
+			require.NoError(t, out.finalErr)
+			require.Equal(t, tc.wantTermination, out.termination)
+			require.Equal(t, int64(chunkLen), out.bytesRead, "must settle/resolve on chunk 1 without reading chunk 2")
+			require.Equal(t, int64(chunkLen), stats.JSONBytesFed)
+			if tc.wantVal != "" {
+				require.Equal(t, tc.wantVal, out.finalRes.Vars["id"])
+			}
+		})
+	}
+}
+
+func TestJSONStreamSyntaxErrorAtMaxBytesPreservesParseError(t *testing.T) {
+	cfg := Config{
+		ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "8", ChunkBytes: "8"},
+		Extract:      []ExtractorConfig{{Name: "id", Type: "json_path", JSONPath: "$.id", Required: true}},
+	}
+	p, err := New(cfg)
+	require.NoError(t, err)
+
+	// 9-byte object; first 8 bytes `{"id": ]` contain a genuine syntax error right at max_bytes.
+	data := []byte(`{"id": ]}`)
+	out, _ := runJSONStreamLoop(p, data, 8, 8, nil)
+	require.Error(t, out.finalErr)
+	require.Equal(t, TerminationParseError, out.termination)
 }

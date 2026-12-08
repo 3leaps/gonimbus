@@ -7,11 +7,16 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/fulmenhq/gofulmen/schema"
 	"github.com/stretchr/testify/require"
 
 	"github.com/3leaps/gonimbus/pkg/output"
@@ -889,4 +894,140 @@ func TestContentProbeUntilResolvedJSONPath(t *testing.T) {
 		require.Error(t, got.extractErr)
 		require.Equal(t, probe.TerminationParseError, got.audit.TerminationReason)
 	})
+
+	t.Run("syntax error at exact max_bytes preserves parse_error", func(t *testing.T) {
+		data := []byte(`{"id": ]}`)
+		prov := newRangeProbeProvider("source/bad-at-max.json", data)
+		cfg := &probe.Config{
+			ReadStrategy: probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "8", ChunkBytes: "8"},
+			Extract:      []probe.ExtractorConfig{{Name: "id", Type: "json_path", JSONPath: "$.id", Required: true}},
+		}
+		p, err := probe.NewNormalizedWithRewriteCaptures(cfg, nil)
+		require.NoError(t, err)
+
+		got, err := runContentProbeUntilResolved(context.Background(), prov, "source/bad-at-max.json", p, cfg, nil)
+		require.NoError(t, err)
+		require.Error(t, got.extractErr)
+		require.Equal(t, probe.TerminationParseError, got.audit.TerminationReason)
+	})
+
+	t.Run("optional missing field at max_bytes preserves resolved required field", func(t *testing.T) {
+		data := []byte(`{"id":"ok","padding":"` + strings.Repeat("0123456789", 8) + `"}`)
+		prov := newRangeProbeProvider("source/opt.json", data)
+		cfg := &probe.Config{
+			ReadStrategy: probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "32", ChunkBytes: "32"},
+			Extract: []probe.ExtractorConfig{
+				{Name: "id", Type: "json_path", JSONPath: "$.id", Required: true},
+				{Name: "missing", Type: "json_path", JSONPath: "$.missing", Required: false},
+			},
+		}
+		p, err := probe.NewNormalizedWithRewriteCaptures(cfg, nil)
+		require.NoError(t, err)
+
+		got, err := runContentProbeUntilResolved(context.Background(), prov, "source/opt.json", p, cfg, nil)
+		require.NoError(t, err)
+		require.Nil(t, got.extractErr)
+		require.Equal(t, "ok", got.vars["id"])
+		require.Equal(t, "normal", got.routingClass)
+		require.Equal(t, probe.TerminationAllRequiredResolved, got.audit.TerminationReason)
+	})
+
+	t.Run("exact boundary null and empty string settle in one range request", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			prefix string
+		}{
+			{name: "null", prefix: `{"id":null`},
+			{name: "empty", prefix: `{"id":""`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				chunkLen := len(tc.prefix)
+				data := []byte(tc.prefix + `,"pad":"` + strings.Repeat("x", 256) + `"}`)
+				prov := newRangeProbeProvider("source/boundary.json", data)
+				cfg := &probe.Config{
+					ReadStrategy:     probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "4096", ChunkBytes: strconv.Itoa(chunkLen)},
+					QuarantinePrefix: "_unresolved/",
+					Extract:          []probe.ExtractorConfig{{Name: "id", Type: "json_path", JSONPath: "$.id", Required: true, OnMissing: probe.OnMissingQuarantine}},
+				}
+				p, err := probe.NewNormalizedWithRewriteCaptures(cfg, nil)
+				require.NoError(t, err)
+
+				got, err := runContentProbeUntilResolved(context.Background(), prov, "source/boundary.json", p, cfg, nil)
+				require.NoError(t, err)
+				require.Nil(t, got.extractErr)
+				require.Equal(t, probe.TerminationAllRequiredSettled, got.audit.TerminationReason)
+				require.Equal(t, "quarantine", got.routingClass)
+				require.Equal(t, int64(chunkLen), got.bytesRead)
+				require.Len(t, prov.ranges, 1, "must stop after chunk 1 without a second range request")
+			})
+		}
+	})
+
+	t.Run("all_required_settled audit validates against reflow-input and provenance schemas", func(t *testing.T) {
+		data := []byte(`{"id":null,"pad":"` + strings.Repeat("x", 512) + `"}`)
+		prov := newRangeProbeProvider("source/schema.json", data)
+		cfg := &probe.Config{
+			ReadStrategy:     probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "4096", ChunkBytes: "64"},
+			QuarantinePrefix: "_unresolved/",
+			Extract:          []probe.ExtractorConfig{{Name: "id", Type: "json_path", JSONPath: "$.id", Required: true, OnMissing: probe.OnMissingQuarantine}},
+		}
+		p, err := probe.NewNormalizedWithRewriteCaptures(cfg, nil)
+		require.NoError(t, err)
+
+		got, err := runContentProbeUntilResolved(context.Background(), prov, "source/schema.json", p, cfg, nil)
+		require.NoError(t, err)
+		require.Equal(t, probe.TerminationAllRequiredSettled, got.audit.TerminationReason)
+
+		reflowInputDoc := map[string]any{
+			"source_uri":        "s3://bucket/source/schema.json",
+			"source_key":        "source/schema.json",
+			"vars":              got.vars,
+			"routing_class":     got.routingClass,
+			"quarantine_prefix": got.quarantinePrefix,
+			"probe":             got.audit,
+		}
+		reflowInputRaw, err := json.Marshal(reflowInputDoc)
+		require.NoError(t, err)
+		validateAgainstGonimbusSchema(t, "reflow-input.v1.schema.json", reflowInputRaw)
+
+		provenanceDoc := map[string]any{
+			"schema":         "gonimbus.provenance.v1",
+			"schema_version": "1.0.0",
+			"source":         map[string]any{"uri": "s3://bucket/source/schema.json", "size": len(data)},
+			"destination":    map[string]any{"uri": "s3://bucket/dest/_unresolved/source/schema.json", "size": len(data)},
+			"run": map[string]any{
+				"run_id":       "run-test-001",
+				"ts":           "2026-12-08T12:00:00Z",
+				"tool_version": "0.6.0",
+			},
+			"routing": map[string]any{
+				"routing_class":     got.routingClass,
+				"quarantine_prefix": got.quarantinePrefix,
+			},
+			"vars":   got.vars,
+			"probe":  got.audit,
+			"action": "quarantined",
+		}
+		provenanceRaw, err := json.Marshal(provenanceDoc)
+		require.NoError(t, err)
+		validateAgainstGonimbusSchema(t, "provenance.v1.schema.json", provenanceRaw)
+	})
+}
+
+func validateAgainstGonimbusSchema(t *testing.T, schemaFile string, data []byte) {
+	t.Helper()
+	_, thisFile, _, ok := runtime.Caller(0)
+	require.True(t, ok)
+	root := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+	raw, err := os.ReadFile(filepath.Join(root, "schemas", "gonimbus", "v1.0.0", schemaFile))
+	require.NoError(t, err)
+	validator, err := schema.NewValidator(raw)
+	require.NoError(t, err)
+	diagnostics, err := validator.ValidateJSON(data)
+	require.NoError(t, err)
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Severity == schema.SeverityError {
+			t.Fatalf("%s validation failed: %s: %s", schemaFile, diagnostic.Pointer, diagnostic.Message)
+		}
+	}
 }

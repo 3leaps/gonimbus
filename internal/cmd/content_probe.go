@@ -557,7 +557,7 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 		atReadLimit := bytesRead >= readLimit
 
 		res, feedErr := session.FeedChunk(chunk, bytesRead, "", atReadLimit, func(err error) bool {
-			return !atReadLimit && isIncompleteProbeParseError(err)
+			return (!atReadLimit || !exhaustsObject) && isIncompleteProbeParseError(err)
 		})
 		if feedErr != nil {
 			lastErr = feedErr
@@ -701,7 +701,7 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 		}
 	}
 
-	if bytesRead >= cfg.ReadStrategy.MaxBytesValue && !exhaustsObject {
+	if termination != probe.TerminationParseError && bytesRead >= cfg.ReadStrategy.MaxBytesValue && !exhaustsObject {
 		termination = probe.TerminationMaxBytesReached
 	}
 	res, err := session.Finalize(bytesRead, termination)

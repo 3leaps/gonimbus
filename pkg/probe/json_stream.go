@@ -420,14 +420,128 @@ func newJSONStreamTarget(extractorIndex int, path *JSONPath) *jsonStreamTarget {
 	}
 }
 
-func (t *jsonStreamTarget) observation(streamErr error) (extractorObservation, error) {
+func isIncompleteJSONError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unexpected eof") ||
+		strings.Contains(msg, "unexpected end") ||
+		strings.Contains(msg, "eof")
+}
+
+func (t *jsonStreamTarget) observation(streamErr error, terminationReason string) (extractorObservation, error) {
 	if t.settled {
 		return extractorObservation{value: t.value, resolved: t.resolved}, nil
 	}
 	if streamErr != nil {
+		if terminationReason == TerminationMaxBytesReached && isIncompleteJSONError(streamErr) {
+			return extractorObservation{}, nil
+		}
 		return extractorObservation{}, streamErr
 	}
 	return extractorObservation{}, nil
+}
+
+// jsonChunkReader wraps chunkReader to emit a single RFC 8259 whitespace
+// separator when a chunk ends immediately after a self-delimited JSON scalar
+// ("...", true, false, or null). This allows encoding/json.Decoder.Token to
+// return that completed scalar immediately without blocking for a lookahead
+// byte from the next chunk, while leaving numbers (which require a real
+// delimiter or EOF) and incomplete strings/keywords untouched.
+type jsonLexState uint8
+
+const (
+	jsonLexNormal jsonLexState = iota
+	jsonLexInString
+	jsonLexStringEscape
+	jsonLexJustClosedString
+	jsonLexInWord
+)
+
+type jsonChunkReader struct {
+	cr       *chunkReader
+	lexState jsonLexState
+	wordBuf  [8]byte
+	wordLen  int
+}
+
+func newJSONChunkReader(cr *chunkReader) *jsonChunkReader {
+	return &jsonChunkReader{cr: cr}
+}
+
+func (r *jsonChunkReader) lexAdvance(p []byte) {
+	for _, b := range p {
+		switch r.lexState {
+		case jsonLexInString:
+			switch b {
+			case '\\':
+				r.lexState = jsonLexStringEscape
+			case '"':
+				r.lexState = jsonLexJustClosedString
+			}
+		case jsonLexStringEscape:
+			r.lexState = jsonLexInString
+		default:
+			switch b {
+			case '"':
+				r.lexState = jsonLexInString
+				r.wordLen = 0
+			case ' ', '\t', '\r', '\n', '{', '}', '[', ']', ':', ',':
+				r.lexState = jsonLexNormal
+				r.wordLen = 0
+			default:
+				if r.lexState != jsonLexInWord {
+					r.lexState = jsonLexInWord
+					r.wordLen = 0
+				}
+				if r.wordLen < len(r.wordBuf) {
+					r.wordBuf[r.wordLen] = b
+				}
+				r.wordLen++
+			}
+		}
+	}
+}
+
+func (r *jsonChunkReader) endsAtSelfDelimitedScalar() bool {
+	if r.lexState == jsonLexJustClosedString {
+		return true
+	}
+	if r.lexState == jsonLexInWord {
+		switch r.wordLen {
+		case 4:
+			w := string(r.wordBuf[:4])
+			return w == "true" || w == "null"
+		case 5:
+			return string(r.wordBuf[:5]) == "false"
+		}
+	}
+	return false
+}
+
+func (r *jsonChunkReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for len(r.cr.pending) == 0 {
+		if !r.cr.eof && r.endsAtSelfDelimitedScalar() {
+			r.lexState = jsonLexNormal
+			r.wordLen = 0
+			p[0] = ' '
+			return 1, nil
+		}
+		if err := r.cr.nextChunk(); err != nil {
+			return 0, err
+		}
+	}
+	n := copy(p, r.cr.pending)
+	r.cr.pending = r.cr.pending[n:]
+	r.lexAdvance(p[:n])
+	return n, nil
 }
 
 type jsonStreamRunner struct {
@@ -477,7 +591,7 @@ func (r *jsonStreamRunner) allSatisfied() bool {
 func (r *jsonStreamRunner) run() {
 	defer close(r.doneCh)
 
-	walker := newJSONTokenWalker(r.reader, func() bool { return r.reader.eof })
+	walker := newJSONTokenWalker(newJSONChunkReader(r.reader), func() bool { return r.reader.eof })
 	err := walker.walk(r.allSatisfied, func(kind jsonTokenEventKind, stack []jsonFrame, val any) error {
 		r.tokenCount = walker.tokenCount
 

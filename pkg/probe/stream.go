@@ -178,6 +178,10 @@ func (s *StreamSession) Finalize(bytesRead int64, terminationReason string) (*Re
 // definitively settled as missing (such as a JSON null or empty/whitespace
 // string on the first occurrence of a json_path). Callers can stop streaming
 // early when this returns true.
+//
+// Regex extractors are not treated as permanently immutable while any required
+// derived field depending on them remains unresolved, because additional bytes
+// may extend a regex match and allow the derived transform to succeed.
 func (s *StreamSession) RequiredSettledForTermination(res *Result) bool {
 	if s == nil || res == nil {
 		return false
@@ -185,10 +189,10 @@ func (s *StreamSession) RequiredSettledForTermination(res *Result) bool {
 	if s.prober.RequiredResolvedForTermination(res) {
 		return true
 	}
-	settledByName := make(map[string]bool, len(s.prober.extractors)+len(s.initialVars))
+	immutableByName := make(map[string]bool, len(s.prober.extractors)+len(s.initialVars))
 	for k, v := range s.initialVars {
 		if strings.TrimSpace(v) != "" {
-			settledByName[k] = true
+			immutableByName[k] = true
 		}
 	}
 	for i, entry := range s.prober.extractors {
@@ -197,12 +201,21 @@ func (s *StreamSession) RequiredSettledForTermination(res *Result) bool {
 			resolved = false
 		}
 		settled := resolved
-		if !settled && s.jsonRunner != nil {
-			if target := s.jsonRunner.targetFor(i); target != nil && target.settled {
-				settled = true
-			}
+		immutable := false
+		var jsonTarget *jsonStreamTarget
+		if s.jsonRunner != nil {
+			jsonTarget = s.jsonRunner.targetFor(i)
 		}
-		settledByName[entry.cfg.Name] = settled
+		if jsonTarget != nil {
+			if jsonTarget.settled {
+				settled = true
+				immutable = true
+			}
+		} else if resolved && s.regexStates[i] == nil {
+			// Non-regex (e.g. XML) resolved extractors have closed their first element.
+			immutable = true
+		}
+		immutableByName[entry.cfg.Name] = immutable
 		if entry.cfg.Required && !settled {
 			return false
 		}
@@ -214,7 +227,7 @@ func (s *StreamSession) RequiredSettledForTermination(res *Result) bool {
 		if strings.TrimSpace(res.Vars[entry.cfg.Name]) != "" {
 			continue
 		}
-		if !settledByName[entry.cfg.From] {
+		if !immutableByName[entry.cfg.From] {
 			return false
 		}
 	}
@@ -315,7 +328,7 @@ func (s *StreamSession) observeExtractor(index int, entry configuredExtractor, t
 	}
 	if s.jsonRunner != nil {
 		if target := s.jsonRunner.targetFor(index); target != nil {
-			return target.observation(s.jsonRunner.err)
+			return target.observation(s.jsonRunner.err, terminationReason)
 		}
 	}
 	if rs := s.regexStates[index]; rs != nil {

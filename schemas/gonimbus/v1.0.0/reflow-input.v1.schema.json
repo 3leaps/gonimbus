@@ -90,6 +90,7 @@
           "type": "string",
           "enum": [
             "all_required_resolved",
+            "all_required_settled",
             "max_bytes_reached",
             "stream_exhausted",
             "parse_error",
