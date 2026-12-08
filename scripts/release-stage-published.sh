@@ -71,6 +71,17 @@ if [[ -z "$record_path" ]]; then
     record_path="$caller_pwd/dist/release.prepublish.json"
 fi
 [[ "$record_path" == /* ]] || record_path="$caller_pwd/$record_path"
+python3 -I - "$record_path" << 'PY' || die "unsafe or symlink pre-publication record path: $record_path"
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if not p.is_absolute() or '..' in p.parts:
+    raise SystemExit('unsafe record path')
+cur = pathlib.Path(p.anchor)
+for part in p.parts[1:]:
+    cur = cur / part
+    if cur.is_symlink():
+        raise SystemExit(f'symlink component in record path: {cur}')
+PY
 [[ -f "$record_path" && ! -L "$record_path" && -s "$record_path" ]] ||
     die "missing pre-publication verification record: $record_path"
 
@@ -84,6 +95,18 @@ while [[ "$dest" == */ && "$dest" != "/" ]]; do
 done
 [[ "$dest" != "/" && "$dest" != "$root" && "$dest" != "$caller_pwd" && ! -L "$dest" && ! -L "$dest.anchor" ]] ||
     die 'unsafe published staging destination'
+python3 -I - "$dest" "$dest.anchor" << 'PY' || die 'unsafe published staging destination (symlink ancestor)'
+import pathlib, sys
+for raw in sys.argv[1:]:
+    p = pathlib.Path(raw)
+    if not p.is_absolute() or '..' in p.parts:
+        raise SystemExit(f'unsafe destination path: {raw}')
+    cur = pathlib.Path(p.anchor)
+    for part in p.parts[1:]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise SystemExit(f'symlink component in destination path: {cur}')
+PY
 rm -rf "$dest" "$dest.anchor"
 
 scratch="$(mktemp -d)"
@@ -122,41 +145,60 @@ done < <(python3 -I -B "$root/scripts/release-assets.py" --repo-root "$root" lis
 unset _line
 [[ ${#packages[@]} -gt 0 && ${#expected[@]} -gt 0 ]] || fail_verify 'release-assets.json declared no assets'
 
-# Validate pre-publication record binds this exact tag, object, commit, declaration, and asset set.
+# Validate pre-publication record binds this exact tag, object, commit, declaration, release_id, and asset set.
 python3 -I - "$record_path" "$repo" "$tag" "$object" "$commit" "$decl_sha256" ${expected[@]+"${expected[@]}"} << 'PY' || fail_verify 'pre-publication verification record does not match verified tag or declaration'
-import json, pathlib, sys
+import json, os, pathlib, sys
 rec_path, repo, tag, obj, commit, decl_sha, *expected = sys.argv[1:]
-rec = json.loads(pathlib.Path(rec_path).read_text(encoding='utf-8'))
+rfd = os.open(rec_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+with os.fdopen(rfd, 'rb') as rfh:
+    rec = json.loads(rfh.read().decode('utf-8'))
 if rec.get('schema_version') != 1:
     raise SystemExit('invalid schema_version')
 if rec.get('repository') != repo or rec.get('tag') != tag:
     raise SystemExit('repository/tag mismatch')
 if rec.get('tag_object') != obj or rec.get('commit') != commit:
     raise SystemExit('tag_object/commit mismatch')
+rid = rec.get('release_id')
+if not isinstance(rid, int) or isinstance(rid, bool) or rid <= 0:
+    raise SystemExit('invalid release_id in pre-publication record')
 if rec.get('declaration_sha256') != decl_sha:
     raise SystemExit('declaration_sha256 mismatch')
 assets = rec.get('assets')
 if not isinstance(assets, dict) or sorted(assets.keys()) != sorted(expected):
     raise SystemExit('asset set mismatch in pre-publication record')
+for name, meta in assets.items():
+    if not isinstance(meta, dict):
+        raise SystemExit(f'invalid asset entry {name}')
+    if 'id' in meta and meta['id'] is not None:
+        aid = meta['id']
+        if not isinstance(aid, int) or isinstance(aid, bool) or aid <= 0:
+            raise SystemExit(f'invalid asset id for {name}')
 intent = rec.get('intent')
 if not isinstance(intent, dict) or not isinstance(intent.get('prerelease'), bool) or not isinstance(intent.get('latest'), bool):
     raise SystemExit('invalid intent in pre-publication record')
 PY
 
+record_release_id="$(jq -r '.release_id' "$record_path")"
 intent_prerelease="$(jq -r '.intent.prerelease' "$record_path")"
 intent_latest="$(jq -r '.intent.latest' "$record_path")"
 
 release_gh api "repos/$repo/releases/tags/$tag" > "$scratch/release.json" ||
     fail_verify "could not read published release metadata for $tag"
-jq -e --arg tag "$tag" --argjson pre "$intent_prerelease" \
-    '.tag_name == $tag and .draft == false and .immutable == true and .prerelease == $pre' "$scratch/release.json" > /dev/null ||
-    fail_verify 'release is not a published immutable release matching recorded prerelease intent'
+jq -e --arg tag "$tag" --argjson rid "$record_release_id" --argjson pre "$intent_prerelease" \
+    '.id == $rid and .tag_name == $tag and .draft == false and .immutable == true and .prerelease == $pre' "$scratch/release.json" > /dev/null ||
+    fail_verify 'release is not a published immutable release matching recorded release_id and prerelease intent'
 
 if [[ "$intent_latest" == true ]]; then
     latest_meta="$(release_gh api "repos/$repo/releases/latest")" ||
         fail_verify "could not read repos/$repo/releases/latest"
     [[ "$(jq -r '.tag_name // ""' <<< "$latest_meta")" == "$tag" ]] ||
         fail_verify "published release $tag is not marked latest as recorded"
+else
+    if latest_meta="$(release_gh api "repos/$repo/releases/latest" 2> /dev/null)"; then
+        if [[ "$(jq -r '.tag_name // ""' <<< "$latest_meta")" == "$tag" ]]; then
+            fail_verify "published release $tag is unexpectedly marked latest despite latest=false intent"
+        fi
+    fi
 fi
 
 printf '%s\n' ${expected[@]+"${expected[@]}"} | LC_ALL=C sort > "$scratch/expected.names"
@@ -180,6 +222,12 @@ while IFS= read -r name; do
     jq -e --arg name "$name" --argjson size "$size" --arg sha "$sha_hex" \
         '.assets[$name].size == $size and .assets[$name].sha256 == $sha' "$record_path" > /dev/null ||
         fail_verify "downloaded asset $name does not match retained pre-publication verification record"
+    rec_asset_id="$(jq -r --arg name "$name" '.assets[$name].id // empty' "$record_path")"
+    if [[ -n "$rec_asset_id" ]]; then
+        jq -e --arg name "$name" --argjson aid "$rec_asset_id" \
+            '.assets[] | select(.name == $name and .id == $aid)' "$scratch/release.json" > /dev/null ||
+            fail_verify "published asset $name id does not match retained pre-publication verification record"
+    fi
     mv "$file" "$staged/$name"
 done < "$scratch/expected.names"
 
@@ -204,7 +252,12 @@ expected_assets = {name: meta['sha256'] for name, meta in rec['assets'].items()}
 
 matched = False
 for entry in entries:
-    stmt = entry.get('statement', entry)
+    if not isinstance(entry, dict):
+        continue
+    vr = entry.get('verificationResult')
+    stmt = vr.get('statement', entry) if isinstance(vr, dict) else entry.get('statement', entry)
+    if not isinstance(stmt, dict):
+        continue
     if stmt.get('predicateType') != 'https://in-toto.io/attestation/release/v0.2':
         continue
     pred = stmt.get('predicate', {})
@@ -265,8 +318,39 @@ done
     fail_verify 'manifest signature verification failed'
 
 mkdir -p "$(dirname "$dest")"
+python3 -I - "$dest" "$dest.anchor" << 'PY' || fail_verify 'unsafe published staging destination (symlink ancestor)'
+import pathlib, sys
+for raw in sys.argv[1:]:
+    p = pathlib.Path(raw)
+    if not p.is_absolute() or '..' in p.parts:
+        raise SystemExit(f'unsafe destination path: {raw}')
+    cur = pathlib.Path(p.anchor)
+    for part in p.parts[1:]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise SystemExit(f'symlink component in destination path: {cur}')
+PY
 mv "$staged" "$dest"
-cp "$scratch/anchor" "$dest.anchor"
+python3 -I - "$scratch/anchor" "$dest.anchor" << 'PY' || fail_verify 'could not write published anchor exclusively'
+import os, pathlib, sys
+src_path, dst_path = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+payload = src_path.read_bytes()
+flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+fd = os.open(str(dst_path), flags, 0o600)
+try:
+    with os.fdopen(fd, 'wb') as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+except Exception:
+    dst_path.unlink(missing_ok=True)
+    raise
+dir_fd = os.open(str(dst_path.parent), os.O_RDONLY)
+try:
+    os.fsync(dir_fd)
+finally:
+    os.close(dir_fd)
+PY
 staged_ok=1
 echo "[ok] published release $tag staged and verified in $dest"
 echo "STATUS=COMPLETE"

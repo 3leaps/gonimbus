@@ -60,7 +60,19 @@ case "$1 $2" in
     cp "$FIXTURE_REMOTE/$pattern" "$dir/$pattern"
     ;;
 "release view")
-    echo "${FIXTURE_IS_DRAFT:-true}"
+    if [[ "$*" == *"--jq .isDraft"* ]]; then
+        echo "${FIXTURE_IS_DRAFT:-true}"
+    else
+        python3 - "$FIXTURE_REMOTE" "${FIXTURE_IS_DRAFT:-true}" << 'PY'
+import json, pathlib, sys
+remote = pathlib.Path(sys.argv[1])
+is_draft = sys.argv[2] == "true"
+print(json.dumps({
+    "isDraft": is_draft,
+    "assets": [{"name": p.name} for p in sorted(remote.iterdir()) if p.is_file()],
+}))
+PY
+    fi
     ;;
 "release upload")
     printf '%s\n' "$*" > "$FIXTURE_UPLOAD_CALL"
@@ -75,10 +87,22 @@ export PATH="$scratch/bin:$PATH"
 export FIXTURE_REMOTE="$scratch/remote"
 export FIXTURE_UPLOAD_CALL="$scratch/upload.call"
 
-# Positive pass on draft release with matching SHA256SUMS & SHA512SUMS and all 11 files
+# Positive pass on draft release with matching SHA256SUMS & SHA512SUMS and all 11 files (no --clobber)
 stage_assets
 "$scratch/repo/scripts/release-upload-provenance.sh" "$tag" "$scratch/local" > /dev/null
 grep -q "release-notes-${tag}.md" "$FIXTURE_UPLOAD_CALL"
+! grep -q -- "--clobber" "$FIXTURE_UPLOAD_CALL"
+
+# Refuses without --recovery when pre-publication record exists; accepts with --recovery
+stage_assets
+printf '{}\n' > "$scratch/local.prepublish.json"
+if "$scratch/repo/scripts/release-upload-provenance.sh" "$tag" "$scratch/local" > /dev/null 2>&1; then
+    echo 'error: accepted upload without --recovery when pre-pub record exists' >&2
+    exit 1
+fi
+"$scratch/repo/scripts/release-upload-provenance.sh" --recovery "$tag" "$scratch/local" > /dev/null
+grep -q -- "--clobber" "$FIXTURE_UPLOAD_CALL"
+rm -f "$scratch/local.prepublish.json"
 
 # Refuses when SHA256SUMS differs from draft asset
 stage_assets

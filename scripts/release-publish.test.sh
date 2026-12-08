@@ -5,7 +5,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 # shellcheck source=scripts/testdata/sha-helpers.sh
 source "$root/scripts/testdata/sha-helpers.sh"
-scratch="$(mktemp -d)"
+scratch="$(cd "$(mktemp -d)" && pwd -P)"
 cleanup() {
     gpgconf --homedir "$scratch/gpg" --kill all > /dev/null 2>&1 || true
     rm -rf "$scratch"
@@ -111,6 +111,29 @@ case "$1 $2" in
     done
     cp "$FIXTURE_DRAFT"/* "$dir/"
     ;;
+"release verify")
+    [[ "${FIXTURE_ATT_FAIL:-0}" == 0 ]] || exit 1
+    python3 - "$FIXTURE_DRAFT" "$(printf '%040d' 1)" "${FIXTURE_ATT_BAD_ASSET:-0}" << 'PY'
+import hashlib, json, pathlib, sys
+draft = pathlib.Path(sys.argv[1])
+obj = sys.argv[2]
+bad = sys.argv[3] == "1"
+subjects = [{"uri": "pkg:github/3leaps/gonimbus@v1.2.3", "digest": {"sha1": obj}}]
+for p in sorted(draft.iterdir()):
+    if p.is_file():
+        h = "0" * 64 if (bad and p.name == "SHA256SUMS") else hashlib.sha256(p.read_bytes()).hexdigest()
+        subjects.append({"name": p.name, "digest": {"sha256": h}})
+print(json.dumps([{
+    "verificationResult": {
+        "statement": {
+            "predicateType": "https://in-toto.io/attestation/release/v0.2",
+            "predicate": {"repository": "3leaps/gonimbus", "tag": "v1.2.3"},
+            "subject": subjects,
+        }
+    }
+}]))
+PY
+    ;;
 "api -X"*)
     [[ "${FIXTURE_PATCH_FAIL:-0}" == 0 ]] || exit 1
     echo '{"id":42,"draft":false}'
@@ -119,27 +142,98 @@ case "$1 $2" in
     endpoint="$2"
     case "$endpoint" in
         *releases\?per_page=100)
-            names="$(cd "$FIXTURE_DRAFT" && ls -1 | jq -R . | jq -s 'map({name: .})')"
-            jq -n --argjson a "$names" --argjson d "${FIXTURE_IS_DRAFT:-true}" \
-                --arg target "${FIXTURE_TARGET_COMMIT:-$FIXTURE_COMMIT}" \
-                --arg body "${FIXTURE_DRAFT_BODY:-# notes}" \
-                '[{id: 42, tag_name: "v1.2.3", target_commitish: $target, draft: $d, prerelease: false, body: ($body + "\n"), assets: $a}]'
+            python3 - "$FIXTURE_DRAFT" "${FIXTURE_IS_DRAFT:-true}" "${FIXTURE_TARGET_COMMIT:-$FIXTURE_COMMIT}" "${FIXTURE_DRAFT_BODY:-# notes}" << 'PY'
+import hashlib, json, pathlib, sys
+draft = pathlib.Path(sys.argv[1])
+is_draft = sys.argv[2] == "true"
+target = sys.argv[3]
+body = sys.argv[4] + "\n"
+assets = []
+for idx, p in enumerate(sorted(draft.iterdir()), start=1001):
+    if p.is_file():
+        data = p.read_bytes()
+        assets.append({"id": idx, "name": p.name, "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest()})
+print(json.dumps([{
+    "id": 42,
+    "tag_name": "v1.2.3",
+    "target_commitish": target,
+    "draft": is_draft,
+    "prerelease": False,
+    "body": body,
+    "assets": assets,
+}]))
+PY
             ;;
         *releases/42)
-            if [[ "${FIXTURE_REREAD_FAIL:-0}" == 1 ]] && grep -q '^api -X PATCH' "$FIXTURE_LOG"; then
+            patched=0
+            if grep -q '^api -X PATCH' "$FIXTURE_LOG"; then
+                patched=1
+            fi
+            if [[ "${FIXTURE_REREAD_FAIL:-0}" == 1 && "$patched" == 1 ]]; then
                 exit 1
             fi
-            names="$(cd "$FIXTURE_DRAFT" && ls -1 | jq -R . | jq -s 'map({name: .})')"
-            jq -n --argjson a "$names" --argjson d "${FIXTURE_REREAD_DRAFT:-${FIXTURE_IS_DRAFT:-true}}" \
-                '{id: 42, tag_name: "v1.2.3", draft: $d, prerelease: false, assets: $a}'
+            if [[ "$patched" == 1 ]]; then
+                d_val="${FIXTURE_REREAD_DRAFT:-${FIXTURE_POST_DRAFT:-false}}"
+            else
+                d_val="${FIXTURE_IS_DRAFT:-true}"
+            fi
+            python3 - "$FIXTURE_DRAFT" "$d_val" "${FIXTURE_IMMUTABLE:-true}" "${FIXTURE_POST_PRERELEASE:-false}" \
+                "${FIXTURE_TARGET_COMMIT:-$FIXTURE_COMMIT}" "${FIXTURE_DRAFT_BODY:-# notes}" "${FIXTURE_POST_BAD_DIGEST:-0}" "$patched" << 'PY'
+import hashlib, json, pathlib, sys
+draft = pathlib.Path(sys.argv[1])
+is_draft = sys.argv[2] == "true"
+immutable = sys.argv[3] == "true"
+prerelease = sys.argv[4] == "true"
+target = sys.argv[5]
+body = sys.argv[6] + "\n"
+bad_digest = sys.argv[7] == "1" and sys.argv[8] == "1"
+assets = []
+for idx, p in enumerate(sorted(draft.iterdir()), start=1001):
+    if p.is_file():
+        data = p.read_bytes()
+        h = "0" * 64 if (bad_digest and p.name == "SHA256SUMS") else hashlib.sha256(data).hexdigest()
+        assets.append({"id": idx, "name": p.name, "size": len(data), "digest": "sha256:" + h})
+print(json.dumps({
+    "id": 42,
+    "tag_name": "v1.2.3",
+    "target_commitish": target,
+    "draft": is_draft,
+    "immutable": immutable,
+    "prerelease": prerelease,
+    "body": body,
+    "assets": assets,
+}))
+PY
             ;;
         *releases/latest)
             jq -n --arg t "${FIXTURE_LATEST_TAG:-v1.2.3}" '{tag_name: $t}'
             ;;
         *)
-            jq -n --argjson d "${FIXTURE_POST_DRAFT:-false}" --argjson i "${FIXTURE_IMMUTABLE:-true}" \
-                --argjson p "${FIXTURE_POST_PRERELEASE:-false}" \
-                '{tag_name: "v1.2.3", draft: $d, immutable: $i, prerelease: $p}'
+            python3 - "$FIXTURE_DRAFT" "${FIXTURE_POST_DRAFT:-false}" "${FIXTURE_IMMUTABLE:-true}" "${FIXTURE_POST_PRERELEASE:-false}" \
+                "${FIXTURE_TARGET_COMMIT:-$FIXTURE_COMMIT}" "${FIXTURE_POST_BAD_DIGEST:-0}" << 'PY'
+import hashlib, json, pathlib, sys
+draft = pathlib.Path(sys.argv[1])
+is_draft = sys.argv[2] == "true"
+immutable = sys.argv[3] == "true"
+prerelease = sys.argv[4] == "true"
+target = sys.argv[5]
+bad_digest = sys.argv[6] == "1"
+assets = []
+for idx, p in enumerate(sorted(draft.iterdir()), start=1001):
+    if p.is_file():
+        data = p.read_bytes()
+        h = "0" * 64 if (bad_digest and p.name == "SHA256SUMS") else hashlib.sha256(data).hexdigest()
+        assets.append({"id": idx, "name": p.name, "size": len(data), "digest": "sha256:" + h})
+print(json.dumps({
+    "id": 42,
+    "tag_name": "v1.2.3",
+    "target_commitish": target,
+    "draft": is_draft,
+    "immutable": immutable,
+    "prerelease": prerelease,
+    "assets": assets,
+}))
+PY
             ;;
     esac
     ;;
@@ -308,11 +402,12 @@ gpg --homedir "$home" --batch --pinentry-mode loopback --passphrase '' --armor -
     > "$d/gonimbus-release-signing-key.asc"
 cp "$d/gonimbus-release-signing-key.asc" "$scratch/draft/"
 refuse 'staged PGP key asset contains secret key material'
-# The committed key with its signing subkey, freshly re-exported (bytes may
-# differ from the committed blob), is accepted.
+# The committed key must be byte-identical; any non-byte-identical variant is rejected.
 stage
-gpg --homedir "$home" --batch --armor --export "$primary" > "$d/gonimbus-release-signing-key.asc"
+printf '\n' >> "$d/gonimbus-release-signing-key.asc"
 cp "$d/gonimbus-release-signing-key.asc" "$scratch/draft/"
+refuse 'staged PGP key asset is not byte-identical'
+stage
 : > "$FIXTURE_LOG"
 (cd "$repo" && ./scripts/release-publish.sh v1.2.3 "$d") > /dev/null
 [[ "$(grep -c '^api -X PATCH repos/3leaps/gonimbus/releases/42' "$FIXTURE_LOG")" == 1 ]]
@@ -336,11 +431,26 @@ rc=0
 [[ "$rc" == 3 ]] || { echo "error: expected exit 3 for --stage-only, got $rc" >&2; exit 1; }
 [[ -f "$d.prepublish.json" ]]
 grep -q 'STATUS=STAGED_UNPUBLISHED' "$scratch/out"
-# Noclobber: second run to same record path must refuse.
+# Noclobber: second run to same record path must refuse without --resume.
 if (cd "$repo" && ./scripts/release-publish.sh --stage-only v1.2.3 "$d") > /dev/null 2>&1; then
     echo 'error: pre-publication record was silently overwritten' >&2
     exit 1
 fi
+# --resume validates existing record without overwriting and proceeds to promotion.
+: > "$FIXTURE_LOG"
+(cd "$repo" && ./scripts/release-publish.sh --resume v1.2.3 "$d") > "$scratch/out"
+[[ "$(grep -c '^api -X PATCH repos/3leaps/gonimbus/releases/42' "$FIXTURE_LOG")" == 1 ]]
+grep -q 'STATUS=COMPLETE' "$scratch/out"
+
+# Symlink ancestor on --record path is refused before mkdir/open.
+stage
+mkdir -p "$scratch/real-rec-dir"
+ln -s "$scratch/real-rec-dir" "$scratch/sym-rec-dir"
+if (cd "$repo" && ./scripts/release-publish.sh --stage-only --record "$scratch/sym-rec-dir/sub/rec.json" v1.2.3 "$d") > /dev/null 2>&1; then
+    echo 'error: accepted symlink ancestor for pre-publication record' >&2
+    exit 1
+fi
+[[ ! -e "$scratch/real-rec-dir/sub" ]]
 
 # PDR-0010 A4: tag replaced right before promote (2nd verify call) exits 3 without PATCH.
 stage
@@ -362,7 +472,7 @@ rc=0
 [[ "$rc" == 6 ]] || { echo "error: expected exit 6 on PUBLICATION_STATE_UNKNOWN, got $rc" >&2; exit 1; }
 grep -q 'STATUS=PUBLICATION_STATE_UNKNOWN' "$scratch/out"
 
-# PDR-0010 A3/A6: post-promote immutability or latest mismatch fails with exit 5 (PUBLISHED_VERIFICATION_FAILED).
+# PDR-0010 A3/A6: post-promote immutability, latest, asset digest, or attestation mismatch fails with exit 5.
 stage
 : > "$FIXTURE_LOG"
 rc=0
@@ -373,10 +483,30 @@ stage
 rc=0
 (cd "$repo" && FIXTURE_LATEST_TAG=v1.2.2 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
 [[ "$rc" == 5 ]] || { echo "error: expected exit 5 on latest mismatch, got $rc" >&2; exit 1; }
+# --no-latest fails with exit 5 if releases/latest returns $tag.
+stage
+rc=0
+(cd "$repo" && FIXTURE_LATEST_TAG=v1.2.3 ./scripts/release-publish.sh --no-latest v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 when --no-latest but releases/latest returns tag, got $rc" >&2; exit 1; }
+grep -q 'STATUS=PUBLISHED_VERIFICATION_FAILED' "$scratch/out"
+# Post-publish asset digest mismatch fails with exit 5.
+stage
+rc=0
+(cd "$repo" && FIXTURE_POST_BAD_DIGEST=1 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 on post-publish asset digest mismatch, got $rc" >&2; exit 1; }
+grep -q 'STATUS=PUBLISHED_VERIFICATION_FAILED' "$scratch/out"
+# Post-publish release attestation failure fails with exit 5.
+stage
+rc=0
+(cd "$repo" && FIXTURE_ATT_BAD_ASSET=1 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 on post-publish attestation mismatch, got $rc" >&2; exit 1; }
+grep -q 'STATUS=PUBLISHED_VERIFICATION_FAILED' "$scratch/out"
 
 # PDR-0010 A7: mutation pass — removing immutability assertion must break the negative control.
 mut_script="$repo/scripts/release-publish-mutated.sh"
-sed 's/\.immutable == true/.immutable == .immutable/' "$repo/scripts/release-publish.sh" > "$mut_script"
+sed -e 's/\.immutable == true/.immutable == .immutable/' \
+    -e "s/rel.get('immutable') is not True/False/" \
+    "$repo/scripts/release-publish.sh" > "$mut_script"
 chmod +x "$mut_script"
 stage
 if ! (cd "$repo" && FIXTURE_IMMUTABLE=false "$mut_script" v1.2.3 "$d") > /dev/null 2>&1; then

@@ -11,7 +11,7 @@ bin="${GONIMBUS_DECERNOR_BIN:-$(command -v decernor || true)}"
     exit 1
 }
 export GONIMBUS_DECERNOR_BIN="$bin"
-scratch="$(mktemp -d)"
+scratch="$(cd "$(mktemp -d)" && pwd -P)"
 cleanup() {
     gpgconf --homedir "$scratch/gpg" --kill all > /dev/null 2>&1 || true
     rm -rf "$scratch"
@@ -89,14 +89,14 @@ stage_remote() {
 
 write_prepub_record() {
     local target="$1"
-    python3 - "$target" "$remote" "$repo/config/release/release-assets.json" "$object" "$commit" << 'PY'
+    python3 - "$target" "$remote" "$repo/config/release/release-assets.json" "$object" "$commit" "${FIXTURE_REC_RELEASE_ID:-42}" "${FIXTURE_REC_LATEST:-true}" << 'PY'
 import hashlib, json, pathlib, sys
-out, rem, decl, obj, commit = sys.argv[1:]
+out, rem, decl, obj, commit, rid_str, lat_str = sys.argv[1:]
 assets = {}
-for p in sorted(pathlib.Path(rem).iterdir()):
+for idx, p in enumerate(sorted(pathlib.Path(rem).iterdir()), start=1001):
     if p.is_file():
         data = p.read_bytes()
-        assets[p.name] = {'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+        assets[p.name] = {'id': idx, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
 decl_sha = hashlib.sha256(pathlib.Path(decl).read_bytes()).hexdigest()
 rec = {
     'schema_version': 1,
@@ -104,12 +104,12 @@ rec = {
     'tag': 'v1.2.3',
     'tag_object': obj,
     'commit': commit,
-    'release_id': 42,
+    'release_id': int(rid_str),
     'declaration_path': 'config/release/release-assets.json',
     'declaration_commit': commit,
     'declaration_sha256': decl_sha,
     'notes_sha256': assets['release-notes-v1.2.3.md']['sha256'],
-    'intent': {'prerelease': False, 'latest': True},
+    'intent': {'prerelease': False, 'latest': lat_str == 'true'},
     'assets': assets,
 }
 pathlib.Path(out).write_text(json.dumps(rec, indent=2) + '\n', encoding='utf-8')
@@ -124,18 +124,20 @@ case "$1 $2" in
         jq -n --arg t "${FIXTURE_LATEST_TAG:-v1.2.3}" '{tag_name: $t}'
         exit 0
     fi
-    python3 - "$FIXTURE_REMOTE" "${FIXTURE_DRAFT:-false}" "${FIXTURE_IMMUTABLE:-true}" "${FIXTURE_BAD_DIGEST:-0}" << 'PY'
+    python3 - "$FIXTURE_REMOTE" "${FIXTURE_DRAFT:-false}" "${FIXTURE_IMMUTABLE:-true}" "${FIXTURE_BAD_DIGEST:-0}" "${FIXTURE_BAD_ASSET_ID:-0}" << 'PY'
 import hashlib, json, pathlib, sys
 remote = pathlib.Path(sys.argv[1])
 draft = sys.argv[2] == "true"
 immutable = sys.argv[3] == "true"
 bad_digest = sys.argv[4] == "1"
+bad_asset_id = sys.argv[5] == "1"
 assets = []
-for p in sorted(remote.iterdir()):
+for idx, p in enumerate(sorted(remote.iterdir()), start=1001):
     if p.is_file():
         digest = "sha256:" + ("0" * 64 if bad_digest and p.name == "SHA256SUMS" else hashlib.sha256(p.read_bytes()).hexdigest())
-        assets.append({"name": p.name, "size": p.stat().st_size, "digest": digest})
-print(json.dumps({"tag_name": "v1.2.3", "draft": draft, "immutable": immutable, "prerelease": False, "assets": assets}))
+        aid = 999999 if (bad_asset_id and p.name == "SHA256SUMS") else idx
+        assets.append({"id": aid, "name": p.name, "size": p.stat().st_size, "digest": digest})
+print(json.dumps({"id": 42, "tag_name": "v1.2.3", "draft": draft, "immutable": immutable, "prerelease": False, "assets": assets}))
 PY
     ;;
 "release download")
@@ -159,10 +161,12 @@ for p in sorted(remote.iterdir()):
         h = "0" * 64 if (bad and p.name == "SHA256SUMS") else hashlib.sha256(p.read_bytes()).hexdigest()
         subjects.append({"name": p.name, "digest": {"sha256": h}})
 print(json.dumps([{
-    "statement": {
-        "predicateType": "https://in-toto.io/attestation/release/v0.2",
-        "predicate": {"repository": "3leaps/gonimbus", "tag": "v1.2.3"},
-        "subject": subjects,
+    "verificationResult": {
+        "statement": {
+            "predicateType": "https://in-toto.io/attestation/release/v0.2",
+            "predicate": {"repository": "3leaps/gonimbus", "tag": "v1.2.3"},
+            "subject": subjects,
+        }
     }
 }]))
 PY
@@ -225,7 +229,7 @@ if (cd "$repo" && GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.
 fi
 [[ ! -e "$scratch/pub-missing" && ! -e "$scratch/pub-missing.anchor" ]]
 
-# Fail closed on symlink destination with trailing slash
+# Fail closed on symlink destination with trailing slash and symlink ancestor
 stage_remote
 write_prepub_record "$record"
 mkdir -p "$scratch/real-target"
@@ -236,6 +240,33 @@ if (cd "$repo" && GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.
     exit 1
 fi
 [[ -f "$scratch/real-target/sentinel" && ! -e "$scratch/sym-dest.anchor" ]]
+if (cd "$repo" && GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/sym-dest/child") > /dev/null 2>&1; then
+    echo 'error: accepted symlink ancestor in destination' >&2
+    exit 1
+fi
+[[ ! -e "$scratch/real-target/child" ]]
+
+# Fail closed on release_id mismatch and per-asset id mismatch
+stage_remote
+FIXTURE_REC_RELEASE_ID=99 write_prepub_record "$record"
+if (cd "$repo" && GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-bad-rid") > /dev/null 2>&1; then
+    echo 'error: accepted mismatched release_id' >&2
+    exit 1
+fi
+stage_remote
+write_prepub_record "$record"
+if (cd "$repo" && FIXTURE_BAD_ASSET_ID=1 GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-bad-aid") > /dev/null 2>&1; then
+    echo 'error: accepted mismatched asset id' >&2
+    exit 1
+fi
+
+# Fail closed when latest=false but releases/latest returns $tag
+stage_remote
+FIXTURE_REC_LATEST=false write_prepub_record "$record"
+if (cd "$repo" && FIXTURE_LATEST_TAG=v1.2.3 GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-bad-lat") > /dev/null 2>&1; then
+    echo 'error: accepted latest=false when releases/latest returned tag' >&2
+    exit 1
+fi
 
 # PDR-0010 A5: fail closed on missing/invalid release or asset attestation.
 stage_remote

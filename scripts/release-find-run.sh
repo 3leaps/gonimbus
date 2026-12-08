@@ -30,10 +30,8 @@ for tool in gh jq git; do
 done
 
 repo="3leaps/gonimbus"
-expected_commit=""
-if git -C "$root" rev-parse --verify --quiet "refs/tags/${tag}^{commit}" > /dev/null 2>&1; then
-    expected_commit="$(git -C "$root" rev-parse "refs/tags/${tag}^{commit}")"
-fi
+expected_commit="$(git -C "$root" rev-parse --verify --quiet "refs/tags/${tag}^{commit}")" ||
+    die "local tag $tag not found; fetch tags before looking up workflow runs"
 
 runs_json="$(release_gh api "repos/${repo}/actions/workflows/release.yml/runs?branch=${tag}&event=push&per_page=20")" ||
     die "could not query release.yml workflow runs for $tag"
@@ -47,7 +45,7 @@ match="$(jq -c --arg tag "$tag" --arg commit "$expected_commit" '
             and .head_branch == $tag
             and .status == "completed"
             and .conclusion == "success"
-            and ($commit == "" or .head_sha == $commit)
+            and .head_sha == $commit
         )
     ]
     | sort_by(.created_at)

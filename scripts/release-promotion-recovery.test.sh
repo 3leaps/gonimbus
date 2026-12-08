@@ -6,7 +6,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 # shellcheck source=scripts/testdata/sha-helpers.sh
 source "$root/scripts/testdata/sha-helpers.sh"
-scratch="$(mktemp -d)"
+scratch="$(cd "$(mktemp -d)" && pwd -P)"
 cleanup() {
     gpgconf --homedir "$scratch/gpg" --kill all > /dev/null 2>&1 || true
     rm -rf "$scratch"
@@ -117,6 +117,26 @@ PY
         [[ ! -f "$file" ]] || cp "$file" "$FIXTURE_REMOTE/"
     done
     ;;
+"release verify")
+    python3 - "$FIXTURE_REMOTE" "$(printf '%040d' 1)" << 'PY'
+import hashlib, json, pathlib, sys
+remote = pathlib.Path(sys.argv[1])
+obj = sys.argv[2]
+subjects = [{"uri": "pkg:github/3leaps/gonimbus@v1.2.3", "digest": {"sha1": obj}}]
+for p in sorted(remote.iterdir()):
+    if p.is_file():
+        subjects.append({"name": p.name, "digest": {"sha256": hashlib.sha256(p.read_bytes()).hexdigest()}})
+print(json.dumps([{
+    "verificationResult": {
+        "statement": {
+            "predicateType": "https://in-toto.io/attestation/release/v0.2",
+            "predicate": {"repository": "3leaps/gonimbus", "tag": "v1.2.3"},
+            "subject": subjects,
+        }
+    }
+}]))
+PY
+    ;;
 "release edit")
     echo edited
     ;;
@@ -128,7 +148,12 @@ PY
     case "$endpoint" in
         *releases\?per_page=100)
             python3 - "$FIXTURE_REMOTE" "$FIXTURE_COMMIT" << 'PY'
-import json, os, pathlib, sys
+import hashlib, json, os, pathlib, sys
+assets = []
+for idx, p in enumerate(sorted(pathlib.Path(sys.argv[1]).iterdir()), start=1001):
+    if p.is_file():
+        data = p.read_bytes()
+        assets.append({"id": idx, "name": p.name, "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest()})
 print(json.dumps([{
     "id": 42,
     "tag_name": "v1.2.3",
@@ -136,21 +161,34 @@ print(json.dumps([{
     "draft": os.environ.get("PUBLIC", "0") != "1",
     "prerelease": False,
     "body": "# notes\n",
-    "assets": [{"name": p.name} for p in sorted(pathlib.Path(sys.argv[1]).iterdir())],
+    "assets": assets,
 }]))
 PY
             ;;
         *releases/42)
-            python3 - "$FIXTURE_REMOTE" "$FIXTURE_COMMIT" << 'PY'
-import json, os, pathlib, sys
+            patched=0
+            if grep -q -- '^api -X PATCH' "$FIXTURE_CALLS"; then
+                patched=1
+            fi
+            python3 - "$FIXTURE_REMOTE" "$FIXTURE_COMMIT" "$patched" "${FIXTURE_IMMUTABLE:-true}" << 'PY'
+import hashlib, json, os, pathlib, sys
+patched = sys.argv[3] == "1"
+immutable = sys.argv[4] == "true"
+is_draft = False if patched else (os.environ.get("PUBLIC", "0") != "1")
+assets = []
+for idx, p in enumerate(sorted(pathlib.Path(sys.argv[1]).iterdir()), start=1001):
+    if p.is_file():
+        data = p.read_bytes()
+        assets.append({"id": idx, "name": p.name, "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest()})
 print(json.dumps({
     "id": 42,
     "tag_name": "v1.2.3",
     "target_commitish": sys.argv[2],
-    "draft": os.environ.get("PUBLIC", "0") != "1",
+    "draft": is_draft,
+    "immutable": immutable,
     "prerelease": False,
     "body": "# notes\n",
-    "assets": [{"name": p.name} for p in sorted(pathlib.Path(sys.argv[1]).iterdir())],
+    "assets": assets,
 }))
 PY
             ;;
@@ -158,7 +196,24 @@ PY
             jq -n '{tag_name: "v1.2.3"}'
             ;;
         *)
-            jq -n --argjson d false --argjson i "${FIXTURE_IMMUTABLE:-true}" --argjson p false '{tag_name: "v1.2.3", draft: $d, immutable: $i, prerelease: $p}'
+            python3 - "$FIXTURE_REMOTE" "$FIXTURE_COMMIT" "${FIXTURE_IMMUTABLE:-true}" << 'PY'
+import hashlib, json, pathlib, sys
+immutable = sys.argv[3] == "true"
+assets = []
+for idx, p in enumerate(sorted(pathlib.Path(sys.argv[1]).iterdir()), start=1001):
+    if p.is_file():
+        data = p.read_bytes()
+        assets.append({"id": idx, "name": p.name, "size": len(data), "digest": "sha256:" + hashlib.sha256(data).hexdigest()})
+print(json.dumps({
+    "id": 42,
+    "tag_name": "v1.2.3",
+    "target_commitish": sys.argv[2],
+    "draft": False,
+    "immutable": immutable,
+    "prerelease": False,
+    "assets": assets,
+}))
+PY
             ;;
     esac
     ;;
@@ -185,7 +240,15 @@ fail() {
 }
 
 rm -f "$scratch/local.prepublish.json"
+: > "$scratch/calls"
 ./scripts/release-publish.sh v1.2.3 "$scratch/local" > /dev/null
+
+# Negative control: ordinary upload refuses when a pre-publication record already exists.
+if ./scripts/release-upload-provenance.sh v1.2.3 "$scratch/local" > /dev/null 2>&1; then
+    echo 'error: ordinary upload succeeded while pre-publication record existed' >&2
+    exit 1
+fi
+rm -f "$scratch/local.prepublish.json"
 
 for name in gonimbus-linux-amd64 SHA256SUMS SHA256SUMS.minisig; do
     printf poison > "$scratch/remote/$name"
@@ -193,14 +256,16 @@ for name in gonimbus-linux-amd64 SHA256SUMS SHA256SUMS.minisig; do
     cp "$scratch/local/$name" "$scratch/remote/$name"
 done
 
-# Partial or poisoned provenance subsets on a draft can be safely restored by release-upload-provenance.sh.
+# Partial draft provenance subsets can be uploaded without --recovery (no-clobber);
+# overwriting a poisoned draft asset requires explicit --recovery.
 rm "$scratch/remote/SHA256SUMS.minisig" "$scratch/remote/SHA512SUMS.minisig"
 ./scripts/release-upload-provenance.sh v1.2.3 "$scratch/local" > /dev/null
 rm "$scratch/remote/SHA512SUMS.minisig"
 printf poison > "$scratch/remote/SHA256SUMS.minisig"
-./scripts/release-upload-provenance.sh v1.2.3 "$scratch/local" > /dev/null
+./scripts/release-upload-provenance.sh --recovery v1.2.3 "$scratch/local" > /dev/null
 ./scripts/release-upload-provenance.sh v1.2.3 "$scratch/local" > /dev/null
 rm -f "$scratch/local.prepublish.json"
+: > "$scratch/calls"
 ./scripts/release-publish.sh v1.2.3 "$scratch/local" > /dev/null
 
 printf extra > "$scratch/remote/extra"
@@ -211,6 +276,7 @@ fail env PUBLIC=1 ./scripts/release-upload-provenance.sh v1.2.3 "$scratch/local"
 fail env PUBLIC=1 ./scripts/release-publish.sh v1.2.3 "$scratch/local"
 fail env MOVED=1 ./scripts/release-publish.sh v1.2.3 "$scratch/local"
 rm -f "$scratch/local.prepublish.json"
+: > "$scratch/calls"
 if FIXTURE_IMMUTABLE=false ./scripts/release-publish.sh v1.2.3 "$scratch/local" > "$scratch/output" 2>&1; then
     echo 'error: expected post-promote immutability failure' >&2
     exit 1

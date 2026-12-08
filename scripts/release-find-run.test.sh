@@ -69,4 +69,10 @@ if (cd "$repo" && env -u GONIMBUS_RELEASE_TAG ./scripts/release-find-run.sh) > /
     exit 1
 fi
 
+# Rejects canonical tag absent from local refs/tags.
+if (cd "$repo" && GONIMBUS_RELEASE_TAG=v9.9.9 ./scripts/release-find-run.sh) > /dev/null 2>&1; then
+    echo 'error: accepted absent local tag' >&2
+    exit 1
+fi
+
 echo '[ok] release-find-run controls passed'
