@@ -728,7 +728,7 @@ quarantine_prefix: "_unresolved/"
 extract:
   - name: site_id
     type: delimited
-    delimiter: "tab" # default ","; "tab" or "\t" for TSV; or single rune
+    delimiter: "tab" # default ","; "tab" or "\t" for TSV; or single rune (excluding NUL, CR, LF, ")
     has_header: true # default true; set false with column_index for headerless files
     skip_lines: 0 # skip N preamble lines; mutually exclusive with header_match
     column: "site_id" # mutually exclusive with column_index

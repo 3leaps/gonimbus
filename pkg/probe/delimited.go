@@ -30,7 +30,7 @@ func parseDelimitedSeparator(raw string) (rune, error) {
 	if r == utf8.RuneError || !utf8.ValidRune(r) {
 		return 0, fmt.Errorf("invalid Unicode rune %q", raw)
 	}
-	if r == '\r' || r == '\n' || r == '"' {
+	if r == 0 || r == '\r' || r == '\n' || r == '"' {
 		return 0, fmt.Errorf("delimiter %q is not allowed", raw)
 	}
 	return r, nil
@@ -275,26 +275,29 @@ func trimLineEnding(line []byte) []byte {
 // never reads ahead past the current record's '\n', and tracks whether the
 // current record ended with '\n' vs EOF as well as RFC 4180 quote state.
 type delimitedLineReader struct {
-	br      *bufio.Reader
-	prepend []byte
-	pending []byte
-	comma   rune
+	br         *bufio.Reader
+	prepend    []byte
+	pending    []byte
+	comma      rune
+	commaBytes []byte
 
 	lastLineHadLF bool
 	sawEOF        bool
 
 	// Per-record RFC 4180 quote state (reset before each csv.Reader.Read).
-	atFieldStart    bool
-	inQuotedField   bool
-	justClosedQuote bool
-	quoteSyntaxErr  bool
+	atFieldStart        bool
+	inQuotedField       bool
+	justClosedQuote     bool
+	truncatedAfterClose bool
+	quoteSyntaxErr      bool
 }
 
 func newDelimitedLineReader(br *bufio.Reader, prepend []byte, comma rune) *delimitedLineReader {
 	lr := &delimitedLineReader{
-		br:      br,
-		prepend: prepend,
-		comma:   comma,
+		br:         br,
+		prepend:    prepend,
+		comma:      comma,
+		commaBytes: []byte(string(comma)),
 	}
 	lr.resetRecordState()
 	return lr
@@ -304,49 +307,102 @@ func (l *delimitedLineReader) resetRecordState() {
 	l.atFieldStart = true
 	l.inQuotedField = false
 	l.justClosedQuote = false
+	l.truncatedAfterClose = false
 	l.quoteSyntaxErr = false
 }
 
-func (l *delimitedLineReader) isUnclosedQuoteAtEOF() bool {
-	return l.sawEOF && !l.quoteSyntaxErr && l.inQuotedField && !l.justClosedQuote
+func (l *delimitedLineReader) isIncompleteAtEOF() bool {
+	if !l.sawEOF || l.quoteSyntaxErr {
+		return false
+	}
+	return (l.inQuotedField && !l.justClosedQuote) || l.truncatedAfterClose
 }
 
 func (l *delimitedLineReader) observeLineQuotes(line []byte) {
+	if l.quoteSyntaxErr {
+		return
+	}
 	for i := 0; i < len(line); {
-		r, size := utf8.DecodeRune(line[i:])
-		i += size
+		rem := line[i:]
 		if l.inQuotedField {
 			if l.justClosedQuote {
-				switch r {
-				case '"':
+				switch {
+				case rem[0] == '"':
 					l.justClosedQuote = false
-				case '\r', '\n', l.comma:
+					i++
+				case bytes.HasPrefix(rem, l.commaBytes):
 					l.inQuotedField = false
 					l.justClosedQuote = false
 					l.atFieldStart = true
+					i += len(l.commaBytes)
+				case rem[0] == '\n':
+					l.inQuotedField = false
+					l.justClosedQuote = false
+					l.atFieldStart = true
+					i++
+				case rem[0] == '\r':
+					if len(rem) >= 2 && rem[1] == '\n' {
+						l.inQuotedField = false
+						l.justClosedQuote = false
+						l.atFieldStart = true
+						i += 2
+					} else if len(rem) == 1 && l.sawEOF {
+						// Trailing CR right at EOF may be a CRLF split by a bounded window.
+						l.truncatedAfterClose = true
+						i++
+					} else {
+						// Bare CR followed by non-LF is a definite encoding/csv syntax error.
+						l.quoteSyntaxErr = true
+						return
+					}
+				case l.sawEOF && len(rem) < len(l.commaBytes) && bytes.HasPrefix(l.commaBytes, rem):
+					// Partial leading bytes of a multibyte delimiter split by a bounded window.
+					l.truncatedAfterClose = true
+					i = len(line)
 				default:
 					l.quoteSyntaxErr = true
+					return
 				}
-			} else if r == '"' {
+				continue
+			}
+			if rem[0] == '"' {
 				l.justClosedQuote = true
 			}
+			i++
+			continue
+		}
+
+		if bytes.HasPrefix(rem, l.commaBytes) {
+			l.atFieldStart = true
+			i += len(l.commaBytes)
+			continue
+		}
+		if rem[0] == '\n' {
+			l.atFieldStart = true
+			i++
+			continue
+		}
+		if rem[0] == '\r' && len(rem) >= 2 && rem[1] == '\n' {
+			l.atFieldStart = true
+			i += 2
 			continue
 		}
 		if l.atFieldStart {
-			switch r {
-			case '"':
+			if rem[0] == '"' {
 				l.inQuotedField = true
 				l.atFieldStart = false
-			case '\r', '\n', l.comma:
-				l.atFieldStart = true
-			default:
+			} else {
 				l.atFieldStart = false
 			}
+			i++
 			continue
 		}
-		if r == l.comma || r == '\r' || r == '\n' {
-			l.atFieldStart = true
+		if rem[0] == '"' {
+			// Bare quote inside an unquoted field is a definite syntax error.
+			l.quoteSyntaxErr = true
+			return
 		}
+		i++
 	}
 }
 
@@ -356,6 +412,9 @@ func (l *delimitedLineReader) Read(p []byte) (int, error) {
 			line := l.prepend
 			l.prepend = nil
 			l.lastLineHadLF = line[len(line)-1] == '\n'
+			if !l.lastLineHadLF {
+				l.sawEOF = true
+			}
 			l.observeLineQuotes(line)
 			l.pending = line
 		} else {
@@ -461,7 +520,7 @@ func runDelimitedParse(r io.Reader, framing delimitedFramingKey, headerMatchRe *
 		if err == io.EOF || errors.Is(err, errStreamClosed) {
 			return nil, nil
 		}
-		if errors.Is(err, csv.ErrQuote) && lr.isUnclosedQuoteAtEOF() {
+		if errors.Is(err, csv.ErrQuote) && lr.isIncompleteAtEOF() {
 			return nil, fmt.Errorf("unclosed quote at unexpected EOF: %w", err)
 		}
 		return err, nil

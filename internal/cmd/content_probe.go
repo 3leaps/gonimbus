@@ -76,7 +76,7 @@ Extractor structure limits and cost:
   complete JSON is required within --bytes.
 - delimited: CSV/TSV/custom-delimiter table extraction via stdlib encoding/csv
   (default delimiter ",", "tab" or "\t" for TSV, or any single valid Unicode
-  rune except CR, LF, or "). Strips a single leading UTF-8 BOM; rejects UTF-16
+  rune except NUL, CR, LF, or "). Strips a single leading UTF-8 BOM; rejects UTF-16
   LE/BE BOMs as parse_error; accepts LF and CRLF (bare CR is not a row
   terminator); uses strict RFC 4180 quoting. Completely blank lines are skipped,
   while empty records such as ",," count toward data_row. Duplicate requested

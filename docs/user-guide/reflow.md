@@ -269,7 +269,7 @@ extract:
 
 Parsing rules:
 
-- **Delimiter:** single valid Unicode character (default `","`); `"tab"` and `"\t"` map to tab (`'\t'`). Multi-rune strings, `\r`, `\n`, and `"` are rejected at config validation.
+- **Delimiter:** single valid Unicode character (default `","`); `"tab"` and `"\t"` map to tab (`'\t'`). Multi-rune strings, NUL (`\x00`), `\r`, `\n`, and `"` are rejected at config validation.
 - **BOM:** a single leading UTF-8 BOM (`0xEF 0xBB 0xBF`) is stripped before preamble scanning or CSV parsing. UTF-16 LE (`0xFF 0xFE`) and UTF-16 BE (`0xFE 0xFF`) BOMs return `parse_error` (`UTF-16 input is not supported`).
 - **Line endings:** LF (`\n`) and CRLF (`\r\n`) are accepted interchangeably. Bare CR (`\r`) is not treated as a row terminator.
 - **Quoting:** strict RFC 4180 double-quote rules (`LazyQuotes = false`, `TrimLeadingSpace = false`, `FieldsPerRecord = -1`). Truncation mid-quote or mid-record at `max_bytes_reached` (or a `fixed_window` boundary) is treated as incomplete (unresolved), not `parse_error`; an unclosed quote at true EOF (`stream_exhausted`) is a `parse_error`, while a valid final record without a trailing newline at EOF resolves normally.

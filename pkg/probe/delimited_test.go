@@ -96,7 +96,7 @@ func runDelimitedStreamLoop(p *Prober, data []byte, chunkBytes, maxBytes int, in
 		start += len(chunk)
 	}
 
-	if int(bytesRead) >= maxBytes && !exhaustsObject {
+	if termination != TerminationParseError && int(bytesRead) >= maxBytes && !exhaustsObject {
 		termination = TerminationMaxBytesReached
 	}
 	res, err := session.Finalize(bytesRead, termination)
@@ -239,6 +239,11 @@ func TestDelimitedConfigValidation(t *testing.T) {
 		{
 			name:    "quote delimiter rejected",
 			cfg:     Config{Extract: []ExtractorConfig{{Name: "id", Type: "delimited", Delimiter: `"`, Column: "record_id"}}},
+			wantErr: "delimiter invalid",
+		},
+		{
+			name:    "nul delimiter rejected",
+			cfg:     Config{Extract: []ExtractorConfig{{Name: "id", Type: "delimited", Delimiter: "\x00", Column: "record_id"}}},
 			wantErr: "delimiter invalid",
 		},
 		{
@@ -869,6 +874,106 @@ func TestDelimitedTruncationAtMaxBytesVsEOF(t *testing.T) {
 		resQ, err := p.ProbeDetailed(truncatedQuote, int64(len(truncatedQuote)), TerminationFixedWindow)
 		require.NoError(t, err)
 		require.Empty(t, resQ.Vars["id"])
+	})
+
+	t.Run("multibyte delimiter split after closing quote at every byte boundary", func(t *testing.T) {
+		delims := []string{"§", "€", "😀"}
+		for _, delim := range delims {
+			delimBytes := []byte(delim)
+			require.Greater(t, len(delimBytes), 1)
+
+			header := "col_a" + delim + "col_b\n"
+			row := `"a"` + delim + `"b"` + "\n"
+			full := []byte(header + row)
+
+			cfg := Config{
+				ReadStrategy:     ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "256", ChunkBytes: "4"},
+				QuarantinePrefix: "_unresolved/",
+				Extract: []ExtractorConfig{
+					{Name: "b", Type: "delimited", Delimiter: delim, Column: "col_b", Required: true, OnMissing: OnMissingQuarantine},
+				},
+			}
+			require.NoError(t, cfg.Validate())
+			p, err := New(cfg)
+			require.NoError(t, err)
+
+			// Split after each strict prefix byte 1..len(delimBytes)-1 of the delimiter after `"a"`.
+			for splitLen := 1; splitLen < len(delimBytes); splitLen++ {
+				cutAt := len(header) + len(`"a"`) + splitLen
+				prefix := full[:cutAt]
+
+				// 1. until_resolved with max_bytes == cutAt -> incomplete (max_bytes_reached), NOT parse_error.
+				out, _ := runDelimitedStreamLoop(p, full, 4, cutAt, nil)
+				require.NoError(t, out.finalErr, "delim=%q split=%d", delim, splitLen)
+				require.Equal(t, TerminationMaxBytesReached, out.termination, "delim=%q split=%d", delim, splitLen)
+				require.Empty(t, out.finalRes.Vars["b"])
+
+				// 2. fixed_window at truncated boundary -> incomplete, NOT parse_error.
+				fwRes, fwErr := p.ProbeDetailed(prefix, int64(len(prefix)), TerminationFixedWindow)
+				require.NoError(t, fwErr, "delim=%q split=%d", delim, splitLen)
+				require.Empty(t, fwRes.Vars["b"])
+
+				// 3. True EOF (stream_exhausted) on truncated prefix -> parse_error.
+				eofOut, _ := runDelimitedStreamLoop(p, prefix, 4, 256, nil)
+				require.Error(t, eofOut.finalErr, "delim=%q split=%d", delim, splitLen)
+				require.Equal(t, TerminationParseError, eofOut.termination, "delim=%q split=%d", delim, splitLen)
+			}
+
+			// Negative control: wrong byte after closing quote is parse_error even at bounded window.
+			badPrefix := append([]byte(header+`"a"`), delimBytes[0]^0x01)
+			badFull := append(append([]byte(nil), badPrefix...), []byte("tail\n")...)
+			badOut, _ := runDelimitedStreamLoop(p, badFull, 4, len(badPrefix), nil)
+			require.Error(t, badOut.finalErr, "delim=%q wrong byte", delim)
+			require.Equal(t, TerminationParseError, badOut.termination, "delim=%q wrong byte", delim)
+
+			_, badFWErr := p.ProbeDetailed(badPrefix, int64(len(badPrefix)), TerminationFixedWindow)
+			require.Error(t, badFWErr, "delim=%q wrong byte fixed_window", delim)
+		}
+	})
+
+	t.Run("bare CR after closing quote before later unclosed quote stays parse_error at bounded window", func(t *testing.T) {
+		cfg := Config{
+			ReadStrategy:     ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "256", ChunkBytes: "8"},
+			QuarantinePrefix: "_unresolved/",
+			Extract: []ExtractorConfig{
+				{Name: "b", Type: "delimited", Column: "col_b", Required: true, OnMissing: OnMissingQuarantine},
+			},
+		}
+		require.NoError(t, cfg.Validate())
+		p, err := New(cfg)
+		require.NoError(t, err)
+
+		// "a"\r,"b has a definite syntax error at \r before the unclosed "b at the boundary.
+		badPrefix := []byte("col_a,col_b\n\"a\"\r,\"b")
+		badFull := append(append([]byte(nil), badPrefix...), []byte("rest\"\n")...)
+
+		// 1. max_bytes_reached must NOT mask the definite syntax error.
+		out, _ := runDelimitedStreamLoop(p, badFull, 8, len(badPrefix), nil)
+		require.Error(t, out.finalErr)
+		require.Equal(t, TerminationParseError, out.termination)
+
+		// 2. fixed_window must NOT mask the definite syntax error.
+		_, fwErr := p.ProbeDetailed(badPrefix, int64(len(badPrefix)), TerminationFixedWindow)
+		require.Error(t, fwErr)
+
+		// 3. stream_exhausted must also return parse_error.
+		eofOut, _ := runDelimitedStreamLoop(p, badPrefix, 8, 256, nil)
+		require.Error(t, eofOut.finalErr)
+		require.Equal(t, TerminationParseError, eofOut.termination)
+
+		// Positive control: CRLF split right between \r and \n at bounded window is incomplete,
+		// while true EOF on trailing \r after closing quote resolves normally per encoding/csv.
+		crlfFull := []byte("col_a,col_b\n\"a\",\"b\"\r\n")
+		crlfCut := len(crlfFull) - 1 // ends with `"b"\r`
+		crlfOut, _ := runDelimitedStreamLoop(p, crlfFull, 8, crlfCut, nil)
+		require.NoError(t, crlfOut.finalErr)
+		require.Equal(t, TerminationMaxBytesReached, crlfOut.termination)
+		require.Empty(t, crlfOut.finalRes.Vars["b"])
+
+		crlfEOFOut, _ := runDelimitedStreamLoop(p, crlfFull[:crlfCut], 8, 256, nil)
+		require.NoError(t, crlfEOFOut.finalErr)
+		require.Equal(t, TerminationAllRequiredResolved, crlfEOFOut.termination)
+		require.Equal(t, "b", crlfEOFOut.finalRes.Vars["b"])
 	})
 }
 
