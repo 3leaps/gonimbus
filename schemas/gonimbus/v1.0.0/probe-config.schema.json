@@ -68,7 +68,8 @@
           "enum": [
             "xml_xpath",
             "regex",
-            "json_path"
+            "json_path",
+            "delimited"
           ]
         },
         "required": {
@@ -102,6 +103,36 @@
         },
         "json_path": {
           "type": "string"
+        },
+        "delimiter": {
+          "type": "string"
+        },
+        "has_header": {
+          "type": "boolean",
+          "default": true
+        },
+        "header_match": {
+          "type": "string"
+        },
+        "skip_lines": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "column": {
+          "type": "string",
+          "minLength": 1
+        },
+        "column_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "case_insensitive": {
+          "type": "boolean",
+          "default": false
+        },
+        "data_row": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "allOf": [
@@ -135,6 +166,42 @@
                 "not": {
                   "required": [
                     "xpath"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "delimited"
+              }
+            }
+          },
+          "then": {
+            "oneOf": [
+              {
+                "required": [
+                  "column"
+                ],
+                "not": {
+                  "required": [
+                    "column_index"
+                  ]
+                }
+              },
+              {
+                "required": [
+                  "column_index"
+                ],
+                "not": {
+                  "required": [
+                    "column"
                   ]
                 }
               }

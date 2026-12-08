@@ -3,6 +3,7 @@ package probe
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"regexp"
@@ -44,6 +45,7 @@ type ExtractorAudit struct {
 	ResolvedPriority  *int   `json:"resolved_priority,omitempty"`
 	ResolvedXPath     string `json:"resolved_xpath,omitempty"`
 	TruncatedFallback bool   `json:"truncated_fallback,omitempty"`
+	UnresolvedReason  string `json:"unresolved_reason,omitempty"`
 }
 
 type ProbeAudit struct {
@@ -81,6 +83,7 @@ type extractorObservation struct {
 	resolvedPriority  int
 	resolvedXPath     string
 	truncatedFallback bool
+	unresolvedReason  string
 }
 
 func New(cfg Config) (*Prober, error) {
@@ -142,6 +145,12 @@ func newValidatedProber(cfg Config) (*Prober, error) {
 				return nil, err
 			}
 			ex = &jsonPathExtractor{name: e.Name, path: p}
+		case "delimited":
+			d, err := newDelimitedExtractor(e)
+			if err != nil {
+				return nil, err
+			}
+			ex = d
 		default:
 			return nil, fmt.Errorf("unsupported extractor type %q", e.Type)
 		}
@@ -216,6 +225,10 @@ func (p *Prober) probeDetailed(data []byte, bytesRead int64, terminationReason s
 			OnMissing: entry.cfg.OnMissing,
 		}
 		if !obs.resolved {
+			if obs.unresolvedReason != "" {
+				item.UnresolvedReason = obs.unresolvedReason
+				failures[ex.Name()] = errors.New(obs.unresolvedReason)
+			}
 			audit = append(audit, item)
 			continue
 		}
@@ -342,6 +355,9 @@ func (p *Prober) ApplyMissingPoliciesDetailed(vars map[string]string, audit *Pro
 			quarantinedSources[entry.cfg.Name] = true
 		default:
 			requiredFailed = true
+			if err := failures[entry.cfg.Name]; err != nil && failureErr == nil {
+				failureErr = err
+			}
 		}
 		if audit != nil {
 			for j := range audit.Extractors {
@@ -383,6 +399,9 @@ func (p *Prober) ApplyMissingPoliciesDetailed(vars map[string]string, audit *Pro
 func (e configuredExtractor) observe(data []byte, terminationReason string) (extractorObservation, error) {
 	if priority, ok := e.extractor.(*xmlXPathPriorityExtractor); ok {
 		return priority.Observe(data, terminationReason)
+	}
+	if delim, ok := e.extractor.(*delimitedExtractor); ok {
+		return delim.Observe(data, terminationReason)
 	}
 	v, ok, err := e.extractor.Extract(data)
 	if err != nil {
@@ -459,6 +478,15 @@ func (p *Prober) HasRequiredExtractors() bool {
 func (p *Prober) HasPriorityExtractors() bool {
 	for _, entry := range p.extractors {
 		if entry.isPriority() {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *Prober) HasDelimitedExtractors() bool {
+	for _, entry := range p.extractors {
+		if _, ok := entry.extractor.(*delimitedExtractor); ok {
 			return true
 		}
 	}

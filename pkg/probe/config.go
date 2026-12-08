@@ -69,6 +69,25 @@ type ExtractorConfig struct {
 
 	// For type=json_path.
 	JSONPath string `json:"json_path" yaml:"json_path"`
+
+	// For type=delimited.
+	Delimiter       string `json:"delimiter,omitempty" yaml:"delimiter,omitempty"`
+	HasHeader       *bool  `json:"has_header,omitempty" yaml:"has_header,omitempty"`
+	HeaderMatch     string `json:"header_match,omitempty" yaml:"header_match,omitempty"`
+	SkipLines       int    `json:"skip_lines,omitempty" yaml:"skip_lines,omitempty"`
+	Column          string `json:"column,omitempty" yaml:"column,omitempty"`
+	ColumnIndex     *int   `json:"column_index,omitempty" yaml:"column_index,omitempty"`
+	CaseInsensitive bool   `json:"case_insensitive,omitempty" yaml:"case_insensitive,omitempty"`
+	DataRow         int    `json:"data_row,omitempty" yaml:"data_row,omitempty"`
+}
+
+// HasHeaderValue returns whether a delimited extractor expects a header row
+// (true when HasHeader is nil).
+func (e ExtractorConfig) HasHeaderValue() bool {
+	if e.HasHeader == nil {
+		return true
+	}
+	return *e.HasHeader
 }
 
 type DerivedConfig struct {
@@ -228,6 +247,45 @@ func (c *Config) ValidateWithRewriteCaptures(rewriteCaptures []string) error {
 			if _, err := CompileJSONPath(e.JSONPath); err != nil {
 				return fmt.Errorf("extract[%d].json_path invalid: %w", i, err)
 			}
+		case "delimited":
+			if _, err := parseDelimitedSeparator(e.Delimiter); err != nil {
+				return fmt.Errorf("extract[%d].delimiter invalid: %w", i, err)
+			}
+			if e.SkipLines < 0 {
+				return fmt.Errorf("extract[%d].skip_lines must be >= 0", i)
+			}
+			if e.DataRow < 0 {
+				return fmt.Errorf("extract[%d].data_row must be >= 0", i)
+			}
+			hasHeader := e.HasHeaderValue()
+			hasHeaderMatch := e.HeaderMatch != ""
+			if hasHeaderMatch && e.SkipLines > 0 {
+				return fmt.Errorf("extract[%d] cannot set both header_match and skip_lines for type=delimited", i)
+			}
+			if hasHeaderMatch {
+				if !hasHeader {
+					return fmt.Errorf("extract[%d].header_match requires has_header=true", i)
+				}
+				if _, err := regexp.Compile(e.HeaderMatch); err != nil {
+					return fmt.Errorf("extract[%d].header_match invalid: %w", i, err)
+				}
+			}
+			e.Column = strings.TrimSpace(e.Column)
+			hasCol := e.Column != ""
+			hasColIdx := e.ColumnIndex != nil
+			if hasCol && hasColIdx {
+				return fmt.Errorf("extract[%d] must set exactly one of column or column_index for type=delimited", i)
+			}
+			if !hasCol && !hasColIdx {
+				return fmt.Errorf("extract[%d] requires column or column_index for type=delimited", i)
+			}
+			if hasCol && !hasHeader {
+				return fmt.Errorf("extract[%d].column requires has_header=true", i)
+			}
+			if hasColIdx && *e.ColumnIndex < 0 {
+				return fmt.Errorf("extract[%d].column_index must be >= 0", i)
+			}
+			c.Extract[i] = e
 		default:
 			return fmt.Errorf("extract[%d].type %q is not supported", i, e.Type)
 		}
