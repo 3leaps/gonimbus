@@ -59,21 +59,26 @@ Read strategies:
   and optional chunk_bytes; streams monotonic ranges until required extractors
   resolve, max_bytes is reached, or the stream is exhausted
 
-until_resolved supports xml_xpath and regex extractors in this release.
-xml_xpath extractors may use xpath_priority for ordered fallback paths. json_path
-remains available in fixed_window mode and is rejected under until_resolved.
+until_resolved supports xml_xpath, json_path, and regex extractors.
+xml_xpath extractors may use xpath_priority for ordered fallback paths.
 on_missing supports fail and quarantine.
 
 Extractor structure limits and cost:
 - xml_xpath: narrow selector grammar (//TagName or exact /a/b/c); predicates,
   attributes, namespaces, and nested descendant paths are not supported.
   Under until_resolved, XML is parsed incrementally in time linear in bytes read.
+- json_path: dotted object keys and non-negative array indices ($.a.b[0].id or
+  [0].id). Under until_resolved, JSON is parsed in a single pass in time linear
+  in bytes read; all json_path extractors share one token stream. JSON null is
+  treated as unresolved (missing), and the first occurrence of a path settles
+  the field (including null or empty/whitespace strings, which settle as missing
+  without scanning to max_bytes for duplicate keys). Under fixed_window, valid
+  complete JSON is required within --bytes.
 - regex: RE2 syntax. Under until_resolved, unanchored patterns with a positive
   maximum match width up to 64 KiB and no word boundaries scan incrementally in
   linear time; other patterns defer full-buffer scans until a usable leading
   literal prefix appears (when one exists), and patterns without a usable
   leading literal prefix scan the accumulated buffer on each chunk.
-- json_path: fixed_window only; requires valid complete JSON within --bytes.
 - Remote round trips: under until_resolved, chunk_bytes is the logical
   resolution step; transport uses the first chunk [0, chunk_bytes) plus at most
   one bounded range read [chunk_bytes, read_limit) for the remainder (at most
@@ -565,8 +570,15 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 		}
 		rememberBytesAtResolution(res, resolvedAt)
 		lastProbeRes = res
-		if prober.RequiredResolvedForTermination(res) {
-			res.Audit.TerminationReason = probe.TerminationAllRequiredResolved
+		allResolved := prober.RequiredResolvedForTermination(res)
+		if allResolved || session.RequiredSettledForTermination(res) {
+			if allResolved {
+				res.Audit.TerminationReason = probe.TerminationAllRequiredResolved
+			} else if atReadLimit && exhaustsObject {
+				res.Audit.TerminationReason = probe.TerminationStreamExhausted
+			} else {
+				res.Audit.TerminationReason = probe.TerminationAllRequiredSettled
+			}
 			probe.FinalizeAuditForTermination(&res.Audit)
 			applyBytesAtResolution(&res.Audit, resolvedAt)
 			routingClass, requiredFailed, failureErr := prober.ApplyMissingPoliciesDetailed(res.Vars, &res.Audit, res.Failures)

@@ -222,9 +222,6 @@ func (c *Config) ValidateWithRewriteCaptures(rewriteCaptures []string) error {
 				return fmt.Errorf("extract[%d].pattern invalid: %w", i, err)
 			}
 		case "json_path":
-			if c.ReadStrategy.Mode == ReadStrategyUntilResolved {
-				return fmt.Errorf("extract[%d].json_path streaming not yet supported under until_resolved", i)
-			}
 			if strings.TrimSpace(e.JSONPath) == "" {
 				return fmt.Errorf("extract[%d].json_path is required for type=json_path", i)
 			}

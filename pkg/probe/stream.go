@@ -22,6 +22,8 @@ const maxBoundedRegexWindow = 64 * 1024
 type streamStats struct {
 	XMLBytesFed     int64
 	XMLTokenCount   int64
+	JSONBytesFed    int64
+	JSONTokenCount  int64
 	RegexScanBytes  int64
 	RegexScanCalls  int64
 	FullBufferScans int64
@@ -36,6 +38,7 @@ type StreamSession struct {
 	bytesRead   int64
 
 	xmlRunner   *xmlStreamRunner
+	jsonRunner  *jsonStreamRunner
 	regexStates []*regexStreamState
 	regexBuf    []byte
 
@@ -52,6 +55,7 @@ func (p *Prober) NewStreamSession(initialVars map[string]string) *StreamSession 
 	}
 
 	var xmlTargets []*xmlStreamTarget
+	var jsonTargets []*jsonStreamTarget
 	for i, entry := range p.extractors {
 		switch ex := entry.extractor.(type) {
 		case *xmlXPathExtractor:
@@ -75,6 +79,8 @@ func (p *Prober) NewStreamSession(initialVars map[string]string) *StreamSession 
 				isPriority:     true,
 				candidates:     cands,
 			})
+		case *jsonPathExtractor:
+			jsonTargets = append(jsonTargets, newJSONStreamTarget(i, ex.path))
 		case *regexExtractor:
 			s.regexStates[i] = newRegexStreamState(ex)
 		}
@@ -82,6 +88,9 @@ func (p *Prober) NewStreamSession(initialVars map[string]string) *StreamSession 
 
 	if len(xmlTargets) > 0 {
 		s.xmlRunner = newXMLStreamRunner(xmlTargets)
+	}
+	if len(jsonTargets) > 0 {
+		s.jsonRunner = newJSONStreamRunner(jsonTargets)
 	}
 	return s
 }
@@ -93,11 +102,15 @@ func (s *StreamSession) statsSnapshot() streamStats {
 		stats.XMLBytesFed = s.xmlRunner.bytesFed
 		stats.XMLTokenCount = s.xmlRunner.tokenCount
 	}
+	if s.jsonRunner != nil {
+		stats.JSONBytesFed = s.jsonRunner.bytesFed
+		stats.JSONTokenCount = s.jsonRunner.tokenCount
+	}
 	return stats
 }
 
 // Close releases resources held by the session, including joining any active
-// XML decoder goroutine. Close is idempotent.
+// streaming decoder goroutines. Close is idempotent.
 func (s *StreamSession) Close() {
 	if s == nil || s.closed {
 		return
@@ -106,11 +119,14 @@ func (s *StreamSession) Close() {
 	if s.xmlRunner != nil {
 		s.xmlRunner.close()
 	}
+	if s.jsonRunner != nil {
+		s.jsonRunner.close()
+	}
 }
 
 // FeedChunk advances all configured extractors with the next chunk of bytes and
 // returns the current probe Result. When isFinal is true, EOF is signaled to
-// the streaming XML decoder after consuming chunk so incomplete-document errors
+// streaming decoders after consuming chunk so incomplete-document errors
 // surface on the final read pass. When incomplete is non-nil and returns true
 // for an extractor error, that extractor stays unresolved for this pass.
 func (s *StreamSession) FeedChunk(chunk []byte, bytesRead int64, terminationReason string, isFinal bool, incomplete func(error) bool) (*Result, error) {
@@ -125,6 +141,14 @@ func (s *StreamSession) FeedChunk(chunk []byte, bytesRead int64, terminationReas
 			s.xmlRunner.finishEOF()
 		}
 	}
+	if s.jsonRunner != nil {
+		if len(chunk) > 0 {
+			s.jsonRunner.feed(chunk)
+		}
+		if isFinal {
+			s.jsonRunner.finishEOF()
+		}
+	}
 	if s.hasRegex() && len(chunk) > 0 {
 		s.regexBuf = append(s.regexBuf, chunk...)
 		for _, rs := range s.regexStates {
@@ -136,14 +160,65 @@ func (s *StreamSession) FeedChunk(chunk []byte, bytesRead int64, terminationReas
 	return s.evaluate(bytesRead, terminationReason, incomplete)
 }
 
-// Finalize signals EOF to any streaming XML decoder and returns the final probe
+// Finalize signals EOF to any streaming decoder and returns the final probe
 // Result for the given termination reason.
 func (s *StreamSession) Finalize(bytesRead int64, terminationReason string) (*Result, error) {
 	s.bytesRead = bytesRead
 	if s.xmlRunner != nil {
 		s.xmlRunner.finishEOF()
 	}
+	if s.jsonRunner != nil {
+		s.jsonRunner.finishEOF()
+	}
 	return s.evaluate(bytesRead, terminationReason, nil)
+}
+
+// RequiredSettledForTermination reports whether every required extractor and
+// required derived field has reached a terminal state: either resolved, or
+// definitively settled as missing (such as a JSON null or empty/whitespace
+// string on the first occurrence of a json_path). Callers can stop streaming
+// early when this returns true.
+func (s *StreamSession) RequiredSettledForTermination(res *Result) bool {
+	if s == nil || res == nil {
+		return false
+	}
+	if s.prober.RequiredResolvedForTermination(res) {
+		return true
+	}
+	settledByName := make(map[string]bool, len(s.prober.extractors)+len(s.initialVars))
+	for k, v := range s.initialVars {
+		if strings.TrimSpace(v) != "" {
+			settledByName[k] = true
+		}
+	}
+	for i, entry := range s.prober.extractors {
+		resolved := strings.TrimSpace(res.Vars[entry.cfg.Name]) != ""
+		if resolved && entry.isPriority() && !auditTerminalReady(res.Audit, entry.cfg.Name) {
+			resolved = false
+		}
+		settled := resolved
+		if !settled && s.jsonRunner != nil {
+			if target := s.jsonRunner.targetFor(i); target != nil && target.settled {
+				settled = true
+			}
+		}
+		settledByName[entry.cfg.Name] = settled
+		if entry.cfg.Required && !settled {
+			return false
+		}
+	}
+	for _, entry := range s.prober.derived {
+		if !entry.cfg.RequiredValue() {
+			continue
+		}
+		if strings.TrimSpace(res.Vars[entry.cfg.Name]) != "" {
+			continue
+		}
+		if !settledByName[entry.cfg.From] {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *StreamSession) hasRegex() bool {
@@ -236,6 +311,11 @@ func (s *StreamSession) observeExtractor(index int, entry configuredExtractor, t
 	if s.xmlRunner != nil {
 		if target := s.xmlRunner.targetFor(index); target != nil {
 			return target.observation(s.xmlRunner.err, terminationReason)
+		}
+	}
+	if s.jsonRunner != nil {
+		if target := s.jsonRunner.targetFor(index); target != nil {
+			return target.observation(s.jsonRunner.err)
 		}
 	}
 	if rs := s.regexStates[index]; rs != nil {

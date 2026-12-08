@@ -676,7 +676,8 @@ range requests per object (excluding bounded retries on transient mid-stream
 read errors).
 
 Parse cost under `until_resolved` is linear in the bytes read for `xml_xpath`
-(including `xpath_priority`) and for `regex` patterns with a positive fixed
+(including `xpath_priority`), `json_path` (all `json_path` extractors share one
+single-pass token stream), and for `regex` patterns with a positive fixed
 maximum length up to 64 KiB and no anchors or word boundaries. Other `regex`
 patterns defer full scans until a usable leading literal prefix appears (when
 one exists), then evaluate against the accumulated buffer; patterns without a
@@ -691,12 +692,23 @@ consumed, while the overshoot depends on the network path and is bounded by
 `max_bytes` (subject to transport buffering, retries, and server `Range`
 compliance).
 
-MVP streaming extractor support is `xml_xpath` and `regex`; `json_path`
-continues to work under `fixed_window` and is rejected under
-`until_resolved`. For JSON-bodied content where the routing field sits past
-the head, the current path is `fixed_window` with a generous `--bytes`;
-streaming JSON support is being scoped separately and is not part of the
-current streaming-probe surface.
+Streaming extractor support covers `xml_xpath`, `json_path`, and `regex`. For
+`json_path`:
+
+- JSON `null` is treated as unresolved (missing), routing through `required`
+  and `on_missing` (`fail` or `quarantine`) in both `fixed_window` and
+  `until_resolved`.
+- Integer literals without a fraction or exponent preserve exact digits (avoiding
+  `float64` precision loss above 2^53), while fractional and exponential numbers
+  normalize via `float64` (`1.0` -> `"1"`, `1e3` -> `"1000"`).
+- Under `until_resolved`, the **first** occurrence of a path settles the field
+  (duplicate keys are non-standard RFC 8259 §4). If that first occurrence is
+  `null` or an empty/whitespace string, the field settles as missing and the
+  probe stops early once every required field is settled rather than scanning to
+  `max_bytes`.
+- Strict RFC 8259 JSON is enforced (leading UTF-8 BOM is rejected as a syntax
+  error). Incomplete JSON at `max_bytes` reports `max_bytes_reached`; truncated
+  or malformed JSON at object EOF reports `parse_error`.
 
 For XML documents where the routing value may appear under one of several
 tag names, use `xpath_priority` instead of scalar `xpath`:
@@ -780,13 +792,14 @@ recording what was actually read and which extractors resolved:
 
 `termination_reason` is one of:
 
-| Value                   | Meaning                                                                          |
-| ----------------------- | -------------------------------------------------------------------------------- |
-| `all_required_resolved` | Every required extractor matched within the read budget; the probe stopped early |
-| `max_bytes_reached`     | The probe exhausted `max_bytes` before every required extractor resolved         |
-| `stream_exhausted`      | The object ended before every required extractor resolved                        |
-| `parse_error`           | A terminal parse failure prevented further extraction                            |
-| `fixed_window`          | A fixed-window probe stopped at the configured byte window                       |
+| Value                   | Meaning                                                                                   |
+| ----------------------- | ----------------------------------------------------------------------------------------- |
+| `all_required_resolved` | Every required extractor matched within the read budget; the probe stopped early          |
+| `all_required_settled`  | Every required extractor settled early with at least one settled missing (e.g. JSON null) |
+| `max_bytes_reached`     | The probe exhausted `max_bytes` before every required extractor settled                   |
+| `stream_exhausted`      | The object ended before every required extractor resolved                                 |
+| `parse_error`           | A terminal parse failure prevented further extraction                                     |
+| `fixed_window`          | A fixed-window probe stopped at the configured byte window                                |
 
 `bytes_at_resolution` is the cumulative byte offset (from object start) at
 the first chunk boundary where the extractor resolved — it is chunk-aligned,
@@ -865,7 +878,8 @@ diagnostic context, not as the failure reason itself.
 ```
 
 `probe.termination_reason` is one of `all_required_resolved`,
-`max_bytes_reached`, `stream_exhausted`, `parse_error`, or `fixed_window`.
+`all_required_settled`, `max_bytes_reached`, `stream_exhausted`, `parse_error`,
+or `fixed_window`.
 
 ### Bulk Input (`--stdin`)
 

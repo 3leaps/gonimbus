@@ -794,3 +794,99 @@ func decodeContentProbeErrorRecord(t *testing.T, stdout string) output.ErrorReco
 	t.Fatalf("error record not found in stdout:\n%s", stdout)
 	return output.ErrorRecord{}
 }
+
+func TestContentProbeUntilResolvedJSONPath(t *testing.T) {
+	t.Run("resolves in chunk 1 with lossless large integer", func(t *testing.T) {
+		data := []byte(`{"id":9007199254740993,"pad":"` + strings.Repeat("x", 512) + `"}`)
+		prov := newRangeProbeProvider("source/record.json", data)
+		cfg := &probe.Config{
+			ReadStrategy: probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "4096", ChunkBytes: "64"},
+			Extract:      []probe.ExtractorConfig{{Name: "id", Type: "json_path", JSONPath: "$.id", Required: true}},
+		}
+		p, err := probe.NewNormalizedWithRewriteCaptures(cfg, nil)
+		require.NoError(t, err)
+
+		got, err := runContentProbeUntilResolved(context.Background(), prov, "source/record.json", p, cfg, nil)
+		require.NoError(t, err)
+		require.Nil(t, got.extractErr)
+		require.Equal(t, "9007199254740993", got.vars["id"])
+		require.Equal(t, probe.TerminationAllRequiredResolved, got.audit.TerminationReason)
+		require.Equal(t, int64(64), got.bytesRead)
+		require.Len(t, prov.ranges, 1, "must stop after chunk 1 without a second range request")
+	})
+
+	t.Run("null settles early in chunk 1 without second range request", func(t *testing.T) {
+		data := []byte(`{"id":null,"pad":"` + strings.Repeat("x", 1024) + `","id":"late-dup"}`)
+		prov := newRangeProbeProvider("source/null.json", data)
+		cfg := &probe.Config{
+			ReadStrategy:     probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "4096", ChunkBytes: "64"},
+			QuarantinePrefix: "_unresolved/",
+			Extract:          []probe.ExtractorConfig{{Name: "id", Type: "json_path", JSONPath: "$.id", Required: true, OnMissing: probe.OnMissingQuarantine}},
+		}
+		p, err := probe.NewNormalizedWithRewriteCaptures(cfg, nil)
+		require.NoError(t, err)
+
+		got, err := runContentProbeUntilResolved(context.Background(), prov, "source/null.json", p, cfg, nil)
+		require.NoError(t, err)
+		require.Nil(t, got.extractErr)
+		require.Equal(t, "quarantine", got.routingClass)
+		require.Equal(t, "_unresolved", got.vars["id"])
+		require.Equal(t, probe.TerminationAllRequiredSettled, got.audit.TerminationReason)
+		require.Equal(t, int64(64), got.bytesRead)
+		require.Len(t, prov.ranges, 1, "null in chunk 1 must settle early without opening second range request")
+	})
+
+	t.Run("resolves in second range request", func(t *testing.T) {
+		data := []byte(`{"pad":"` + strings.Repeat("a", 120) + `","meta":{"id":"later-42"},"tail":"` + strings.Repeat("z", 512) + `"}`)
+		prov := newRangeProbeProvider("source/later.json", data)
+		cfg := &probe.Config{
+			ReadStrategy: probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "4096", ChunkBytes: "64"},
+			Extract:      []probe.ExtractorConfig{{Name: "id", Type: "json_path", JSONPath: "$.meta.id", Required: true}},
+		}
+		p, err := probe.NewNormalizedWithRewriteCaptures(cfg, nil)
+		require.NoError(t, err)
+
+		got, err := runContentProbeUntilResolved(context.Background(), prov, "source/later.json", p, cfg, nil)
+		require.NoError(t, err)
+		require.Nil(t, got.extractErr)
+		require.Equal(t, "later-42", got.vars["id"])
+		require.Equal(t, probe.TerminationAllRequiredResolved, got.audit.TerminationReason)
+		require.Less(t, got.bytesRead, int64(len(data)))
+		require.Len(t, prov.ranges, 2)
+	})
+
+	t.Run("max_bytes_reached on incomplete JSON routes to quarantine without parse_error", func(t *testing.T) {
+		data := []byte(`{"pad":"` + strings.Repeat("a", 512) + `","id":"beyond-limit"}`)
+		prov := newRangeProbeProvider("source/deep.json", data)
+		cfg := &probe.Config{
+			ReadStrategy:     probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "128", ChunkBytes: "64"},
+			QuarantinePrefix: "_unresolved/",
+			Extract:          []probe.ExtractorConfig{{Name: "id", Type: "json_path", JSONPath: "$.id", Required: true, OnMissing: probe.OnMissingQuarantine}},
+		}
+		p, err := probe.NewNormalizedWithRewriteCaptures(cfg, nil)
+		require.NoError(t, err)
+
+		got, err := runContentProbeUntilResolved(context.Background(), prov, "source/deep.json", p, cfg, nil)
+		require.NoError(t, err)
+		require.Nil(t, got.extractErr)
+		require.Equal(t, "quarantine", got.routingClass)
+		require.Equal(t, "_unresolved", got.vars["id"])
+		require.Equal(t, probe.TerminationMaxBytesReached, got.audit.TerminationReason)
+	})
+
+	t.Run("malformed JSON yields parse_error", func(t *testing.T) {
+		data := []byte(`{"id": ]}`)
+		prov := newRangeProbeProvider("source/bad.json", data)
+		cfg := &probe.Config{
+			ReadStrategy: probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "1024", ChunkBytes: "64"},
+			Extract:      []probe.ExtractorConfig{{Name: "id", Type: "json_path", JSONPath: "$.id", Required: true}},
+		}
+		p, err := probe.NewNormalizedWithRewriteCaptures(cfg, nil)
+		require.NoError(t, err)
+
+		got, err := runContentProbeUntilResolved(context.Background(), prov, "source/bad.json", p, cfg, nil)
+		require.NoError(t, err)
+		require.Error(t, got.extractErr)
+		require.Equal(t, probe.TerminationParseError, got.audit.TerminationReason)
+	})
+}

@@ -687,12 +687,11 @@ func TestConfigUntilResolvedValidation(t *testing.T) {
 			wantErr: "read_strategy.max_bytes is required",
 		},
 		{
-			name: "rejects json path",
+			name: "accepts json path under until resolved",
 			cfg: Config{
-				ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "1MB"},
+				ReadStrategy: ReadStrategyConfig{Mode: ReadStrategyUntilResolved, MaxBytes: "1MB", ChunkBytes: "64KB"},
 				Extract:      []ExtractorConfig{{Name: "d", Type: "json_path", JSONPath: "$.d", Required: true}},
 			},
-			wantErr: "json_path streaming not yet supported under until_resolved",
 		},
 		{
 			name: "quarantine requires prefix",
