@@ -1,14 +1,17 @@
 package probe
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 )
 
 const (
 	TerminationAllRequiredResolved = "all_required_resolved"
+	TerminationAllRequiredSettled  = "all_required_settled"
 	TerminationMaxBytesReached     = "max_bytes_reached"
 	TerminationStreamExhausted     = "stream_exhausted"
 	TerminationParseError          = "parse_error"
@@ -54,6 +57,22 @@ type Result struct {
 	Vars     map[string]string
 	Audit    ProbeAudit
 	Failures map[string]error
+}
+
+// ExtractError wraps an underlying extractor error with the extractor name so
+// callers can classify the underlying parse error without matching substrings
+// in the extractor name.
+type ExtractError struct {
+	Extractor string
+	Err       error
+}
+
+func (e *ExtractError) Error() string {
+	return fmt.Sprintf("extract %s: %v", e.Extractor, e.Err)
+}
+
+func (e *ExtractError) Unwrap() error {
+	return e.Err
 }
 
 type extractorObservation struct {
@@ -188,7 +207,7 @@ func (p *Prober) probeDetailed(data []byte, bytesRead int64, terminationReason s
 				})
 				continue
 			}
-			return nil, fmt.Errorf("extract %s: %w", ex.Name(), err)
+			return nil, &ExtractError{Extractor: ex.Name(), Err: err}
 		}
 		item := ExtractorAudit{
 			Name:      entry.cfg.Name,
@@ -293,7 +312,7 @@ func FinalizeAuditForTermination(audit *ProbeAudit) {
 		if item.ResolvedPriority == nil || *item.ResolvedPriority <= 1 {
 			continue
 		}
-		if isNonEOFPriorityTermination(audit.TerminationReason) || (audit.TerminationReason == TerminationAllRequiredResolved && !item.Required) {
+		if isNonEOFPriorityTermination(audit.TerminationReason) || ((audit.TerminationReason == TerminationAllRequiredResolved || audit.TerminationReason == TerminationAllRequiredSettled) && !item.Required) {
 			item.TruncatedFallback = true
 		}
 	}
@@ -567,29 +586,21 @@ func (e *jsonPathExtractor) Extract(data []byte) (string, bool, error) {
 	if e.path == nil {
 		return "", false, fmt.Errorf("json path is nil")
 	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 	var v any
-	if err := json.Unmarshal(data, &v); err != nil {
+	if err := dec.Decode(&v); err != nil {
 		return "", false, err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return "", false, err
+		}
+		return "", false, fmt.Errorf("unexpected trailing JSON data")
 	}
 	got, ok := e.path.Eval(v)
 	if !ok {
 		return "", false, nil
 	}
-	// Convert scalar-ish values.
-	switch x := got.(type) {
-	case string:
-		return x, true, nil
-	case float64, bool:
-		b, err := json.Marshal(x)
-		if err != nil {
-			return "", false, err
-		}
-		return string(b), true, nil
-	default:
-		b, err := json.Marshal(x)
-		if err != nil {
-			return "", false, err
-		}
-		return string(b), true, nil
-	}
+	return formatJSONExtractedValue(got)
 }
