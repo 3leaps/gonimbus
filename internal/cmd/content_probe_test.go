@@ -948,17 +948,17 @@ func TestContentProbeUntilResolvedJSONPath(t *testing.T) {
 		require.Equal(t, probe.TerminationAllRequiredResolved, got.audit.TerminationReason)
 	})
 
-	t.Run("exact boundary null and empty string settle in one range request", func(t *testing.T) {
+	t.Run("exact boundary null and empty string with real delimiter settle in one range request", func(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			prefix string
 		}{
-			{name: "null", prefix: `{"id":null`},
-			{name: "empty", prefix: `{"id":""`},
+			{name: "null", prefix: `{"id":null,`},
+			{name: "empty", prefix: `{"id":"",`},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				chunkLen := len(tc.prefix)
-				data := []byte(tc.prefix + `,"pad":"` + strings.Repeat("x", 256) + `"}`)
+				data := []byte(tc.prefix + `"pad":"` + strings.Repeat("x", 256) + `"}`)
 				prov := newRangeProbeProvider("source/boundary.json", data)
 				cfg := &probe.Config{
 					ReadStrategy:     probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "4096", ChunkBytes: strconv.Itoa(chunkLen)},

@@ -438,10 +438,14 @@ type chunkReader struct {
 	pending []byte
 	hasFed  bool
 	eof     bool
+	closed  bool
 }
 
 func (r *chunkReader) nextChunk() error {
 	if r.eof {
+		if r.closed {
+			return errStreamClosed
+		}
 		return io.EOF
 	}
 	if r.hasFed {
@@ -450,6 +454,7 @@ func (r *chunkReader) nextChunk() error {
 	msg, ok := <-r.feedCh
 	if !ok {
 		r.eof = true
+		r.closed = true
 		return errStreamClosed
 	}
 	r.hasFed = true

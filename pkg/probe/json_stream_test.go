@@ -787,19 +787,21 @@ func TestJSONStreamOptionalMissingDoesNotDiscardRequiredAtMaxBytes(t *testing.T)
 }
 
 func TestJSONStreamSelfDelimitedScalarsAtExactChunkBoundary(t *testing.T) {
-	pad := `,"padding":"` + strings.Repeat("x", 256) + `"}`
+	pad := `"padding":"` + strings.Repeat("x", 256) + `"}`
 	cases := []struct {
 		name            string
 		prefix          string
+		suffix          string
 		wantTermination string
 		wantVal         string
 	}{
-		{name: "null at exact boundary", prefix: `{"id":null`, wantTermination: TerminationAllRequiredSettled},
-		{name: "empty string at exact boundary", prefix: `{"id":""`, wantTermination: TerminationAllRequiredSettled},
-		{name: "whitespace string at exact boundary", prefix: `{"id":"   "`, wantTermination: TerminationAllRequiredSettled},
-		{name: "string value at exact boundary", prefix: `{"id":"ok"`, wantTermination: TerminationAllRequiredResolved, wantVal: "ok"},
-		{name: "true at exact boundary", prefix: `{"id":true`, wantTermination: TerminationAllRequiredResolved, wantVal: "true"},
-		{name: "false at exact boundary", prefix: `{"id":false`, wantTermination: TerminationAllRequiredResolved, wantVal: "false"},
+		{name: "null with comma at exact boundary", prefix: `{"id":null,`, suffix: pad, wantTermination: TerminationAllRequiredSettled},
+		{name: "null with closing brace at exact boundary", prefix: `{"id":null}`, suffix: "", wantTermination: TerminationStreamExhausted},
+		{name: "empty string with comma at exact boundary", prefix: `{"id":"",`, suffix: pad, wantTermination: TerminationAllRequiredSettled},
+		{name: "whitespace string with comma at exact boundary", prefix: `{"id":"   ",`, suffix: pad, wantTermination: TerminationAllRequiredSettled},
+		{name: "string value with comma at exact boundary", prefix: `{"id":"ok",`, suffix: pad, wantTermination: TerminationAllRequiredResolved, wantVal: "ok"},
+		{name: "true with comma at exact boundary", prefix: `{"id":true,`, suffix: pad, wantTermination: TerminationAllRequiredResolved, wantVal: "true"},
+		{name: "false with comma at exact boundary", prefix: `{"id":false,`, suffix: pad, wantTermination: TerminationAllRequiredResolved, wantVal: "false"},
 	}
 
 	for _, tc := range cases {
@@ -813,7 +815,7 @@ func TestJSONStreamSelfDelimitedScalarsAtExactChunkBoundary(t *testing.T) {
 			p, err := New(cfg)
 			require.NoError(t, err)
 
-			data := []byte(tc.prefix + pad)
+			data := []byte(tc.prefix + tc.suffix)
 			out, stats := runJSONStreamLoop(p, data, chunkLen, 4096, nil)
 			require.NoError(t, out.finalErr)
 			require.Equal(t, tc.wantTermination, out.termination)
@@ -908,9 +910,17 @@ func TestJSONStreamInvalidPostValueDelimiterRejected(t *testing.T) {
 		{name: "negative leading zero -01", path: "$.n", data: []byte(`{"n":-01}`), chunkSizes: []int{64, 7, 3}},
 		{name: "number with trailing ident 123x", path: "$.n", data: []byte(`{"n":123x}`), chunkSizes: []int{64, 8, 4}},
 		{name: "malformed float 1.2.3", path: "$.n", data: []byte(`{"n":1.2.3}`), chunkSizes: []int{64, 8, 4}},
-		{name: "string with trailing ident", path: "$.s", data: []byte(`{"s":"ok"x}`), chunkSizes: []int{64, 7, 4}},
-		{name: "bool with trailing ident truex", path: "$.b", data: []byte(`{"b":truex}`), chunkSizes: []int{64, 8, 4}},
-		{name: "null with trailing ident nullx", path: "$.z", data: []byte(`{"z":nullx}`), chunkSizes: []int{64, 8, 4}},
+		{name: "string with trailing ident", path: "$.s", data: []byte(`{"s":"ok"x}`), chunkSizes: []int{64, 9, 7, 4}},
+		{name: "bool true with trailing ident", path: "$.b", data: []byte(`{"b":truex}`), chunkSizes: []int{64, 9, 8, 4}},
+		{name: "bool false with trailing ident", path: "$.b", data: []byte(`{"b":falsex}`), chunkSizes: []int{64, 10, 8, 4}},
+		{name: "null with trailing ident", path: "$.z", data: []byte(`{"z":nullx}`), chunkSizes: []int{64, 9, 8, 4}},
+		{name: "truncated bool inside object at EOF", path: "$.b", data: []byte(`{"b":true`), chunkSizes: []int{64, 9, 4}},
+		{name: "composite object with trailing ident", path: "$.v", data: []byte(`{"v":{}x}`), chunkSizes: []int{64, 7, 4}},
+		{name: "composite array with trailing ident", path: "$.v", data: []byte(`{"v":[]x}`), chunkSizes: []int{64, 7, 4}},
+		{name: "composite object with mismatched array closer", path: "$.v", data: []byte(`{"v":{}]`), chunkSizes: []int{64, 7, 4}},
+		{name: "array parent composite object with trailing ident", path: "[0]", data: []byte(`[{}x]`), chunkSizes: []int{64, 3, 2}},
+		{name: "array parent composite array with trailing ident", path: "[0]", data: []byte(`[[]x]`), chunkSizes: []int{64, 3, 2}},
+		{name: "array parent composite object with mismatched object closer", path: "[0]", data: []byte(`[{}}`), chunkSizes: []int{64, 3, 2}},
 	}
 
 	for _, tc := range cases {
