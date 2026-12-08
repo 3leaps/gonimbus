@@ -191,8 +191,9 @@ gonimbus content probe --stdin \
 
 | Type        | Content Format | Config                              | Example                           |
 | ----------- | -------------- | ----------------------------------- | --------------------------------- |
-| `json_path` | JSON           | `path: $.data.timestamp`            | Extract nested JSON fields        |
+| `json_path` | JSON           | `json_path: $.data.timestamp`       | Extract nested JSON fields        |
 | `xml_xpath` | XML            | `xpath: //Header/Date`              | Extract XML elements              |
+| `delimited` | CSV/TSV/tables | `column: report_date`               | Extract headered/indexed columns  |
 | `regex`     | Any text       | `pattern: date=(\d{4}-\d{2}-\d{2})` | Pattern match with capture groups |
 
 ### Byte Window
@@ -231,9 +232,49 @@ Two operator choices matter here:
 - **`required: true`** marks the field as load-bearing — if the probe cannot resolve it within `max_bytes`, the record is anomalous.
 - **`on_missing`** decides what to do with anomalies. `fail` halts the record (emits `gonimbus.error.v1`, forwards nothing). `quarantine` keeps the pipeline moving: the probe emits a reflow input with `routing_class: "quarantine"`, and reflow files it under a parallel location — see [Quarantine Routing](#quarantine-routing) below.
 
-`until_resolved` supports `xml_xpath`, `json_path`, and `regex` extractors. For `json_path`, JSON `null` is treated as unresolved (missing), and the first occurrence of a path settles the field (duplicate keys are non-standard RFC 8259 §4; under `until_resolved`, a first occurrence that is `null` or an empty/whitespace string settles the field as missing without scanning to `max_bytes`).
+`until_resolved` supports `xml_xpath`, `json_path`, `delimited`, and `regex` extractors. For `json_path`, JSON `null` is treated as unresolved (missing), and the first occurrence of a path settles the field (duplicate keys are non-standard RFC 8259 §4; under `until_resolved`, a first occurrence that is `null` or an empty/whitespace string settles the field as missing without scanning to `max_bytes`).
 
-**Cost model and `chunk_bytes` sizing:** `xml_xpath` (including `xpath_priority`), `json_path` (all `json_path` extractors share one single-pass token stream), and `regex` patterns with a positive fixed maximum length up to 64 KiB and no anchors or word boundaries parse incrementally in time linear in bytes read. Other `regex` patterns defer full scans until a usable leading literal prefix appears (when one exists), then evaluate against the accumulated buffer; patterns without a usable leading literal prefix evaluate against the accumulated buffer on each chunk. `chunk_bytes` is the logical resolution step; transport reads the first chunk `[0, chunk_bytes)` and, only if required extractors remain unresolved, opens at most one bounded range read `[chunk_bytes, read_limit)` for the remainder (at most two range requests per object, excluding bounded retries on transient mid-stream read errors). Choose `chunk_bytes` so the typical object resolves in the first chunk, keeping connection reuse intact: an object that resolves during the second read closes its body early (giving up the connection) and can transfer more than `bytes_read`, with overshoot depending on the network path and bounded by `max_bytes` (subject to transport buffering, retries, and server `Range` compliance).
+**Cost model and `chunk_bytes` sizing:** `xml_xpath` (including `xpath_priority`), `json_path` (all `json_path` extractors share one single-pass token stream), `delimited` (with extractors sharing the same table framing running on one single-pass streaming reader), and `regex` patterns with a positive fixed maximum length up to 64 KiB and no anchors or word boundaries parse incrementally in time linear in bytes read. Other `regex` patterns defer full scans until a usable leading literal prefix appears (when one exists), then evaluate against the accumulated buffer; patterns without a usable leading literal prefix evaluate against the accumulated buffer on each chunk. `chunk_bytes` is the logical resolution step; transport reads the first chunk `[0, chunk_bytes)` and, only if required extractors remain unresolved, opens at most one bounded range read `[chunk_bytes, read_limit)` for the remainder (at most two range requests per object, excluding bounded retries on transient mid-stream read errors). Choose `chunk_bytes` so the typical object resolves in the first chunk, keeping connection reuse intact: an object that resolves during the second read closes its body early (giving up the connection) and can transfer more than `bytes_read`, with overshoot depending on the network path and bounded by `max_bytes` (subject to transport buffering, retries, and server `Range` compliance).
+
+### Delimited Text (`delimited`)
+
+Use `type: delimited` to discover a header row (with optional preamble skipping) and extract named or indexed columns from CSV, TSV, pipe-delimited, or custom-delimited files in both `fixed_window` and `until_resolved` modes:
+
+```yaml
+read_strategy:
+  mode: until_resolved
+  max_bytes: 2MB
+  chunk_bytes: 64KB
+quarantine_prefix: "_unresolved/"
+
+extract:
+  - name: site_id
+    type: delimited
+    delimiter: "," # optional, default ","; accepts "\t" or "tab" for TSV
+    has_header: true # optional, default true (false for headerless files)
+    header_match: "^site_id," # optional RE2 regex; mutually exclusive with skip_lines
+    column: "site_id" # column name (requires has_header: true); mutually exclusive with column_index
+    case_insensitive: false # optional, default false
+    data_row: 0 # optional >= 0, default 0 (first data record after header)
+    required: true
+    on_missing: quarantine
+  - name: report_date
+    type: delimited
+    delimiter: ","
+    header_match: "^site_id,"
+    column: "report_date"
+    required: true
+    on_missing: quarantine
+```
+
+Parsing rules:
+
+- **Delimiter:** single valid Unicode character (default `","`); `"tab"` and `"\t"` map to tab (`'\t'`). Multi-rune strings, NUL (`\x00`), `\r`, `\n`, and `"` are rejected at config validation.
+- **BOM:** a single leading UTF-8 BOM (`0xEF 0xBB 0xBF`) is stripped before preamble scanning or CSV parsing. UTF-16 LE (`0xFF 0xFE`) and UTF-16 BE (`0xFE 0xFF`) BOMs return `parse_error` (`UTF-16 input is not supported`).
+- **Line endings:** LF (`\n`) and CRLF (`\r\n`) are accepted interchangeably. Bare CR (`\r`) is not treated as a row terminator.
+- **Quoting:** strict RFC 4180 double-quote rules (`LazyQuotes = false`, `TrimLeadingSpace = false`, `FieldsPerRecord = -1`). Truncation mid-quote or mid-record at `max_bytes_reached` (or a `fixed_window` boundary) is treated as incomplete (unresolved), not `parse_error`; an unclosed quote at true EOF (`stream_exhausted`) is a `parse_error`, while a valid final record without a trailing newline at EOF resolves normally.
+- **Blank lines vs. empty records:** completely blank lines are skipped natively by `encoding/csv`, whereas a delimiter-only record such as `,,` counts toward `data_row` (with empty or whitespace-only cells remaining unresolved).
+- **Duplicate headers:** if a requested `column` name matches more than one header cell (including under `case_insensitive: true`), the field is left unresolved with an ambiguous-header reason and handled by `required` / `on_missing`. Duplicates among unrequested columns are ignored.
 
 For XML documents with alternate date tags, `xml_xpath` can use `xpath_priority` instead of scalar `xpath`. The first path is authoritative for early termination; lower-priority matches are fallback evidence until EOF. If a required lower-priority value wins because `max_bytes` or the fixed-window boundary stopped the read before EOF, the probe marks `truncated_fallback: true` and routes the record to quarantine by default, so required `xpath_priority` configs need a top-level `quarantine_prefix` even when `on_missing` is `fail`. Optional priority extractors do not hold the stream open; optional lower-rank values emitted at that early-stop boundary are marked `truncated_fallback` for audit.
 

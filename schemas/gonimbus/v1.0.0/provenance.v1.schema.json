@@ -235,7 +235,8 @@
           "enum": [
             "xml_xpath",
             "regex",
-            "json_path"
+            "json_path",
+            "delimited"
           ]
         },
         "resolved": {
@@ -267,6 +268,9 @@
         },
         "truncated_fallback": {
           "type": "boolean"
+        },
+        "unresolved_reason": {
+          "type": "string"
         }
       }
     }

@@ -636,11 +636,12 @@ content extractors and derived fields run.
 
 #### Extractor Types
 
-| Type        | Use Case               | Example                    |
-| ----------- | ---------------------- | -------------------------- |
-| `xml_xpath` | XML element extraction | `//BusinessDate`           |
-| `json_path` | JSON field extraction  | `$.data.timestamp`         |
-| `regex`     | Pattern matching       | `date=(\d{4}-\d{2}-\d{2})` |
+| Type        | Use Case                    | Example                    |
+| ----------- | --------------------------- | -------------------------- |
+| `xml_xpath` | XML element extraction      | `//BusinessDate`           |
+| `json_path` | JSON field extraction       | `$.data.timestamp`         |
+| `delimited` | CSV/TSV/table column lookup | `column: report_date`      |
+| `regex`     | Pattern matching            | `date=(\d{4}-\d{2}-\d{2})` |
 
 #### Read Strategy
 
@@ -677,7 +678,10 @@ read errors).
 
 Parse cost under `until_resolved` is linear in the bytes read for `xml_xpath`
 (including `xpath_priority`), `json_path` (all `json_path` extractors share one
-single-pass token stream), and for `regex` patterns with a positive fixed
+single-pass token stream), `delimited` (extractors sharing the same
+`delimiter`, `has_header`, `skip_lines`, and `header_match` share one
+single-pass streaming reader and stop once their target `data_row` is parsed),
+and for `regex` patterns with a positive fixed
 maximum length up to 64 KiB and no anchors or word boundaries. Other `regex`
 patterns defer full scans until a usable leading literal prefix appears (when
 one exists), then evaluate against the accumulated buffer; patterns without a
@@ -692,8 +696,8 @@ consumed, while the overshoot depends on the network path and is bounded by
 `max_bytes` (subject to transport buffering, retries, and server `Range`
 compliance).
 
-Streaming extractor support covers `xml_xpath`, `json_path`, and `regex`. For
-`json_path`:
+Streaming extractor support covers `xml_xpath`, `json_path`, `delimited`, and
+`regex`. For `json_path`:
 
 - JSON `null` is treated as unresolved (missing), routing through `required`
   and `on_missing` (`fail` or `quarantine`) in both `fixed_window` and
@@ -711,6 +715,48 @@ Streaming extractor support covers `xml_xpath`, `json_path`, and `regex`. For
   strings are replaced with `U+FFFD` in both `fixed_window` and `until_resolved`.
   Incomplete JSON at `max_bytes` reports `max_bytes_reached`; truncated or
   malformed JSON at object EOF reports `parse_error`.
+
+For CSV, TSV, or custom-delimited objects, use `type: delimited`:
+
+```yaml
+read_strategy:
+  mode: until_resolved
+  max_bytes: 2MB
+  chunk_bytes: 64KB
+quarantine_prefix: "_unresolved/"
+
+extract:
+  - name: site_id
+    type: delimited
+    delimiter: "tab" # default ","; "tab" or "\t" for TSV; or single rune (excluding NUL, CR, LF, ")
+    has_header: true # default true; set false with column_index for headerless files
+    skip_lines: 0 # skip N preamble lines; mutually exclusive with header_match
+    column: "site_id" # mutually exclusive with column_index
+    case_insensitive: false # optional header lookup folding
+    data_row: 0 # 0-based data record after header
+    required: true
+    on_missing: quarantine
+```
+
+Delimited parsing uses Go's `encoding/csv` with strict RFC 4180 quoting
+(`LazyQuotes = false`, `TrimLeadingSpace = false`, `FieldsPerRecord = -1`):
+
+- **BOM:** strips a single leading UTF-8 BOM (`0xEF 0xBB 0xBF`); rejects
+  UTF-16 LE/BE BOMs (`0xFF 0xFE`, `0xFE 0xFF`) as `parse_error`.
+- **Line endings:** accepts LF (`\n`) and CRLF (`\r\n`); bare CR (`\r`) is not
+  a row terminator.
+- **Blank lines vs. empty records:** completely blank lines are skipped, while
+  empty records such as `,,` count toward `data_row` (with empty/whitespace-only
+  cells unresolved).
+- **Duplicate headers:** if a requested `column` matches multiple header cells
+  (including under `case_insensitive: true`), the field is unresolved with an
+  ambiguous-header reason and governed by `required` / `on_missing`. Duplicates
+  among unrequested columns are ignored.
+- **Truncation vs. EOF:** a record cut mid-quote or without a trailing newline
+  at `max_bytes_reached` (or a `fixed_window` boundary) is incomplete
+  (unresolved), not `parse_error`. At true EOF (`stream_exhausted`), an unclosed
+  quote is a `parse_error`, whereas a valid final record without a trailing
+  newline resolves normally.
 
 For XML documents where the routing value may appear under one of several
 tag names, use `xpath_priority` instead of scalar `xpath`:

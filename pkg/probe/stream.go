@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"regexp/syntax"
 	"strings"
 	"unicode/utf8"
@@ -20,13 +21,15 @@ const maxBoundedRegexWindow = 64 * 1024
 // It is unexported and used for deterministic scaling tests without wall-clock
 // assertions.
 type streamStats struct {
-	XMLBytesFed     int64
-	XMLTokenCount   int64
-	JSONBytesFed    int64
-	JSONTokenCount  int64
-	RegexScanBytes  int64
-	RegexScanCalls  int64
-	FullBufferScans int64
+	XMLBytesFed       int64
+	XMLTokenCount     int64
+	JSONBytesFed      int64
+	JSONTokenCount    int64
+	DelimitedBytesFed int64
+	DelimitedRowsRead int64
+	RegexScanBytes    int64
+	RegexScanCalls    int64
+	FullBufferScans   int64
 }
 
 // StreamSession maintains per-object incremental extractor state across chunks
@@ -37,10 +40,12 @@ type StreamSession struct {
 	initialVars map[string]string
 	bytesRead   int64
 
-	xmlRunner   *xmlStreamRunner
-	jsonRunner  *jsonStreamRunner
-	regexStates []*regexStreamState
-	regexBuf    []byte
+	xmlRunner        *xmlStreamRunner
+	jsonRunner       *jsonStreamRunner
+	delimitedRunners []*delimitedStreamRunner
+	delimitedByIndex map[int]*delimitedStreamRunner
+	regexStates      []*regexStreamState
+	regexBuf         []byte
 
 	stats  streamStats
 	closed bool
@@ -56,6 +61,13 @@ func (p *Prober) NewStreamSession(initialVars map[string]string) *StreamSession 
 
 	var xmlTargets []*xmlStreamTarget
 	var jsonTargets []*jsonStreamTarget
+	type delimitedGroup struct {
+		framing       delimitedFramingKey
+		headerMatchRe *regexp.Regexp
+		targets       []*delimitedStreamTarget
+	}
+	var delimitedGroups []*delimitedGroup
+	delimitedGroupByKey := map[delimitedFramingKey]*delimitedGroup{}
 	for i, entry := range p.extractors {
 		switch ex := entry.extractor.(type) {
 		case *xmlXPathExtractor:
@@ -81,6 +93,17 @@ func (p *Prober) NewStreamSession(initialVars map[string]string) *StreamSession 
 			})
 		case *jsonPathExtractor:
 			jsonTargets = append(jsonTargets, newJSONStreamTarget(i, ex.path))
+		case *delimitedExtractor:
+			grp, ok := delimitedGroupByKey[ex.framing]
+			if !ok {
+				grp = &delimitedGroup{
+					framing:       ex.framing,
+					headerMatchRe: ex.headerMatchRe,
+				}
+				delimitedGroupByKey[ex.framing] = grp
+				delimitedGroups = append(delimitedGroups, grp)
+			}
+			grp.targets = append(grp.targets, newDelimitedStreamTarget(i, ex))
 		case *regexExtractor:
 			s.regexStates[i] = newRegexStreamState(ex)
 		}
@@ -91,6 +114,16 @@ func (p *Prober) NewStreamSession(initialVars map[string]string) *StreamSession 
 	}
 	if len(jsonTargets) > 0 {
 		s.jsonRunner = newJSONStreamRunner(jsonTargets)
+	}
+	if len(delimitedGroups) > 0 {
+		s.delimitedByIndex = make(map[int]*delimitedStreamRunner)
+		for _, grp := range delimitedGroups {
+			runner := newDelimitedStreamRunner(grp.framing, grp.headerMatchRe, grp.targets)
+			s.delimitedRunners = append(s.delimitedRunners, runner)
+			for _, t := range grp.targets {
+				s.delimitedByIndex[t.extractorIndex] = runner
+			}
+		}
 	}
 	return s
 }
@@ -105,6 +138,10 @@ func (s *StreamSession) statsSnapshot() streamStats {
 	if s.jsonRunner != nil {
 		stats.JSONBytesFed = s.jsonRunner.bytesFed
 		stats.JSONTokenCount = s.jsonRunner.tokenCount
+	}
+	for _, r := range s.delimitedRunners {
+		stats.DelimitedBytesFed += r.bytesFed
+		stats.DelimitedRowsRead += r.rowsRead
 	}
 	return stats
 }
@@ -121,6 +158,9 @@ func (s *StreamSession) Close() {
 	}
 	if s.jsonRunner != nil {
 		s.jsonRunner.close()
+	}
+	for _, r := range s.delimitedRunners {
+		r.close()
 	}
 }
 
@@ -149,6 +189,14 @@ func (s *StreamSession) FeedChunk(chunk []byte, bytesRead int64, terminationReas
 			s.jsonRunner.finishEOF()
 		}
 	}
+	for _, r := range s.delimitedRunners {
+		if len(chunk) > 0 {
+			r.feed(chunk)
+		}
+		if isFinal {
+			r.finishEOF()
+		}
+	}
 	if s.hasRegex() && len(chunk) > 0 {
 		s.regexBuf = append(s.regexBuf, chunk...)
 		for _, rs := range s.regexStates {
@@ -169,6 +217,9 @@ func (s *StreamSession) Finalize(bytesRead int64, terminationReason string) (*Re
 	}
 	if s.jsonRunner != nil {
 		s.jsonRunner.finishEOF()
+	}
+	for _, r := range s.delimitedRunners {
+		r.finishEOF()
 	}
 	return s.evaluate(bytesRead, terminationReason, nil)
 }
@@ -275,6 +326,10 @@ func (s *StreamSession) evaluate(bytesRead int64, terminationReason string, inco
 			OnMissing: entry.cfg.OnMissing,
 		}
 		if !obs.resolved {
+			if obs.unresolvedReason != "" {
+				item.UnresolvedReason = obs.unresolvedReason
+				failures[ex.Name()] = errors.New(obs.unresolvedReason)
+			}
 			audit = append(audit, item)
 			continue
 		}
@@ -329,6 +384,11 @@ func (s *StreamSession) observeExtractor(index int, entry configuredExtractor, t
 	if s.jsonRunner != nil {
 		if target := s.jsonRunner.targetFor(index); target != nil {
 			return target.observation(s.jsonRunner.err, terminationReason)
+		}
+	}
+	if runner, ok := s.delimitedByIndex[index]; ok {
+		if target := runner.targetFor(index); target != nil {
+			return target.observation(runner.syntaxErr, runner.eofQuoteErr, terminationReason)
 		}
 	}
 	if rs := s.regexStates[index]; rs != nil {

@@ -59,7 +59,7 @@ Read strategies:
   and optional chunk_bytes; streams monotonic ranges until required extractors
   resolve, max_bytes is reached, or the stream is exhausted
 
-until_resolved supports xml_xpath, json_path, and regex extractors.
+until_resolved supports xml_xpath, json_path, delimited, and regex extractors.
 xml_xpath extractors may use xpath_priority for ordered fallback paths.
 on_missing supports fail and quarantine.
 
@@ -74,6 +74,17 @@ Extractor structure limits and cost:
   the field (including null or empty/whitespace strings, which settle as missing
   without scanning to max_bytes for duplicate keys). Under fixed_window, valid
   complete JSON is required within --bytes.
+- delimited: CSV/TSV/custom-delimiter table extraction via stdlib encoding/csv
+  (default delimiter ",", "tab" or "\t" for TSV, or any single valid Unicode
+  rune except NUL, CR, LF, or "). Strips a single leading UTF-8 BOM; rejects UTF-16
+  LE/BE BOMs as parse_error; accepts LF and CRLF (bare CR is not a row
+  terminator); uses strict RFC 4180 quoting. Completely blank lines are skipped,
+  while empty records such as ",," count toward data_row. Duplicate requested
+  header names are unresolved (ambiguous) and governed by required/on_missing;
+  duplicate unrequested headers are ignored. Multiple extractors sharing the
+  same table framing (delimiter, has_header, skip_lines, header_match) share one
+  single-pass linear stream under until_resolved and stop once target data_row
+  is parsed.
 - regex: RE2 syntax. Under until_resolved, unanchored patterns with a positive
   maximum match width up to 64 KiB and no word boundaries scan incrementally in
   linear time; other patterns defer full-buffer scans until a usable leading
@@ -428,7 +439,7 @@ func runContentProbeTask(ctx context.Context, prov contentProbeProvider, task pr
 		return &contentProbeTaskResult{meta: meta, bytesRead: int64(len(b))}, err
 	}
 	termination := probe.TerminationAllRequiredResolved
-	if prober.HasPriorityExtractors() && fixedWindowHitBoundary(b, meta, contentProbeBytes) {
+	if (prober.HasPriorityExtractors() || prober.HasDelimitedExtractors()) && fixedWindowHitBoundary(b, meta, contentProbeBytes) {
 		termination = probe.TerminationFixedWindow
 	}
 	res, err := prober.ProbeDetailedWithVars(b, int64(len(b)), termination, initialVars)
@@ -555,8 +566,16 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 	feedChunk := func(chunk []byte) (doneResult *contentProbeTaskResult, stop bool) {
 		bytesRead += int64(len(chunk))
 		atReadLimit := bytesRead >= readLimit
+		chunkTerm := ""
+		if atReadLimit {
+			if exhaustsObject {
+				chunkTerm = probe.TerminationStreamExhausted
+			} else {
+				chunkTerm = probe.TerminationMaxBytesReached
+			}
+		}
 
-		res, feedErr := session.FeedChunk(chunk, bytesRead, "", atReadLimit, func(err error) bool {
+		res, feedErr := session.FeedChunk(chunk, bytesRead, chunkTerm, atReadLimit, func(err error) bool {
 			return (!atReadLimit || !exhaustsObject) && isIncompleteProbeParseError(err)
 		})
 		if feedErr != nil {
@@ -706,7 +725,7 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 	}
 	res, err := session.Finalize(bytesRead, termination)
 	if err != nil {
-		if termination != probe.TerminationMaxBytesReached && termination != probe.TerminationParseError && isIncompleteProbeParseError(err) {
+		if termination != probe.TerminationParseError && (termination != probe.TerminationMaxBytesReached || !isIncompleteProbeParseError(err)) {
 			termination = probe.TerminationParseError
 		}
 		if lastProbeRes != nil {
@@ -797,20 +816,7 @@ func omitNormalRoutingClass(routingClass string) string {
 }
 
 func isIncompleteProbeParseError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var extractErr *probe.ExtractError
-	for errors.As(err, &extractErr) && extractErr.Err != nil {
-		err = extractErr.Err
-	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unexpected eof") ||
-		strings.Contains(msg, "unexpected end") ||
-		strings.Contains(msg, "eof")
+	return probe.IsIncompleteParseError(err)
 }
 
 func loadProbeConfig(data []byte, path string) (*probe.Config, error) {
