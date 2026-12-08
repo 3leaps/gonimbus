@@ -4,11 +4,21 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/3leaps/gonimbus/pkg/probe"
+	"github.com/3leaps/gonimbus/pkg/provider"
 )
+
+type unknownSizeRangeProbeProvider struct {
+	*rangeProbeProvider
+}
+
+func (p *unknownSizeRangeProbeProvider) Head(context.Context, string) (*provider.ObjectMeta, error) {
+	return &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: p.key, Size: 0, LastModified: time.Now()}}, nil
+}
 
 func TestRunContentProbeUntilResolvedDelimited(t *testing.T) {
 	t.Run("resolves csv across preamble and stops early", func(t *testing.T) {
@@ -161,5 +171,53 @@ func TestRunContentProbeUntilResolvedDelimited(t *testing.T) {
 		require.Equal(t, "quarantine", truncGot.routingClass)
 		require.Equal(t, "_unresolved", truncGot.vars["dateofbirth"])
 		require.Equal(t, probe.TerminationMaxBytesReached, truncGot.audit.TerminationReason)
+	})
+
+	t.Run("unknown-size object EOF with definite CSV syntax error classifies as parse_error", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			data      []byte
+			skipLines int
+		}{
+			{
+				name:      "first-read EOF",
+				data:      []byte("a\nx\"y"),
+				skipLines: 0,
+			},
+			{
+				name:      "subsequent-read EOF",
+				data:      []byte("# preamble banner\na\nx\"y"),
+				skipLines: 1,
+			},
+		}
+
+		for _, tc := range cases {
+			for _, onMissing := range []string{probe.OnMissingFail, probe.OnMissingQuarantine} {
+				t.Run(tc.name+"/"+onMissing, func(t *testing.T) {
+					prov := &unknownSizeRangeProbeProvider{rangeProbeProvider: newRangeProbeProvider("unknown.csv", tc.data)}
+					cfg := &probe.Config{
+						ReadStrategy:     probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "64", ChunkBytes: "16"},
+						QuarantinePrefix: "_unresolved/",
+						Extract: []probe.ExtractorConfig{
+							{Name: "a", Type: "delimited", SkipLines: tc.skipLines, Column: "a", Required: true, OnMissing: onMissing},
+						},
+					}
+					require.NoError(t, cfg.Validate())
+					p, err := probe.New(*cfg)
+					require.NoError(t, err)
+
+					got, err := runContentProbeUntilResolved(context.Background(), prov, "unknown.csv", p, cfg, nil)
+					require.NoError(t, err)
+					require.Equal(t, probe.TerminationParseError, got.audit.TerminationReason)
+					if onMissing == probe.OnMissingFail {
+						require.Error(t, got.extractErr)
+					} else {
+						require.Nil(t, got.extractErr)
+						require.Equal(t, "quarantine", got.routingClass)
+						require.Equal(t, "_unresolved", got.vars["a"])
+					}
+				})
+			}
+		}
 	})
 }

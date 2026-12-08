@@ -725,7 +725,7 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 	}
 	res, err := session.Finalize(bytesRead, termination)
 	if err != nil {
-		if termination != probe.TerminationMaxBytesReached && termination != probe.TerminationParseError && isIncompleteProbeParseError(err) {
+		if termination != probe.TerminationParseError && (termination != probe.TerminationMaxBytesReached || !isIncompleteProbeParseError(err)) {
 			termination = probe.TerminationParseError
 		}
 		if lastProbeRes != nil {
