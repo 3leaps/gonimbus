@@ -499,6 +499,51 @@ func TestCLIIfAbsentProbeErrorRedactsQuotedOAuthAndAuthHeaderPayloads(t *testing
 			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"Authorization":"Bearer\tFAKE-TAB-BEARER"}`)},
 			secret: "FAKE-TAB-BEARER",
 		},
+		{
+			name:   "twice-json-encoded unicode refresh_token",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`"\"{\\\"refresh\\\\u005ftoken\\\":\\\"FAKE-TWICE-REFRESH\\\"}\""`)},
+			secret: "FAKE-TWICE-REFRESH",
+		},
+		{
+			name:   "twice-json-encoded authorization bearer with tab",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`"\"{\\\"Authorization\\\":\\\"Bearer\\\\tFAKE-TWICE-BEARER\\\"}\""`)},
+			secret: "FAKE-TWICE-BEARER",
+		},
+		{
+			name:   "json authorization bearer with form-feed separator",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"Authorization":"Bearer\fFAKE-FF-BEARER"}`)},
+			secret: "FAKE-FF-BEARER",
+		},
+		{
+			name:   "80 escaped tabs before Bearer",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"Authorization":"` + strings.Repeat(`\t`, 80) + `Bearer FAKE-80TABS-BEARER"}`)},
+			secret: "FAKE-80TABS-BEARER",
+		},
+		{
+			name:   "80 literal spaces before Bearer",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"Authorization":"` + strings.Repeat(" ", 80) + `Bearer FAKE-80SPACES-BEARER"}`)},
+			secret: "FAKE-80SPACES-BEARER",
+		},
+		{
+			name:   "unicode-escaped equals in token key-value",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"error":"token\u003dFAKE-UEQ-TOKEN"}`)},
+			secret: "FAKE-UEQ-TOKEN",
+		},
+		{
+			name:   "unicode-escaped sessiontoken key-value",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`session\u0074oken=FAKE-USESS-TOKEN`)},
+			secret: "FAKE-USESS-TOKEN",
+		},
+		{
+			name:   "unicode-escaped colon in x-amz-signature",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`x-amz-signature\u003aFAKE-UAMZ-SIG`)},
+			secret: "FAKE-UAMZ-SIG",
+		},
+		{
+			name:   "token key-value with semicolon suffix",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`token="prefix;FAKE-SEMI-TOKEN"`)},
+			secret: "FAKE-SEMI-TOKEN",
+		},
 	}
 
 	for _, tc := range cases {

@@ -1,6 +1,7 @@
 package reflow
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -119,12 +120,40 @@ func TestSanitizeDetailsNil(t *testing.T) {
 }
 
 func TestSanitizeDetailsSuppressesEscapedCredentialPayload(t *testing.T) {
-	in := map[string]any{
-		"probe_error": `{"client_secret":"prefix\\FAKE-SECRET"}`,
+	cases := []struct {
+		name    string
+		payload string
+		secret  string
+	}{
+		{
+			name:    "escaped client_secret value",
+			payload: `{"client_secret":"prefix\\FAKE-SECRET"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "80 escaped tabs before Bearer",
+			payload: `{"Authorization":"` + strings.Repeat(`\t`, 80) + `Bearer FAKE-SECRET"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "80 literal spaces before Bearer",
+			payload: `{"Authorization":"` + strings.Repeat(" ", 80) + `Bearer FAKE-SECRET"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "token key-value with semicolon suffix",
+			payload: `token="prefix;FAKE-SECRET"`,
+			secret:  "FAKE-SECRET",
+		},
 	}
-	out := sanitizeDetails(in)
-	got, ok := out["probe_error"].(string)
-	require.True(t, ok)
-	require.NotContains(t, got, "FAKE-SECRET")
-	require.Equal(t, "redacted", got)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := sanitizeDetails(map[string]any{"probe_error": tc.payload})
+			got, ok := out["probe_error"].(string)
+			require.True(t, ok)
+			require.NotContains(t, got, tc.secret)
+			require.Equal(t, "redacted", got)
+		})
+	}
 }

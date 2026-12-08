@@ -45,7 +45,7 @@ func TestSanitizeOperationCauseMessageRedactsSensitiveProviderErrors(t *testing.
 		{
 			name: "generic token key value",
 			err:  errors.New("provider returned token=SECRET-TOKEN"),
-			want: "provider returned token=<redacted>",
+			want: "provider error redacted",
 		},
 		{
 			name: "service account email",

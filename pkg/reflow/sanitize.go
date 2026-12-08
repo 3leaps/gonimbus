@@ -108,13 +108,9 @@ func sanitizeDetailValue(key string, value any) any {
 		}
 		// Suppress the entire string when credential material is detected so
 		// escaped or partial regex replacements cannot leave secret suffixes
-		// behind. Key-value/bearer fallbacks handle remaining token patterns.
+		// behind.
 		if operationCauseContainsCredentialMaterial(v) {
 			return "redacted"
-		}
-		if operationCauseKeyValuePattern.MatchString(v) ||
-			operationCauseBearerPattern.MatchString(v) {
-			return redactOperationCauseMessage(v)
 		}
 		return v
 	case map[string]any:

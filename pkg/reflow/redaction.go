@@ -143,7 +143,11 @@ func operationCauseContainsCredentialMaterial(message string) bool {
 	if operationCauseTextContainsCredentialMaterial(message) {
 		return true
 	}
-	if normalized := normalizeForCredentialScan(message); normalized != message {
+	normalized, unresolved := normalizeForCredentialScan(message)
+	if unresolved {
+		return true
+	}
+	if normalized != message {
 		return operationCauseTextContainsCredentialMaterial(normalized)
 	}
 	return false
@@ -162,7 +166,10 @@ func operationCauseTextContainsCredentialMaterial(message string) bool {
 	if operationCauseServiceAccountEmailPattern.MatchString(message) {
 		return true
 	}
-	if operationCauseJSONOAuthPattern.MatchString(message) || operationCauseAuthBearerAnyPattern.MatchString(message) {
+	if operationCauseJSONOAuthPattern.MatchString(message) ||
+		operationCauseBearerPattern.MatchString(message) ||
+		operationCauseAuthBearerAnyPattern.MatchString(message) ||
+		operationCauseKeyValuePattern.MatchString(message) {
 		return true
 	}
 	for _, match := range operationCauseURLPattern.FindAllString(message, -1) {
@@ -173,64 +180,83 @@ func operationCauseTextContainsCredentialMaterial(message string) bool {
 	return false
 }
 
-// normalizeForCredentialScan decodes common JSON escape sequences (\uXXXX,
-// \", \\, \/, \n, \r, \t) across two passes (covering double-escaped JSON
-// payloads) so credential detection cannot be bypassed by escaping.
-func normalizeForCredentialScan(s string) string {
+// normalizeForCredentialScan decodes JSON escape sequences (\uXXXX, \", \\,
+// \/, \n, \r, \t, \f, \b) up to maxPasses times and compacts whitespace runs
+// so escaped or whitespace-padded credential payloads cannot evade scanning.
+// If escapes are still changing after maxPasses, unresolved is returned true
+// so callers fail closed.
+func normalizeForCredentialScan(s string) (string, bool) {
+	const maxPasses = 8
 	cur := s
-	for pass := 0; pass < 2; pass++ {
-		if !strings.ContainsRune(cur, '\\') {
-			break
-		}
-		var b strings.Builder
-		b.Grow(len(cur))
-		for i := 0; i < len(cur); {
-			if cur[i] == '\\' && i+1 < len(cur) {
-				switch cur[i+1] {
-				case '"':
-					b.WriteByte('"')
-					i += 2
-					continue
-				case '\\':
-					b.WriteByte('\\')
-					i += 2
-					continue
-				case '/':
-					b.WriteByte('/')
-					i += 2
-					continue
-				case 'n':
-					b.WriteByte('\n')
-					i += 2
-					continue
-				case 'r':
-					b.WriteByte('\r')
-					i += 2
-					continue
-				case 't':
-					b.WriteByte('\t')
-					i += 2
-					continue
-				case 'u':
-					if i+6 <= len(cur) {
-						if r, ok := decodeHex4(cur[i+2 : i+6]); ok {
-							b.WriteRune(r)
-							i += 6
-							continue
-						}
-					}
-				}
-			}
-			b.WriteByte(cur[i])
-			i++
-		}
-		next := b.String()
+	unresolved := false
+	for pass := 0; pass < maxPasses; pass++ {
+		next := decodeJSONEscapePass(cur)
 		if next == cur {
 			break
 		}
 		cur = next
+		if pass == maxPasses-1 && decodeJSONEscapePass(cur) != cur {
+			unresolved = true
+		}
 	}
-	return cur
+	return strings.Join(strings.Fields(cur), " "), unresolved
+}
+
+func decodeJSONEscapePass(cur string) string {
+	if !strings.ContainsRune(cur, '\\') {
+		return cur
+	}
+	var b strings.Builder
+	b.Grow(len(cur))
+	for i := 0; i < len(cur); {
+		if cur[i] == '\\' && i+1 < len(cur) {
+			switch cur[i+1] {
+			case '"':
+				b.WriteByte('"')
+				i += 2
+				continue
+			case '\\':
+				b.WriteByte('\\')
+				i += 2
+				continue
+			case '/':
+				b.WriteByte('/')
+				i += 2
+				continue
+			case 'n':
+				b.WriteByte('\n')
+				i += 2
+				continue
+			case 'r':
+				b.WriteByte('\r')
+				i += 2
+				continue
+			case 't':
+				b.WriteByte('\t')
+				i += 2
+				continue
+			case 'f':
+				b.WriteByte('\f')
+				i += 2
+				continue
+			case 'b':
+				b.WriteByte('\b')
+				i += 2
+				continue
+			case 'u':
+				if i+6 <= len(cur) {
+					if r, ok := decodeHex4(cur[i+2 : i+6]); ok {
+						b.WriteRune(r)
+						i += 6
+						continue
+					}
+				}
+			}
+		}
+		b.WriteByte(cur[i])
+		i++
+	}
+	return b.String()
 }
 
 func decodeHex4(s string) (rune, bool) {
