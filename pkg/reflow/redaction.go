@@ -32,6 +32,9 @@ func SanitizeOperationCauseMessage(err error) string {
 	if err == nil {
 		return ""
 	}
+	if msg := credentialSentinelMessage(err); msg != "" {
+		return msg
+	}
 	raw := compactOperationErrorMessage(err.Error())
 	if raw == "" {
 		return ""
@@ -43,6 +46,24 @@ func SanitizeOperationCauseMessage(err error) string {
 		return "provider error redacted"
 	}
 	return redactOperationCauseMessage(raw)
+}
+
+// credentialSentinelMessage returns a safe, fixed typed message for credential
+// failure sentinels independently of textual regex matching, so raw OAuth/SSO
+// response payloads or local token cache details cannot leak.
+func credentialSentinelMessage(err error) string {
+	switch {
+	case provider.IsCredentialsRefreshDisabled(err):
+		return provider.ErrCredentialsRefreshDisabled.Error()
+	case provider.IsCredentialsExpired(err):
+		return provider.ErrCredentialsExpired.Error()
+	case provider.IsCredentialsRefreshFailed(err), errors.Is(err, opcheckpoint.ErrCredentialsRefreshFailed):
+		return "failed to refresh cached credentials"
+	case provider.IsInvalidCredentials(err):
+		return provider.ErrInvalidCredentials.Error()
+	default:
+		return ""
+	}
 }
 
 // FormatErrorMessage combines an operator-facing prefix with a sanitized error.
@@ -57,9 +78,11 @@ func FormatErrorMessage(prefix string, err error) string {
 }
 
 var (
-	operationCauseURLPattern      = regexp.MustCompile(`https?://[^\s"'<>]+`)
-	operationCauseBearerPattern   = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[^,\s;]+`)
-	operationCauseKeyValuePattern = regexp.MustCompile(`(?i)\b(x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token|aws_secret_access_key|aws_session_token|access_token|refresh_token|sessiontoken|authtoken|client_secret|sig|token)\s*[:=]\s*[^,\s;&]+`)
+	operationCauseURLPattern           = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	operationCauseBearerPattern        = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[^,\s;]+`)
+	operationCauseAuthBearerAnyPattern = regexp.MustCompile(`(?i)authorization[^\n]*?bearer\s+[^,\s;\]"'}]+`)
+	operationCauseJSONOAuthPattern     = regexp.MustCompile(`(?i)"(refresh_token|access_token|id_token|client_secret)"\s*:\s*"[^"]+"`)
+	operationCauseKeyValuePattern      = regexp.MustCompile(`(?i)\b(x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token|aws_secret_access_key|aws_session_token|access_token|refresh_token|sessiontoken|authtoken|client_secret|sig|token)\s*[:=]\s*[^,\s;&]+`)
 	// operationCauseLocalCredentialPathPattern matches local credential and
 	// token-cache file paths (for example an SSO token cache file), which
 	// would otherwise disclose a home directory.
@@ -125,6 +148,9 @@ func operationCauseContainsCredentialMaterial(message string) bool {
 	if operationCauseServiceAccountEmailPattern.MatchString(message) {
 		return true
 	}
+	if operationCauseJSONOAuthPattern.MatchString(message) || operationCauseAuthBearerAnyPattern.MatchString(message) {
+		return true
+	}
 	for _, match := range operationCauseURLPattern.FindAllString(message, -1) {
 		if operationCauseURLContainsCredentialMaterial(match) {
 			return true
@@ -163,6 +189,8 @@ func redactLocalCredentialPaths(message string) string {
 func redactOperationCauseMessage(message string) string {
 	message = redactLocalCredentialPaths(message)
 	message = operationCauseBearerPattern.ReplaceAllString(message, "${1}<redacted>")
+	message = operationCauseAuthBearerAnyPattern.ReplaceAllString(message, "Authorization: Bearer <redacted>")
+	message = operationCauseJSONOAuthPattern.ReplaceAllString(message, `"$1":"<redacted>"`)
 	message = operationCauseKeyValuePattern.ReplaceAllStringFunc(message, func(match string) string {
 		for i, r := range match {
 			if r == '=' || r == ':' {

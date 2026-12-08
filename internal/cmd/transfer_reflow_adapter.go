@@ -475,7 +475,8 @@ func (s transferReflowEventSink) OnError(ctx context.Context, event reflowpkg.Er
 		if event.Code == output.ErrCodeInvalidInput {
 			s.term.runErrs.observeInvalid(now)
 		} else {
-			s.term.runErrs.observeCode(event.Code, now)
+			reason, _ := event.Details["reason"].(string)
+			s.term.runErrs.observeCodeWithReason(event.Code, reason, now)
 		}
 	}
 	return s.w.WriteAny(ctx, reflowpkg.ErrorEventType, event)

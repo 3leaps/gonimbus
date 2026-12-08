@@ -7,9 +7,11 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/3leaps/gonimbus/pkg/opcheckpoint"
 	"github.com/3leaps/gonimbus/pkg/output"
 	"github.com/3leaps/gonimbus/pkg/preflight"
 	"github.com/3leaps/gonimbus/pkg/provider"
@@ -411,6 +413,124 @@ func TestCLIIfAbsentProbeErrorRedactsSensitiveMaterial(t *testing.T) {
 			for _, secret := range tc.forbiddenParts {
 				require.NotContains(t, probeErr, secret, "probe_error leaked %q: %s", secret, probeErr)
 			}
+		})
+	}
+}
+
+func TestCLIIfAbsentProbeErrorRedactsQuotedOAuthAndAuthHeaderPayloads(t *testing.T) {
+	dest := &reflowDestSpec{Provider: string(provider.ProviderS3), Prefix: "landing/"}
+	collCfg := collisionConfig{Mode: reflowCollisionSkip}
+
+	// Each case isolates a single payload shape without any other sensitive
+	// marker so the test proves the dedicated pattern catches it on its own.
+	cases := []struct {
+		name   string
+		err    error
+		secret string
+	}{
+		{
+			name:   "json refresh_token",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"refresh_token":"FAKE-REFRESH"}`)},
+			secret: "FAKE-REFRESH",
+		},
+		{
+			name:   "json access_token",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"access_token":"FAKE-ACCESS"}`)},
+			secret: "FAKE-ACCESS",
+		},
+		{
+			name:   "json client_secret",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"client_secret":"FAKE-CLIENT"}`)},
+			secret: "FAKE-CLIENT",
+		},
+		{
+			name:   "json authorization bearer",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"Authorization":"Bearer FAKE-BEARER-JSON"}`)},
+			secret: "FAKE-BEARER-JSON",
+		},
+		{
+			name:   "go map authorization bearer",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`map[Authorization:[Bearer FAKE-BEARER-MAP]]`)},
+			secret: "FAKE-BEARER-MAP",
+		},
+		{
+			name:   "credential sentinel fixed message without regex reliance",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.Join(provider.ErrCredentialsExpired, errors.New("raw opaque blob UNSTRUCTURED-SECRET-BLOB"))},
+			secret: "UNSTRUCTURED-SECRET-BLOB",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := newCLIProbeTestProvider()
+			dst.putErr = tc.err
+
+			cap := detectReflowIfAbsentCapability(context.Background(), dst, dest, collCfg, false)
+			details, emitted := emitWarningDetails(t, collCfg, dest, cap)
+			require.True(t, emitted)
+			probeErr, ok := details["probe_error"].(string)
+			require.True(t, ok)
+			require.NotEmpty(t, probeErr)
+			require.NotContains(t, probeErr, tc.secret, "probe_error leaked %q: %s", tc.secret, probeErr)
+		})
+	}
+}
+
+func TestIfAbsentProbeEmittedOperationErrorParityForInvalidCredentialsAndCanceled(t *testing.T) {
+	dest := &reflowDestSpec{Provider: string(provider.ProviderS3), Prefix: "landing/"}
+	collCfg := collisionConfig{Mode: reflowCollisionSkip}
+
+	cases := []struct {
+		name       string
+		err        error
+		wantCode   string
+		wantReason string
+	}{
+		{
+			name:       "invalid credentials",
+			err:        cliProbeProviderErr(provider.ErrInvalidCredentials),
+			wantCode:   output.ErrCodeAccessDenied,
+			wantReason: "invalid_credentials",
+		},
+		{
+			name:       "context canceled",
+			err:        &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: context.Canceled},
+			wantCode:   output.ErrCodeTimeout,
+			wantReason: "interrupted.canceled",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := newCLIProbeTestProvider()
+			dst.putErr = tc.err
+			cap := detectReflowIfAbsentCapability(context.Background(), dst, dest, collCfg, false)
+			details, emitted := emitWarningDetails(t, collCfg, dest, cap)
+			require.True(t, emitted)
+			require.Equal(t, tc.wantCode, details["probe_error_code"])
+			require.Equal(t, tc.wantReason, details["probe_error_reason"])
+
+			// 1. Aggregate terminal operation.error.v1 via reflowRunErrors.observeCodeWithReason + terminal + emit.
+			var aggOut bytes.Buffer
+			aggTerm := &reflowTerminalState{runID: "run-agg", started: true}
+			code := reflowErrCode(tc.err)
+			aggTerm.runErrs.observeCodeWithReason(code, reflowReasonForErr(tc.err, code), time.Now().UTC())
+			class, cause, at, ok := aggTerm.runErrs.terminal()
+			require.True(t, ok)
+			require.NoError(t, aggTerm.emit(&aggOut, class, cause, nil, at, false))
+			var aggRec opcheckpoint.ErrorRecord
+			require.NoError(t, json.Unmarshal(aggOut.Bytes(), &aggRec))
+			require.Equal(t, details["probe_error_code"], aggRec.Data.Cause.Code)
+			require.Equal(t, details["probe_error_reason"], aggRec.Data.Cause.Reason)
+
+			// 2. Fallback terminal operation.error.v1 via emitFallback.
+			var fbOut bytes.Buffer
+			fbTerm := &reflowTerminalState{runID: "run-fb", started: true}
+			fbTerm.emitFallback(&fbOut, tc.err)
+			var fbRec opcheckpoint.ErrorRecord
+			require.NoError(t, json.Unmarshal(fbOut.Bytes(), &fbRec))
+			require.Equal(t, details["probe_error_code"], fbRec.Data.Cause.Code)
+			require.Equal(t, details["probe_error_reason"], fbRec.Data.Cause.Reason)
 		})
 	}
 }

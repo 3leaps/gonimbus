@@ -634,7 +634,7 @@ func resolveReflowCheckpointPath(jobID string) (string, error) {
 func reflowOperationCauseMessage(err error) string {
 	var pe *provider.ProviderError
 	if errors.As(err, &pe) && pe.Err != nil {
-		return reflowpkg.SanitizeOperationCauseMessage(fmt.Errorf("%s %s: %w", pe.Provider, pe.Op, pe.Err))
+		return fmt.Sprintf("%s %s: %s", pe.Provider, pe.Op, reflowpkg.SanitizeOperationCauseMessage(pe.Err))
 	}
 	return reflowpkg.SanitizeOperationCauseMessage(err)
 }
