@@ -97,14 +97,16 @@ pinned signing subkey (`config/release/tagger-identity.txt`,
 `config/release/signing-subkey.txt`, `docs/security/release-signing-keys.asc`,
 `docs/security/gonimbus-minisign.pub`, and `keys/expected-fingerprints.{txt,ndjson}`).
 Set in the shell, never in the repo: `GONIMBUS_RELEASE_TAG`,
-`GONIMBUS_DECERNOR_BIN` (absolute path to `decernor >= 0.1.8`),
+`GONIMBUS_DECERNOR_BIN` (absolute path to `decernor >= 0.1.9`),
 `GONIMBUS_TAG_MESSAGE_DIR` (outside the repository), `GONIMBUS_TAGGER_NAME`,
 `GONIMBUS_TAGGER_EMAIL`, `GONIMBUS_GPG_SIGNING_FINGERPRINT` (primary),
 `GONIMBUS_PGP_KEY_ID` (`<subkey>!` matching `config/release/signing-subkey.txt`),
 `GONIMBUS_GPG_HOMEDIR` (isolated `0700` directory outside the repository, never
 `~/.gnupg`), `GONIMBUS_RELEASE_ANCHOR_FILE` (absolute path outside the
-repository, never a symlink), and `LIMENSAFE_CATALOG_PATH` (required by
-`make release-preflight` for `make surface-scan-release`).
+repository, never a symlink), `GONIMBUS_PREPUBLISH_RECORD` (optional absolute
+path outside the repository for the pre-publication verification record), and
+`LIMENSAFE_CATALOG_PATH` (required by `make release-preflight` for
+`make surface-scan-release`).
 
 The tag comes only from `GONIMBUS_RELEASE_TAG`. Every `release-*` target refuses
 to start while the generic `RELEASE_TAG` is set, even to an empty value, so
@@ -128,7 +130,8 @@ GitHub Release. A green tag workflow is not release authorization.
 
 - [ ] Download the CI artifacts for the verified tag and cross-check the recorded ceremony anchor (`GONIMBUS_RELEASE_ANCHOR_FILE`).
       Name the exact Release workflow run and its successful, latest attempt
-      (`gh run list --workflow release.yml`); staging binds to that run's single
+      (`make release-find-run` or `gh run list --workflow release.yml`); staging
+      binds to that run's single
       `release-artifacts-v<version>` artifact by id and digest and refuses if a
       re-run appears during the download:
 
