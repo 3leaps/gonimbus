@@ -130,7 +130,12 @@ print(json.dumps([{
     "verificationResult": {
         "statement": {
             "predicateType": "https://in-toto.io/attestation/release/v0.2",
-            "predicate": {"repository": "3leaps/gonimbus", "tag": "v1.2.3"},
+            "predicate": {
+                "repository": "3leaps/gonimbus",
+                "tag": "v1.2.3",
+                "databaseId": 42,
+                "purl": "pkg:github/3leaps/gonimbus@v1.2.3",
+            },
             "subject": subjects,
         }
     }
@@ -211,6 +216,7 @@ print(json.dumps({
     "draft": False,
     "immutable": immutable,
     "prerelease": False,
+    "body": "# notes\n",
     "assets": assets,
 }))
 PY
@@ -243,9 +249,13 @@ rm -f "$scratch/local.prepublish.json"
 : > "$scratch/calls"
 ./scripts/release-publish.sh v1.2.3 "$scratch/local" > /dev/null
 
-# Negative control: ordinary upload refuses when a pre-publication record already exists.
+# Negative control: both ordinary and --recovery uploads refuse when a pre-publication record already exists.
 if ./scripts/release-upload-provenance.sh v1.2.3 "$scratch/local" > /dev/null 2>&1; then
     echo 'error: ordinary upload succeeded while pre-publication record existed' >&2
+    exit 1
+fi
+if ./scripts/release-upload-provenance.sh --recovery v1.2.3 "$scratch/local" > /dev/null 2>&1; then
+    echo 'error: --recovery upload succeeded while pre-publication record existed' >&2
     exit 1
 fi
 rm -f "$scratch/local.prepublish.json"

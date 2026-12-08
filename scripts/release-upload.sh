@@ -37,15 +37,13 @@ if [[ ! -d "${DIR}" ]]; then
     exit 1
 fi
 
-if [[ "$recovery" != "1" ]]; then
-    if [[ -e "${DIR}.prepublish.json" || -L "${DIR}.prepublish.json" ]]; then
-        echo "❌ Refusing to upload without --recovery: pre-publication record already exists (${DIR}.prepublish.json)" >&2
-        exit 1
-    fi
-    if [[ -n "${GONIMBUS_PREPUBLISH_RECORD:-}" && ( -e "${GONIMBUS_PREPUBLISH_RECORD}" || -L "${GONIMBUS_PREPUBLISH_RECORD}" ) ]]; then
-        echo "❌ Refusing to upload without --recovery: pre-publication record already exists (${GONIMBUS_PREPUBLISH_RECORD})" >&2
-        exit 1
-    fi
+if [[ -e "${DIR}.prepublish.json" || -L "${DIR}.prepublish.json" ]]; then
+    echo "❌ Refusing to mutate draft: pre-publication record already exists (${DIR}.prepublish.json)" >&2
+    exit 1
+fi
+if [[ -n "${GONIMBUS_PREPUBLISH_RECORD:-}" && ( -e "${GONIMBUS_PREPUBLISH_RECORD}" || -L "${GONIMBUS_PREPUBLISH_RECORD}" ) ]]; then
+    echo "❌ Refusing to mutate draft: pre-publication record already exists (${GONIMBUS_PREPUBLISH_RECORD})" >&2
+    exit 1
 fi
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -89,6 +87,7 @@ if [[ "${is_draft}" != "true" ]]; then
 fi
 
 if [[ "$recovery" == "1" ]]; then
+    echo "⚠️  [recovery] overwriting pre-record draft assets on ${TAG} (--clobber)" >&2
     echo "→ Uploading ${#final_assets[@]} assets to ${TAG} (recovery clobber enabled)"
     release_gh release upload "${TAG}" --repo "${REPO}" ${final_assets[@]+"${final_assets[@]}"} --clobber
 else

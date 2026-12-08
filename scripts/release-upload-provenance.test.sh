@@ -93,16 +93,21 @@ stage_assets
 grep -q "release-notes-${tag}.md" "$FIXTURE_UPLOAD_CALL"
 ! grep -q -- "--clobber" "$FIXTURE_UPLOAD_CALL"
 
-# Refuses without --recovery when pre-publication record exists; accepts with --recovery
+# Refuses unconditionally (even with --recovery) when pre-publication record exists;
+# allows --recovery with --clobber only before a pre-publication record exists.
 stage_assets
 printf '{}\n' > "$scratch/local.prepublish.json"
 if "$scratch/repo/scripts/release-upload-provenance.sh" "$tag" "$scratch/local" > /dev/null 2>&1; then
-    echo 'error: accepted upload without --recovery when pre-pub record exists' >&2
+    echo 'error: accepted upload when pre-pub record exists' >&2
     exit 1
 fi
-"$scratch/repo/scripts/release-upload-provenance.sh" --recovery "$tag" "$scratch/local" > /dev/null
-grep -q -- "--clobber" "$FIXTURE_UPLOAD_CALL"
+if "$scratch/repo/scripts/release-upload-provenance.sh" --recovery "$tag" "$scratch/local" > /dev/null 2>&1; then
+    echo 'error: accepted --recovery upload when pre-pub record exists' >&2
+    exit 1
+fi
 rm -f "$scratch/local.prepublish.json"
+"$scratch/repo/scripts/release-upload-provenance.sh" --recovery "$tag" "$scratch/local" > /dev/null 2>&1
+grep -q -- "--clobber" "$FIXTURE_UPLOAD_CALL"
 
 # Refuses when SHA256SUMS differs from draft asset
 stage_assets

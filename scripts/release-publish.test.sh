@@ -113,21 +113,30 @@ case "$1 $2" in
     ;;
 "release verify")
     [[ "${FIXTURE_ATT_FAIL:-0}" == 0 ]] || exit 1
-    python3 - "$FIXTURE_DRAFT" "$(printf '%040d' 1)" "${FIXTURE_ATT_BAD_ASSET:-0}" << 'PY'
+    python3 - "$FIXTURE_DRAFT" "$(printf '%040d' 1)" "${FIXTURE_ATT_BAD_ASSET:-0}" "${FIXTURE_ATT_DBID:-42}" "${FIXTURE_ATT_EXTRA_SUBJ:-0}" << 'PY'
 import hashlib, json, pathlib, sys
 draft = pathlib.Path(sys.argv[1])
 obj = sys.argv[2]
 bad = sys.argv[3] == "1"
+dbid = int(sys.argv[4])
+extra_subj = sys.argv[5] == "1"
 subjects = [{"uri": "pkg:github/3leaps/gonimbus@v1.2.3", "digest": {"sha1": obj}}]
 for p in sorted(draft.iterdir()):
     if p.is_file():
         h = "0" * 64 if (bad and p.name == "SHA256SUMS") else hashlib.sha256(p.read_bytes()).hexdigest()
         subjects.append({"name": p.name, "digest": {"sha256": h}})
+if extra_subj:
+    subjects.append({"uri": "pkg:github/3leaps/gonimbus@v1.2.3", "digest": {"sha512": "a" * 128}})
 print(json.dumps([{
     "verificationResult": {
         "statement": {
             "predicateType": "https://in-toto.io/attestation/release/v0.2",
-            "predicate": {"repository": "3leaps/gonimbus", "tag": "v1.2.3"},
+            "predicate": {
+                "repository": "3leaps/gonimbus",
+                "tag": "v1.2.3",
+                "databaseId": dbid,
+                "purl": "pkg:github/3leaps/gonimbus@v1.2.3",
+            },
             "subject": subjects,
         }
     }
@@ -172,13 +181,19 @@ PY
             if [[ "${FIXTURE_REREAD_FAIL:-0}" == 1 && "$patched" == 1 ]]; then
                 exit 1
             fi
+            if [[ "${FIXTURE_REREAD_INVALID:-0}" == 1 && "$patched" == 1 ]]; then
+                echo '{}'
+                exit 0
+            fi
             if [[ "$patched" == 1 ]]; then
                 d_val="${FIXTURE_REREAD_DRAFT:-${FIXTURE_POST_DRAFT:-false}}"
+                body_val="${FIXTURE_POST_BODY:-${FIXTURE_DRAFT_BODY:-# notes}}"
             else
                 d_val="${FIXTURE_IS_DRAFT:-true}"
+                body_val="${FIXTURE_DRAFT_BODY:-# notes}"
             fi
             python3 - "$FIXTURE_DRAFT" "$d_val" "${FIXTURE_IMMUTABLE:-true}" "${FIXTURE_POST_PRERELEASE:-false}" \
-                "${FIXTURE_TARGET_COMMIT:-$FIXTURE_COMMIT}" "${FIXTURE_DRAFT_BODY:-# notes}" "${FIXTURE_POST_BAD_DIGEST:-0}" "$patched" << 'PY'
+                "${FIXTURE_TARGET_COMMIT:-$FIXTURE_COMMIT}" "$body_val" "${FIXTURE_POST_BAD_DIGEST:-0}" "$patched" << 'PY'
 import hashlib, json, pathlib, sys
 draft = pathlib.Path(sys.argv[1])
 is_draft = sys.argv[2] == "true"
@@ -206,18 +221,27 @@ print(json.dumps({
 PY
             ;;
         *releases/latest)
+            if [[ -n "${FIXTURE_LATEST_ERR:-}" ]]; then
+                echo "$FIXTURE_LATEST_ERR" >&2
+                exit 1
+            fi
+            if [[ "${FIXTURE_LATEST_EMPTY:-0}" == 1 ]]; then
+                echo '{}'
+                exit 0
+            fi
             jq -n --arg t "${FIXTURE_LATEST_TAG:-v1.2.3}" '{tag_name: $t}'
             ;;
         *)
             python3 - "$FIXTURE_DRAFT" "${FIXTURE_POST_DRAFT:-false}" "${FIXTURE_IMMUTABLE:-true}" "${FIXTURE_POST_PRERELEASE:-false}" \
-                "${FIXTURE_TARGET_COMMIT:-$FIXTURE_COMMIT}" "${FIXTURE_POST_BAD_DIGEST:-0}" << 'PY'
+                "${FIXTURE_TARGET_COMMIT:-$FIXTURE_COMMIT}" "${FIXTURE_POST_BODY:-# notes}" "${FIXTURE_POST_BAD_DIGEST:-0}" << 'PY'
 import hashlib, json, pathlib, sys
 draft = pathlib.Path(sys.argv[1])
 is_draft = sys.argv[2] == "true"
 immutable = sys.argv[3] == "true"
 prerelease = sys.argv[4] == "true"
 target = sys.argv[5]
-bad_digest = sys.argv[6] == "1"
+body = sys.argv[6] + "\n"
+bad_digest = sys.argv[7] == "1"
 assets = []
 for idx, p in enumerate(sorted(draft.iterdir()), start=1001):
     if p.is_file():
@@ -231,6 +255,7 @@ print(json.dumps({
     "draft": is_draft,
     "immutable": immutable,
     "prerelease": prerelease,
+    "body": body,
     "assets": assets,
 }))
 PY
@@ -471,6 +496,12 @@ rc=0
 (cd "$repo" && FIXTURE_PATCH_FAIL=1 FIXTURE_REREAD_FAIL=1 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
 [[ "$rc" == 6 ]] || { echo "error: expected exit 6 on PUBLICATION_STATE_UNKNOWN, got $rc" >&2; exit 1; }
 grep -q 'STATUS=PUBLICATION_STATE_UNKNOWN' "$scratch/out"
+# Failed PATCH + invalid JSON / missing id or draft boolean -> exit 6 (PUBLICATION_STATE_UNKNOWN).
+stage
+rc=0
+(cd "$repo" && FIXTURE_PATCH_FAIL=1 FIXTURE_REREAD_INVALID=1 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 6 ]] || { echo "error: expected exit 6 on invalid reread payload, got $rc" >&2; exit 1; }
+grep -q 'STATUS=PUBLICATION_STATE_UNKNOWN' "$scratch/out"
 
 # PDR-0010 A3/A6: post-promote immutability, latest, asset digest, or attestation mismatch fails with exit 5.
 stage
@@ -483,11 +514,27 @@ stage
 rc=0
 (cd "$repo" && FIXTURE_LATEST_TAG=v1.2.2 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
 [[ "$rc" == 5 ]] || { echo "error: expected exit 5 on latest mismatch, got $rc" >&2; exit 1; }
-# --no-latest fails with exit 5 if releases/latest returns $tag.
+# --no-latest fails with exit 5 if releases/latest returns $tag, empty JSON, or non-404 error; passes on 404.
 stage
 rc=0
 (cd "$repo" && FIXTURE_LATEST_TAG=v1.2.3 ./scripts/release-publish.sh --no-latest v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
 [[ "$rc" == 5 ]] || { echo "error: expected exit 5 when --no-latest but releases/latest returns tag, got $rc" >&2; exit 1; }
+grep -q 'STATUS=PUBLISHED_VERIFICATION_FAILED' "$scratch/out"
+stage
+rc=0
+(cd "$repo" && FIXTURE_LATEST_EMPTY=1 ./scripts/release-publish.sh --no-latest v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 when --no-latest and releases/latest returns empty object, got $rc" >&2; exit 1; }
+stage
+rc=0
+(cd "$repo" && FIXTURE_LATEST_ERR='HTTP 500 Internal Server Error' ./scripts/release-publish.sh --no-latest v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 when --no-latest and releases/latest returns 500, got $rc" >&2; exit 1; }
+stage
+(cd "$repo" && FIXTURE_LATEST_ERR='gh: Not Found (HTTP 404)' ./scripts/release-publish.sh --no-latest v1.2.3 "$d") > /dev/null
+# Post-publish body mismatch fails with exit 5.
+stage
+rc=0
+(cd "$repo" && FIXTURE_POST_BODY='# tampered post-publish' ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 on post-publish body mismatch, got $rc" >&2; exit 1; }
 grep -q 'STATUS=PUBLISHED_VERIFICATION_FAILED' "$scratch/out"
 # Post-publish asset digest mismatch fails with exit 5.
 stage
@@ -495,12 +542,20 @@ rc=0
 (cd "$repo" && FIXTURE_POST_BAD_DIGEST=1 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
 [[ "$rc" == 5 ]] || { echo "error: expected exit 5 on post-publish asset digest mismatch, got $rc" >&2; exit 1; }
 grep -q 'STATUS=PUBLISHED_VERIFICATION_FAILED' "$scratch/out"
-# Post-publish release attestation failure fails with exit 5.
+# Post-publish release attestation failure (bad digest, bad databaseId, extra subject) fails with exit 5.
 stage
 rc=0
 (cd "$repo" && FIXTURE_ATT_BAD_ASSET=1 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
 [[ "$rc" == 5 ]] || { echo "error: expected exit 5 on post-publish attestation mismatch, got $rc" >&2; exit 1; }
 grep -q 'STATUS=PUBLISHED_VERIFICATION_FAILED' "$scratch/out"
+stage
+rc=0
+(cd "$repo" && FIXTURE_ATT_DBID=999 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 on attestation databaseId mismatch, got $rc" >&2; exit 1; }
+stage
+rc=0
+(cd "$repo" && FIXTURE_ATT_EXTRA_SUBJ=1 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 on unexpected attestation subject, got $rc" >&2; exit 1; }
 
 # PDR-0010 A7: mutation pass — removing immutability assertion must break the negative control.
 mut_script="$repo/scripts/release-publish-mutated.sh"

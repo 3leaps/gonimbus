@@ -127,14 +127,41 @@ if [[ "$intent_prerelease" == true && "$intent_latest" == true ]]; then
     die 'prerelease=true and latest=true cannot both be set'
 fi
 
+gpg_home="$(mktemp -d)"
+fresh="$(mktemp -d)"
+pinned="$(mktemp -d)"
+trap 'gpgconf --homedir "$gpg_home" --kill all > /dev/null 2>&1 || true; rm -rf "$gpg_home" "$fresh" "$pinned"' EXIT
+chmod 700 "$gpg_home" "$pinned"
+verified="$pinned/verified"
+mkdir -p "$verified"
+
+# Snapshot expected local files once into private $verified via O_NOFOLLOW;
+# all subsequent verification, draft comparison, and pre-pub hashing operate on $verified only.
 for want in ${expected[@]+"${expected[@]}"}; do
     [[ -f "$src/$want" && ! -L "$src/$want" && -s "$src/$want" ]] || die "missing local release file: $want"
 done
+python3 -I - "$src" "$verified" ${expected[@]+"${expected[@]}"} << 'PY' || die 'failed to snapshot local release files'
+import os, pathlib, sys
+src_dir, dst_dir, *names = sys.argv[1:]
+src_fd = os.open(src_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0))
+try:
+    for name in names:
+        rfd = os.open(name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=src_fd)
+        with os.fdopen(rfd, 'rb') as rfh:
+            data = rfh.read()
+        if not data:
+            raise SystemExit(f'empty local release file: {name}')
+        wfd = os.open(str(pathlib.Path(dst_dir) / name), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+        with os.fdopen(wfd, 'wb') as wfh:
+            wfh.write(data)
+finally:
+    os.close(src_fd)
+PY
 
 # The notes asset must match docs/releases/<tag>.md at the anchored tag commit.
 tagged_notes="$(git -C "$root" rev-parse --verify --quiet "$anchor_commit:docs/releases/$tag.md")" ||
     die "docs/releases/$tag.md is absent at the tagged commit"
-[[ "$(git -C "$root" hash-object -- "$src/release-notes-$tag.md")" == "$tagged_notes" ]] ||
+[[ "$(git -C "$root" hash-object -- "$verified/release-notes-$tag.md")" == "$tagged_notes" ]] ||
     die "release-notes-$tag.md differs from docs/releases/$tag.md at the tagged commit"
 
 # 2. Read back draft release metadata (tag_name, target_commitish, prerelease, body, assets, id).
@@ -149,12 +176,6 @@ release_id="$(jq -r '.id' <<< "$draft_obj")"
 draft_target="$(jq -r '.target_commitish // ""' <<< "$draft_obj")"
 [[ "$draft_target" == "$anchor_commit" || "$draft_target" == "$tag" ]] ||
     die "draft target_commitish ($draft_target) does not match anchored commit ($anchor_commit)"
-
-gpg_home="$(mktemp -d)"
-fresh="$(mktemp -d)"
-pinned="$(mktemp -d)"
-trap 'gpgconf --homedir "$gpg_home" --kill all > /dev/null 2>&1 || true; rm -rf "$gpg_home" "$fresh" "$pinned"' EXIT
-chmod 700 "$gpg_home"
 
 # Compare draft body directly from JSON against exact tagged UTF-8 blob bytes.
 git -C "$root" cat-file blob "$anchor_commit:docs/releases/$tag.md" > "$pinned/notes.md"
@@ -172,13 +193,13 @@ diff <(jq -r '.assets[].name' <<< "$draft_obj" | LC_ALL=C sort) <(printf '%s\n' 
 
 # 3. Each manifest lists exactly the packages, and they match.
 for bits in 256 512; do
-    diff <(awk '{sub(/^\*/, "", $2); print $2}' "$src/SHA${bits}SUMS" | LC_ALL=C sort) \
+    diff <(awk '{sub(/^\*/, "", $2); print $2}' "$verified/SHA${bits}SUMS" | LC_ALL=C sort) \
         <(printf '%s\n' ${packages[@]+"${packages[@]}"} | LC_ALL=C sort) > /dev/null ||
         die "SHA${bits}SUMS does not list exactly the expected packages"
     if command -v "sha${bits}sum" > /dev/null 2>&1; then
-        (cd "$src" && "sha${bits}sum" -c "SHA${bits}SUMS" > /dev/null)
+        (cd "$verified" && "sha${bits}sum" -c "SHA${bits}SUMS" > /dev/null)
     else
-        (cd "$src" && shasum -a "$bits" -c "SHA${bits}SUMS" > /dev/null)
+        (cd "$verified" && shasum -a "$bits" -c "SHA${bits}SUMS" > /dev/null)
     fi || die 'local packages do not match the manifests'
 done
 
@@ -203,11 +224,11 @@ pin_minisign="$(awk '$1=="minisign" {print $2}' "$pinned/anchors")"
     --gpg "$pinned/pgp.asc" --minisign "$pinned/minisign.pub" > /dev/null ||
     die 'tagged public exports do not match the fingerprint anchors'
 
-cmp -s "$pinned/minisign.pub" "$src/${binary}-minisign.pub" ||
+cmp -s "$pinned/minisign.pub" "$verified/${binary}-minisign.pub" ||
     die 'staged minisign key is not the key committed in the tagged commit (not byte-identical to the tagged commit)'
-cmp -s "$pinned/anchors" "$src/expected-fingerprints.txt" ||
+cmp -s "$pinned/anchors" "$verified/expected-fingerprints.txt" ||
     die 'staged expected-fingerprints.txt is not byte-identical to keys/expected-fingerprints.txt at the tagged commit'
-cmp -s "$pinned/anchors.ndjson" "$src/expected-fingerprints.ndjson" ||
+cmp -s "$pinned/anchors.ndjson" "$verified/expected-fingerprints.ndjson" ||
     die 'staged expected-fingerprints.ndjson is not byte-identical to keys/expected-fingerprints.ndjson at the tagged commit'
 
 gpg --homedir "$gpg_home" --batch --quiet --import "$pinned/pgp.asc" 2> /dev/null || die 'committed PGP key failed to import'
@@ -219,7 +240,7 @@ pin_subkey="$(awk -F: '$1=="sub" {s=1; cap=$12; next} s && $1=="fpr" {if (cap ~ 
 
 staged_home="$(mktemp -d)"
 chmod 700 "$staged_home"
-staged_key="$src/${binary}-release-signing-key.asc"
+staged_key="$verified/${binary}-release-signing-key.asc"
 check_staged_key() {
     local listing
     gpg --homedir "$staged_home" --batch --list-packets "$staged_key" > "$staged_home/packets" 2> /dev/null ||
@@ -243,13 +264,13 @@ case "$staged_rc" in
     3) die 'staged PGP key asset is not the committed primary with its pinned signing subkey' ;;
     *) die 'staged PGP key asset is not a readable OpenPGP public key' ;;
 esac
-cmp -s "$pinned/pgp.asc" "$src/${binary}-release-signing-key.asc" ||
+cmp -s "$pinned/pgp.asc" "$verified/${binary}-release-signing-key.asc" ||
     die 'staged PGP key asset is not byte-identical to docs/security/release-signing-keys.asc at the tagged commit'
 
 for manifest in SHA256SUMS SHA512SUMS; do
-    minisign -Vq -p "$pinned/minisign.pub" -m "$src/$manifest" -x "$src/$manifest.minisig" ||
+    minisign -Vq -p "$pinned/minisign.pub" -m "$verified/$manifest" -x "$verified/$manifest.minisig" ||
         die "minisign verification failed for $manifest"
-    gpg --homedir "$gpg_home" --batch --status-fd 1 --verify "$src/$manifest.asc" "$src/$manifest" 2> /dev/null |
+    gpg --homedir "$gpg_home" --batch --status-fd 1 --verify "$verified/$manifest.asc" "$verified/$manifest" 2> /dev/null |
         awk -v primary="$pin_gpg" -v subkey="$pin_subkey" '
           $2=="VALIDSIG" {valid++; signer=$3; signer_primary=$NF}
           $2=="GOODSIG" {good++}
@@ -276,18 +297,21 @@ diff <(jq -r '.assets[].name' "$pinned/pre_promote.json" | LC_ALL=C sort) <(prin
     die 'draft assets differ from the expected set immediately before promote'
 release_gh release download "$tag" --repo "$repo" --dir "$fresh" || die 'could not download the draft assets'
 for want in ${expected[@]+"${expected[@]}"}; do
-    cmp -s "$fresh/$want" "$src/$want" || die "draft asset differs from the verified local file: $want"
+    cmp -s "$fresh/$want" "$verified/$want" || die "draft asset differs from the verified local file: $want"
 done
 
-# 6. Write (or --resume and verify) retained pre-publication verification record (noclobber, O_NOFOLLOW, mode 0600, fsync).
+# 6. Write (or --resume and verify) retained pre-publication verification record
+#    via pinned dir_fd traversal (noclobber, O_NOFOLLOW, mode 0600, fsync) and
+#    retain a private copy in $pinned/prepublish.json for post-publish checks.
 [[ -n "$record_path" ]] || record_path="$src.prepublish.json"
 [[ "$record_path" == /* ]] || record_path="$caller_pwd/$record_path"
-python3 -I - "$record_path" "$resume" "$pinned/pre_promote.json" "$tag" "$anchor_object" "$anchor_commit" "$repo" "$release_id" \
-    "$decl_sha256" "$intent_prerelease" "$intent_latest" "$src" ${expected[@]+"${expected[@]}"} << 'PY' || die "could not write or verify pre-publication record $record_path"
+python3 -I - "$record_path" "$pinned/prepublish.json" "$resume" "$pinned/pre_promote.json" "$tag" "$anchor_object" "$anchor_commit" "$repo" "$release_id" \
+    "$decl_sha256" "$intent_prerelease" "$intent_latest" "$verified" ${expected[@]+"${expected[@]}"} << 'PY' || die "could not write or verify pre-publication record $record_path"
 import hashlib, json, os, pathlib, sys
 
 (
     record_path,
+    private_record_path,
     resume_flag,
     pre_promote_path,
     tag,
@@ -298,7 +322,7 @@ import hashlib, json, os, pathlib, sys
     decl_sha256,
     intent_pre,
     intent_lat,
-    src_dir,
+    verified_dir,
     *asset_names,
 ) = sys.argv[1:]
 
@@ -306,17 +330,29 @@ release_id = int(release_id_str)
 if release_id <= 0:
     raise SystemExit('invalid release_id')
 
-def reject_symlink_ancestors(path: pathlib.Path) -> None:
-    if not path.is_absolute() or '..' in path.parts:
+def open_parent_dir_fd(path: pathlib.Path, create_missing: bool) -> tuple[int, str]:
+    if not path.is_absolute() or '..' in path.parts or len(path.parts) < 2:
         raise SystemExit(f'unsafe path: {path}')
-    cur = pathlib.Path(path.anchor)
-    for part in path.parts[1:]:
-        cur = cur / part
-        if cur.is_symlink():
-            raise SystemExit(f'refusing symlink component in path: {cur}')
-
-target = pathlib.Path(record_path)
-reject_symlink_ancestors(target)
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
+    cur_fd = os.open(path.anchor, dir_flags)
+    try:
+        for part in path.parts[1:-1]:
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create_missing:
+                    raise
+                try:
+                    os.mkdir(part, 0o755, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd, path.parts[-1]
+    except Exception:
+        os.close(cur_fd)
+        raise
 
 pre_promote = json.loads(pathlib.Path(pre_promote_path).read_text(encoding='utf-8'))
 draft_asset_ids = {}
@@ -324,21 +360,23 @@ for item in pre_promote.get('assets', []):
     if isinstance(item, dict) and isinstance(item.get('name'), str):
         aid = item.get('id')
         if isinstance(aid, int) and not isinstance(aid, bool) and aid > 0:
+            if item['name'] in draft_asset_ids:
+                raise SystemExit(f"duplicate draft asset name: {item['name']}")
             draft_asset_ids[item['name']] = aid
 
-src = pathlib.Path(src_dir)
+vdir = pathlib.Path(verified_dir)
 assets = {}
 for name in sorted(asset_names):
-    data = (src / name).read_bytes()
-    meta = {
+    if name not in draft_asset_ids:
+        raise SystemExit(f'missing valid positive integer draft asset id for {name}')
+    data = (vdir / name).read_bytes()
+    assets[name] = {
+        'id': draft_asset_ids[name],
         'size': len(data),
         'sha256': hashlib.sha256(data).hexdigest(),
     }
-    if name in draft_asset_ids:
-        meta['id'] = draft_asset_ids[name]
-    assets[name] = meta
 
-notes_bytes = (src / f'release-notes-{tag}.md').read_bytes()
+notes_bytes = (vdir / f'release-notes-{tag}.md').read_bytes()
 record = {
     'schema_version': 1,
     'repository': repo,
@@ -362,50 +400,68 @@ record = {
     ],
     'assets': assets,
 }
-
-if resume_flag == '1' and target.exists():
-    rflags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-    rfd = os.open(str(target), rflags)
-    with os.fdopen(rfd, 'rb') as rfh:
-        existing = json.loads(rfh.read().decode('utf-8'))
-    if not isinstance(existing, dict):
-        raise SystemExit('existing pre-publication record is not a JSON object')
-    for key in ('schema_version', 'repository', 'tag', 'tag_object', 'commit', 'release_id', 'declaration_sha256', 'notes_sha256', 'intent'):
-        if existing.get(key) != record[key]:
-            raise SystemExit(f'existing pre-publication record {key} mismatch on --resume')
-    ex_assets = existing.get('assets')
-    if not isinstance(ex_assets, dict) or sorted(ex_assets.keys()) != sorted(assets.keys()):
-        raise SystemExit('existing pre-publication record asset set mismatch on --resume')
-    for name, exp_meta in assets.items():
-        ex_meta = ex_assets[name]
-        if not isinstance(ex_meta, dict):
-            raise SystemExit(f'invalid asset entry {name} in existing pre-publication record')
-        if ex_meta.get('size') != exp_meta['size'] or ex_meta.get('sha256') != exp_meta['sha256']:
-            raise SystemExit(f'existing pre-publication record asset {name} digest/size mismatch on --resume')
-        if 'id' in ex_meta and 'id' in exp_meta and ex_meta['id'] != exp_meta['id']:
-            raise SystemExit(f'existing pre-publication record asset {name} id mismatch on --resume')
-    raise SystemExit(0)
-
-parent = target.parent
-parent.mkdir(parents=True, exist_ok=True)
-reject_symlink_ancestors(target)
-
 payload = (json.dumps(record, indent=2, sort_keys=True) + '\n').encode('utf-8')
-flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-fd = os.open(str(target), flags, 0o600)
-try:
-    with os.fdopen(fd, 'wb') as fh:
-        fh.write(payload)
-        fh.flush()
-        os.fsync(fh.fileno())
-except Exception:
-    target.unlink(missing_ok=True)
-    raise
-dir_fd = os.open(str(parent), os.O_RDONLY)
-try:
-    os.fsync(dir_fd)
-finally:
-    os.close(dir_fd)
+
+target = pathlib.Path(record_path)
+resumed = False
+if resume_flag == '1':
+    try:
+        parent_fd, leaf = open_parent_dir_fd(target, create_missing=False)
+    except FileNotFoundError:
+        parent_fd, leaf = -1, ''
+    if parent_fd != -1:
+        try:
+            rfd = os.open(leaf, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=parent_fd)
+            with os.fdopen(rfd, 'rb') as rfh:
+                existing_bytes = rfh.read()
+            existing = json.loads(existing_bytes.decode('utf-8'))
+            if not isinstance(existing, dict):
+                raise SystemExit('existing pre-publication record is not a JSON object')
+            for key in ('schema_version', 'repository', 'tag', 'tag_object', 'commit', 'release_id', 'declaration_sha256', 'notes_sha256', 'intent'):
+                if existing.get(key) != record[key]:
+                    raise SystemExit(f'existing pre-publication record {key} mismatch on --resume')
+            ex_assets = existing.get('assets')
+            if not isinstance(ex_assets, dict) or sorted(ex_assets.keys()) != sorted(assets.keys()):
+                raise SystemExit('existing pre-publication record asset set mismatch on --resume')
+            for name, exp_meta in assets.items():
+                ex_meta = ex_assets[name]
+                if not isinstance(ex_meta, dict):
+                    raise SystemExit(f'invalid asset entry {name} in existing pre-publication record')
+                ex_aid = ex_meta.get('id')
+                if not isinstance(ex_aid, int) or isinstance(ex_aid, bool) or ex_aid != exp_meta['id']:
+                    raise SystemExit(f'existing pre-publication record asset {name} id mismatch on --resume')
+                if ex_meta.get('size') != exp_meta['size'] or ex_meta.get('sha256') != exp_meta['sha256']:
+                    raise SystemExit(f'existing pre-publication record asset {name} digest/size mismatch on --resume')
+            payload = existing_bytes
+            resumed = True
+        except FileNotFoundError:
+            pass
+        finally:
+            os.close(parent_fd)
+
+if not resumed:
+    parent_fd, leaf = open_parent_dir_fd(target, create_missing=True)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(leaf, flags, 0o600, dir_fd=parent_fd)
+        try:
+            with os.fdopen(fd, 'wb') as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            try:
+                os.unlink(leaf, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
+
+pfd = os.open(private_record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+with os.fdopen(pfd, 'wb') as pfh:
+    pfh.write(payload)
 PY
 
 if [[ "$stage_only" -eq 1 ]]; then
@@ -430,17 +486,34 @@ release_gh api -X PATCH "repos/$repo/releases/$release_id" \
 if [[ "$promote_rc" -ne 0 ]]; then
     # Re-read release state to classify accurately (PDR-0010 A6).
     if reread="$(release_gh api "repos/$repo/releases/$release_id" 2> /dev/null)"; then
-        if [[ "$(jq -r '.draft' <<< "$reread")" == true ]]; then
-            fail_with 4 PUBLICATION_FAILED "promote API call failed; release $tag confirmed still draft"
-        fi
-        # Release transitioned to published despite error response — run post-publish verification.
+        printf '%s\n' "$reread" > "$pinned/reread.json"
+        reread_state="$(python3 -I - "$release_id" "$pinned/reread.json" << 'PY' 2> /dev/null || echo invalid
+import json, pathlib, sys
+rid = int(sys.argv[1])
+data = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding='utf-8'))
+if not isinstance(data, dict) or data.get('id') != rid or not isinstance(data.get('draft'), bool):
+    raise SystemExit(1)
+print('draft' if data['draft'] else 'published')
+PY
+)"
+        case "$reread_state" in
+            draft)
+                fail_with 4 PUBLICATION_FAILED "promote API call failed; release $tag confirmed still draft"
+                ;;
+            published)
+                # Release transitioned to published despite error response — run post-publish verification.
+                ;;
+            *)
+                fail_with 6 PUBLICATION_STATE_UNKNOWN "promote API call failed and release state response was invalid"
+                ;;
+        esac
     else
         fail_with 6 PUBLICATION_STATE_UNKNOWN "promote API call failed and release state could not be re-read"
     fi
 fi
 
-# 9. Post-publication verification: re-fetch by ID and tag, reconcile assets against retained record,
-#    verify latest intent, and verify forge release attestation.
+# 9. Post-publication verification: re-fetch by ID and tag, reconcile metadata, body, and assets
+#    against private pre-pub snapshot ($pinned/prepublish.json), verify latest intent, and verify forge attestation.
 release_by_id="$(release_gh api "repos/$repo/releases/$release_id")" ||
     fail_with 5 PUBLISHED_VERIFICATION_FAILED "could not re-read published release $release_id by id"
 printf '%s\n' "$release_by_id" > "$pinned/post_id.json"
@@ -453,17 +526,18 @@ jq -e --argjson pre "$intent_prerelease" \
     '.draft == false and .immutable == true and .prerelease == $pre' "$pinned/post_tag.json" > /dev/null ||
     fail_with 5 PUBLISHED_VERIFICATION_FAILED "published release $tag failed immutability or prerelease check"
 
-python3 -I - "$pinned/post_id.json" "$pinned/post_tag.json" "$record_path" "$release_id" "$tag" "$anchor_commit" "$intent_prerelease" << 'PY' || fail_with 5 PUBLISHED_VERIFICATION_FAILED "published release $tag metadata or assets failed reconciliation against retained pre-publication record"
-import json, os, pathlib, sys
+python3 -I - "$pinned/post_id.json" "$pinned/post_tag.json" "$pinned/prepublish.json" "$pinned/notes.md" "$release_id" "$tag" "$anchor_commit" "$intent_prerelease" << 'PY' || fail_with 5 PUBLISHED_VERIFICATION_FAILED "published release $tag metadata, body, or assets failed reconciliation against retained pre-publication record"
+import hashlib, json, pathlib, sys
 
-post_id_path, post_tag_path, rec_path, rid_str, tag, commit, pre_str = sys.argv[1:]
+post_id_path, post_tag_path, rec_path, notes_path, rid_str, tag, commit, pre_str = sys.argv[1:]
 rid = int(rid_str)
 pre_expected = pre_str == 'true'
 
-rfd = os.open(rec_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-with os.fdopen(rfd, 'rb') as rfh:
-    rec = json.loads(rfh.read().decode('utf-8'))
+rec = json.loads(pathlib.Path(rec_path).read_text(encoding='utf-8'))
 expected_assets = rec.get('assets', {})
+expected_notes_bytes = pathlib.Path(notes_path).read_bytes()
+if hashlib.sha256(expected_notes_bytes).hexdigest() != rec.get('notes_sha256'):
+    raise SystemExit('notes_sha256 mismatch between anchored notes and retained record')
 
 for label, p in (('by_id', post_id_path), ('by_tag', post_tag_path)):
     rel = json.loads(pathlib.Path(p).read_text(encoding='utf-8'))
@@ -479,6 +553,9 @@ for label, p in (('by_id', post_id_path), ('by_tag', post_tag_path)):
         raise SystemExit(f'{label}: prerelease mismatch')
     if rel.get('target_commitish') not in (commit, tag):
         raise SystemExit(f'{label}: target_commitish mismatch')
+    body = rel.get('body')
+    if not isinstance(body, str) or body.encode('utf-8') != expected_notes_bytes:
+        raise SystemExit(f'{label}: published release body differs from anchored release notes')
     remote_assets = rel.get('assets')
     if not isinstance(remote_assets, list):
         raise SystemExit(f'{label}: missing assets list')
@@ -494,12 +571,15 @@ for label, p in (('by_id', post_id_path), ('by_tag', post_tag_path)):
         raise SystemExit(f'{label}: asset set mismatch')
     for name, exp in expected_assets.items():
         ra = by_name[name]
+        exp_aid = exp.get('id')
+        if not isinstance(exp_aid, int) or isinstance(exp_aid, bool) or exp_aid <= 0:
+            raise SystemExit(f'{label}: missing valid recorded asset id for {name}')
+        if ra.get('id') != exp_aid:
+            raise SystemExit(f'{label}: asset id mismatch for {name}')
         if ra.get('size') != exp['size']:
             raise SystemExit(f'{label}: size mismatch for {name}')
         if ra.get('digest') != f"sha256:{exp['sha256']}":
             raise SystemExit(f'{label}: digest mismatch for {name}')
-        if 'id' in exp and ra.get('id') != exp['id']:
-            raise SystemExit(f'{label}: asset id mismatch for {name}')
 PY
 
 if [[ "$intent_latest" == true ]]; then
@@ -508,29 +588,45 @@ if [[ "$intent_latest" == true ]]; then
     [[ "$(jq -r '.tag_name // ""' <<< "$latest_meta")" == "$tag" ]] ||
         fail_with 5 PUBLISHED_VERIFICATION_FAILED "latest release is not $tag after promotion"
 else
-    if latest_meta="$(release_gh api "repos/$repo/releases/latest" 2> /dev/null)"; then
-        if [[ "$(jq -r '.tag_name // ""' <<< "$latest_meta")" == "$tag" ]]; then
-            fail_with 5 PUBLISHED_VERIFICATION_FAILED "release $tag was unexpectedly marked latest despite latest=false intent"
-        fi
-    fi
+    latest_rc=0
+    release_gh api "repos/$repo/releases/latest" > "$pinned/latest.out" 2> "$pinned/latest.err" || latest_rc=$?
+    python3 -I - "$latest_rc" "$pinned/latest.out" "$pinned/latest.err" "$tag" << 'PY' || fail_with 5 PUBLISHED_VERIFICATION_FAILED "latest release verification failed for latest=false intent"
+import json, pathlib, sys
+rc = int(sys.argv[1])
+out_text = pathlib.Path(sys.argv[2]).read_text(encoding='utf-8', errors='replace')
+err_text = pathlib.Path(sys.argv[3]).read_text(encoding='utf-8', errors='replace')
+tag = sys.argv[4]
+if rc != 0:
+    combined = out_text + '\n' + err_text
+    if '404' in combined or 'Not Found' in combined:
+        raise SystemExit(0)
+    raise SystemExit(f'unexpected error querying releases/latest (rc={rc})')
+data = json.loads(out_text)
+if not isinstance(data, dict):
+    raise SystemExit('malformed releases/latest response')
+latest_tag = data.get('tag_name')
+if not isinstance(latest_tag, str) or not latest_tag:
+    raise SystemExit('missing tag_name in releases/latest response')
+if latest_tag == tag:
+    raise SystemExit(f'release {tag} was unexpectedly marked latest despite latest=false intent')
+PY
 fi
 
 release_gh release verify "$tag" --repo "github.com/$repo" --format json > "$pinned/attestation.json" ||
     fail_with 5 PUBLISHED_VERIFICATION_FAILED "release attestation verification command failed for $tag"
-python3 -I - "$pinned/attestation.json" "$record_path" "$repo" "$tag" "$anchor_object" << 'PY' || fail_with 5 PUBLISHED_VERIFICATION_FAILED "release attestation verification failed for $tag"
-import json, os, pathlib, sys
+python3 -I - "$pinned/attestation.json" "$pinned/prepublish.json" "$repo" "$tag" "$anchor_object" << 'PY' || fail_with 5 PUBLISHED_VERIFICATION_FAILED "release attestation verification failed for $tag"
+import json, pathlib, sys
 
 att_path, rec_path, repo, tag, tag_object = sys.argv[1:]
 att_raw = json.loads(pathlib.Path(att_path).read_text(encoding='utf-8'))
-rfd = os.open(rec_path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
-with os.fdopen(rfd, 'rb') as rfh:
-    rec = json.loads(rfh.read().decode('utf-8'))
+rec = json.loads(pathlib.Path(rec_path).read_text(encoding='utf-8'))
 
 entries = att_raw if isinstance(att_raw, list) else [att_raw]
 if not entries:
     raise SystemExit('empty release attestation')
 
 expected_uri = f'pkg:github/{repo}@{tag}'
+expected_release_id = rec['release_id']
 expected_assets = {name: meta['sha256'] for name, meta in rec['assets'].items()}
 
 matched = False
@@ -544,21 +640,52 @@ for entry in entries:
     if stmt.get('predicateType') != 'https://in-toto.io/attestation/release/v0.2':
         continue
     pred = stmt.get('predicate', {})
+    if not isinstance(pred, dict):
+        continue
     if pred.get('tag') != tag:
         continue
     pred_repo = pred.get('repository', '')
     if pred_repo not in (repo, f'github.com/{repo}', f'https://github.com/{repo}'):
         continue
-    subjects = stmt.get('subject', [])
+    if 'databaseId' in pred and pred['databaseId'] is not None:
+        dbid = pred['databaseId']
+        if not isinstance(dbid, int) or isinstance(dbid, bool) or dbid != expected_release_id:
+            continue
+    if 'purl' in pred and pred['purl'] is not None:
+        if pred['purl'] != expected_uri:
+            continue
+    subjects = stmt.get('subject')
+    if not isinstance(subjects, list):
+        continue
     tag_ok = False
     seen_assets = {}
+    subjects_ok = True
     for subj in subjects:
-        dig = subj.get('digest', {})
-        if subj.get('uri') == expected_uri and dig.get('sha1') == tag_object:
-            tag_ok = True
-        name = subj.get('name')
-        if name and 'sha256' in dig:
-            seen_assets[name] = dig['sha256']
+        if not isinstance(subj, dict):
+            subjects_ok = False
+            break
+        dig = subj.get('digest')
+        if not isinstance(dig, dict):
+            subjects_ok = False
+            break
+        if subj.get('uri') == expected_uri and 'name' not in subj:
+            if dig.get('sha1') == tag_object and not tag_ok:
+                tag_ok = True
+            else:
+                subjects_ok = False
+                break
+        else:
+            name = subj.get('name')
+            sha256 = dig.get('sha256')
+            if not isinstance(name, str) or not name or not isinstance(sha256, str) or not sha256:
+                subjects_ok = False
+                break
+            if name in seen_assets:
+                subjects_ok = False
+                break
+            seen_assets[name] = sha256
+    if not subjects_ok:
+        continue
     if tag_ok and seen_assets == expected_assets:
         matched = True
         break

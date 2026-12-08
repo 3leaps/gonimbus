@@ -39,15 +39,13 @@ if [[ ! -d "${DIR}" ]]; then
     exit 1
 fi
 
-if [[ "$recovery" != "1" ]]; then
-    if [[ -e "${DIR}.prepublish.json" || -L "${DIR}.prepublish.json" ]]; then
-        echo "❌ Refusing to upload without --recovery: pre-publication record already exists (${DIR}.prepublish.json)" >&2
-        exit 1
-    fi
-    if [[ -n "${GONIMBUS_PREPUBLISH_RECORD:-}" && ( -e "${GONIMBUS_PREPUBLISH_RECORD}" || -L "${GONIMBUS_PREPUBLISH_RECORD}" ) ]]; then
-        echo "❌ Refusing to upload without --recovery: pre-publication record already exists (${GONIMBUS_PREPUBLISH_RECORD})" >&2
-        exit 1
-    fi
+if [[ -e "${DIR}.prepublish.json" || -L "${DIR}.prepublish.json" ]]; then
+    echo "❌ Refusing to mutate draft: pre-publication record already exists (${DIR}.prepublish.json)" >&2
+    exit 1
+fi
+if [[ -n "${GONIMBUS_PREPUBLISH_RECORD:-}" && ( -e "${GONIMBUS_PREPUBLISH_RECORD}" || -L "${GONIMBUS_PREPUBLISH_RECORD}" ) ]]; then
+    echo "❌ Refusing to mutate draft: pre-publication record already exists (${GONIMBUS_PREPUBLISH_RECORD})" >&2
+    exit 1
 fi
 
 scratch_dir="$(mktemp -d)"
@@ -128,6 +126,7 @@ if [[ "${is_draft}" != "true" ]]; then
 fi
 
 if [[ "$recovery" == "1" ]]; then
+    echo "⚠️  [recovery] overwriting pre-record draft provenance assets on ${TAG} (--clobber)" >&2
     echo "→ Uploading ${#assets[@]} provenance assets to ${TAG} (recovery clobber enabled)"
     release_gh release upload "${TAG}" --repo "${REPO}" ${assets[@]+"${assets[@]}"} --clobber
 else

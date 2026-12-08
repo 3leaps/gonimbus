@@ -228,7 +228,7 @@ verify-embedded-identity: ## Verify embedded identity mirror is in sync
 	@./scripts/verify-embedded-identity.sh
 
 release-clean: ## Reset dist/release and dist/published staging to avoid stale artifacts
-	@rm -rf "$(DIST_RELEASE)" "$(DIST_RELEASE).anchor" "$(DIST_RELEASE).prepublish.json" "$(DIST_PUBLISHED)" "$(DIST_PUBLISHED).anchor"
+	@rm -rf "$(DIST_RELEASE)" "$(DIST_RELEASE).anchor" "$(DIST_PUBLISHED)" "$(DIST_PUBLISHED).anchor"
 	@mkdir -p "$(DIST_RELEASE)"
 	@echo "✅ Cleaned $(DIST_RELEASE) and $(DIST_PUBLISHED)"
 

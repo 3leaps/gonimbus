@@ -121,23 +121,32 @@ cat > "$scratch/bin/gh" << 'SH'
 case "$1 $2" in
 "api repos/"*)
     if [[ "$2" == *releases/latest ]]; then
+        if [[ -n "${FIXTURE_LATEST_ERR:-}" ]]; then
+            echo "$FIXTURE_LATEST_ERR" >&2
+            exit 1
+        fi
+        if [[ "${FIXTURE_LATEST_EMPTY:-0}" == 1 ]]; then
+            echo '{}'
+            exit 0
+        fi
         jq -n --arg t "${FIXTURE_LATEST_TAG:-v1.2.3}" '{tag_name: $t}'
         exit 0
     fi
-    python3 - "$FIXTURE_REMOTE" "${FIXTURE_DRAFT:-false}" "${FIXTURE_IMMUTABLE:-true}" "${FIXTURE_BAD_DIGEST:-0}" "${FIXTURE_BAD_ASSET_ID:-0}" << 'PY'
+    python3 - "$FIXTURE_REMOTE" "${FIXTURE_DRAFT:-false}" "${FIXTURE_IMMUTABLE:-true}" "${FIXTURE_BAD_DIGEST:-0}" "${FIXTURE_BAD_ASSET_ID:-0}" "${FIXTURE_POST_BODY:-# notes v1.2.3}" << 'PY'
 import hashlib, json, pathlib, sys
 remote = pathlib.Path(sys.argv[1])
 draft = sys.argv[2] == "true"
 immutable = sys.argv[3] == "true"
 bad_digest = sys.argv[4] == "1"
 bad_asset_id = sys.argv[5] == "1"
+body = sys.argv[6] + "\n"
 assets = []
 for idx, p in enumerate(sorted(remote.iterdir()), start=1001):
     if p.is_file():
         digest = "sha256:" + ("0" * 64 if bad_digest and p.name == "SHA256SUMS" else hashlib.sha256(p.read_bytes()).hexdigest())
         aid = 999999 if (bad_asset_id and p.name == "SHA256SUMS") else idx
         assets.append({"id": aid, "name": p.name, "size": p.stat().st_size, "digest": digest})
-print(json.dumps({"id": 42, "tag_name": "v1.2.3", "draft": draft, "immutable": immutable, "prerelease": False, "assets": assets}))
+print(json.dumps({"id": 42, "tag_name": "v1.2.3", "draft": draft, "immutable": immutable, "prerelease": False, "body": body, "assets": assets}))
 PY
     ;;
 "release download")
@@ -150,11 +159,12 @@ PY
     ;;
 "release verify")
     [[ "${FIXTURE_ATT_FAIL:-0}" == 0 ]] || exit 1
-    python3 - "$FIXTURE_REMOTE" "$FIXTURE_OBJECT" "${FIXTURE_ATT_BAD_ASSET:-0}" << 'PY'
+    python3 - "$FIXTURE_REMOTE" "$FIXTURE_OBJECT" "${FIXTURE_ATT_BAD_ASSET:-0}" "${FIXTURE_ATT_DBID:-42}" << 'PY'
 import hashlib, json, pathlib, sys
 remote = pathlib.Path(sys.argv[1])
 obj = sys.argv[2]
 bad = sys.argv[3] == "1"
+dbid = int(sys.argv[4])
 subjects = [{"uri": "pkg:github/3leaps/gonimbus@v1.2.3", "digest": {"sha1": obj}}]
 for p in sorted(remote.iterdir()):
     if p.is_file():
@@ -164,7 +174,12 @@ print(json.dumps([{
     "verificationResult": {
         "statement": {
             "predicateType": "https://in-toto.io/attestation/release/v0.2",
-            "predicate": {"repository": "3leaps/gonimbus", "tag": "v1.2.3"},
+            "predicate": {
+                "repository": "3leaps/gonimbus",
+                "tag": "v1.2.3",
+                "databaseId": dbid,
+                "purl": "pkg:github/3leaps/gonimbus@v1.2.3",
+            },
             "subject": subjects,
         }
     }
@@ -260,11 +275,31 @@ if (cd "$repo" && FIXTURE_BAD_ASSET_ID=1 GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/r
     exit 1
 fi
 
-# Fail closed when latest=false but releases/latest returns $tag
+# Fail closed when latest=false and releases/latest returns $tag, empty JSON, or non-404 error
 stage_remote
 FIXTURE_REC_LATEST=false write_prepub_record "$record"
 if (cd "$repo" && FIXTURE_LATEST_TAG=v1.2.3 GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-bad-lat") > /dev/null 2>&1; then
     echo 'error: accepted latest=false when releases/latest returned tag' >&2
+    exit 1
+fi
+if (cd "$repo" && FIXTURE_LATEST_EMPTY=1 GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-empty-lat") > /dev/null 2>&1; then
+    echo 'error: accepted latest=false when releases/latest returned empty JSON' >&2
+    exit 1
+fi
+if (cd "$repo" && FIXTURE_LATEST_ERR='HTTP 500' GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-err-lat") > /dev/null 2>&1; then
+    echo 'error: accepted latest=false when releases/latest failed with non-404' >&2
+    exit 1
+fi
+
+# Fail closed on published release body mismatch or attestation databaseId mismatch
+stage_remote
+write_prepub_record "$record"
+if (cd "$repo" && FIXTURE_POST_BODY='# tampered' GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-bad-body") > /dev/null 2>&1; then
+    echo 'error: accepted tampered published release body' >&2
+    exit 1
+fi
+if (cd "$repo" && FIXTURE_ATT_DBID=999 GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-bad-dbid") > /dev/null 2>&1; then
+    echo 'error: accepted mismatched attestation databaseId' >&2
     exit 1
 fi
 
@@ -311,8 +346,8 @@ import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')
 # Remove the pre-pub record digest comparison and attestation asset digest comparison
 mut = src.replace(
-    "'.assets[$name].size == $size and .assets[$name].sha256 == $sha' \"$record_path\"",
-    "'true' \"$record_path\"",
+    "'.assets[$name].size == $size and .assets[$name].sha256 == $sha' \"$scratch/prepublish.json\"",
+    "'true' \"$scratch/prepublish.json\"",
 ).replace(
     "if tag_ok and seen_assets == expected_assets:",
     "if tag_ok:",

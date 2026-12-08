@@ -16,12 +16,12 @@ mkdir -p "$scratch/repo/scripts" "$scratch/repo/config/release" "$scratch/bin" "
 cp "$root/scripts/ci-install-decernor.sh" "$scratch/repo/scripts/"
 cat > "$scratch/pkg/decernor" << 'SH'
 #!/usr/bin/env bash
-echo "decernor 0.1.8"
+echo "decernor 0.1.9"
 SH
 chmod 0755 "$scratch/pkg/decernor"
-tar -czf "$scratch/decernor_0.1.8_linux_amd64.tar.gz" -C "$scratch/pkg" decernor
-good_digest="$(sha_sum 256 "$scratch/decernor_0.1.8_linux_amd64.tar.gz" | awk '{print $1}')"
-printf '%s  decernor_0.1.8_linux_amd64.tar.gz\n' "$good_digest" > "$scratch/repo/config/release/decernor-ci-sha256.txt"
+tar -czf "$scratch/decernor_0.1.9_linux_amd64.tar.gz" -C "$scratch/pkg" decernor
+good_digest="$(sha_sum 256 "$scratch/decernor_0.1.9_linux_amd64.tar.gz" | awk '{print $1}')"
+printf '%s  decernor_0.1.9_linux_amd64.tar.gz\n' "$good_digest" > "$scratch/repo/config/release/decernor-ci-sha256.txt"
 
 cat > "$scratch/bin/curl" << 'SH'
 #!/usr/bin/env bash
@@ -42,7 +42,7 @@ else
 fi
 SH
 chmod +x "$scratch/bin/curl"
-export PATH="$scratch/bin:$PATH" FIXTURE_ARCHIVE="$scratch/decernor_0.1.8_linux_amd64.tar.gz"
+export PATH="$scratch/bin:$PATH" FIXTURE_ARCHIVE="$scratch/decernor_0.1.9_linux_amd64.tar.gz"
 
 err="$scratch/stderr"
 set +e
