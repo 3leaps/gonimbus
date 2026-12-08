@@ -12,7 +12,6 @@ import (
 	"github.com/3leaps/gonimbus/pkg/output"
 	"github.com/3leaps/gonimbus/pkg/provider"
 	reflowpkg "github.com/3leaps/gonimbus/pkg/reflow"
-	"github.com/3leaps/gonimbus/pkg/transfer"
 )
 
 func emitReflowConfigError(ctx context.Context, w output.Writer, msg string, err error, details map[string]any) error {
@@ -74,70 +73,18 @@ func emitReflowErrorWithCode(ctx context.Context, w output.Writer, code string, 
 
 func reflowErrCode(err error) string {
 	var budgetErr *metadataBudgetError
-	switch {
-	case errors.As(err, &budgetErr):
+	if errors.As(err, &budgetErr) {
 		return output.ErrCodeInvalidInput
-	case errors.Is(err, reflowpkg.ErrSourceTokenMissing), provider.IsSourceChanged(err), provider.IsReplayUnverifiable(err):
-		return output.ErrCodeInvalidInput
-	case provider.IsNotFound(err):
-		return output.ErrCodeNotFound
-	case provider.IsAccessDenied(err), provider.IsInvalidCredentials(err):
-		return output.ErrCodeAccessDenied
-	case credentialErrCode(err) != "":
-		return credentialErrCode(err)
-	case provider.IsThrottled(err):
-		return output.ErrCodeThrottled
-	case provider.IsProviderUnavailable(err):
-		return output.ErrCodeProviderUnavailable
-	case transfer.IsTransientNetworkError(err):
-		return output.ErrCodeTransient
-	default:
-		return output.ErrCodeInternal
 	}
+	return reflowpkg.ErrorCode(err)
 }
 
 func reflowReasonForErr(err error, code string) string {
-	switch {
-	case errors.Is(err, reflowpkg.ErrSourceTokenMissing):
-		return "source_token_missing"
-	case provider.IsSourceChanged(err):
-		return "source_changed"
-	case provider.IsReplayUnverifiable(err):
-		return "replay_unverifiable"
-	case code == output.ErrCodeAccessDenied && provider.IsInvalidCredentials(err) && !provider.IsAccessDenied(err):
-		return "invalid_credentials"
-	default:
-		return reflowReasonForErrCode(code)
-	}
+	return reflowpkg.ErrorReason(err, code)
 }
 
 func reflowReasonForErrCode(code string) string {
-	switch code {
-	case output.ErrCodeAccessDenied:
-		return "access_denied"
-	case output.ErrCodeNotFound:
-		return "not_found"
-	case output.ErrCodeTimeout:
-		return "timeout"
-	case output.ErrCodeThrottled:
-		return "provider.throttled"
-	case output.ErrCodeProviderUnavailable:
-		return "provider.unavailable"
-	case output.ErrCodeTransient:
-		return "transient.network"
-	case output.ErrCodeAlreadyExists:
-		return "already_exists"
-	case output.ErrCodeInvalidInput:
-		return "invalid_input"
-	case output.ErrCodeCredentialsExpired:
-		return "credentials_expired"
-	case output.ErrCodeCredentialsRefreshFailed:
-		return "credentials_refresh_failed"
-	case output.ErrCodeCredentialsRefreshDisabled:
-		return "token_refresh_needed"
-	default:
-		return "internal"
-	}
+	return reflowpkg.ErrorReasonForCode(code)
 }
 
 // credentialErrCode returns the stable credential failure code for err, or ""

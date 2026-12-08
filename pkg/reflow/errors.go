@@ -10,6 +10,7 @@ import (
 const (
 	ErrCodeAccessDenied        = "ACCESS_DENIED"
 	ErrCodeNotFound            = "NOT_FOUND"
+	ErrCodeTimeout             = "TIMEOUT"
 	ErrCodeThrottled           = "THROTTLED"
 	ErrCodeProviderUnavailable = "PROVIDER_UNAVAILABLE"
 	ErrCodeTransient           = "TRANSIENT"
@@ -67,6 +68,29 @@ type collisionResolveError struct {
 
 func (e *collisionResolveError) Error() string { return e.msg }
 
+// ClassifyError returns the closed reflow error code and reason for err.
+// It is the single classifier shared across error records, operation error
+// causes, and IfAbsent probe diagnostics.
+func ClassifyError(err error) (code, reason string) {
+	code = reflowErrCode(err)
+	return code, reflowReasonForErr(err, code)
+}
+
+// ErrorCode returns the closed reflow error code for err.
+func ErrorCode(err error) string {
+	return reflowErrCode(err)
+}
+
+// ErrorReason returns the closed reflow reason for err given its classified code.
+func ErrorReason(err error, code string) string {
+	return reflowReasonForErr(err, code)
+}
+
+// ErrorReasonForCode returns the default closed reflow reason for a classified code.
+func ErrorReasonForCode(code string) string {
+	return reflowReasonForErrCode(code)
+}
+
 func reflowErrCode(err error) string {
 	var budgetErr *MetadataBudgetError
 	var collisionErr *collisionResolveError
@@ -100,12 +124,29 @@ func reflowErrCode(err error) string {
 	}
 }
 
+func reflowReasonForErr(err error, code string) string {
+	switch {
+	case errors.Is(err, ErrSourceTokenMissing):
+		return "source_token_missing"
+	case provider.IsSourceChanged(err):
+		return "source_changed"
+	case provider.IsReplayUnverifiable(err):
+		return "replay_unverifiable"
+	case code == ErrCodeAccessDenied && provider.IsInvalidCredentials(err) && !provider.IsAccessDenied(err):
+		return "invalid_credentials"
+	default:
+		return reflowReasonForErrCode(code)
+	}
+}
+
 func reflowReasonForErrCode(code string) string {
 	switch code {
 	case ErrCodeAccessDenied:
 		return "access_denied"
 	case ErrCodeNotFound:
 		return "not_found"
+	case ErrCodeTimeout:
+		return "timeout"
 	case ErrCodeThrottled:
 		return "provider.throttled"
 	case ErrCodeProviderUnavailable:

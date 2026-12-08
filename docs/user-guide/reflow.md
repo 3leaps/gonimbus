@@ -499,8 +499,13 @@ For S3-compatible destinations that do not honor `If-None-Match: *`, or where
 the IfAbsent semantics probe is inconclusive, non-overwrite collision modes use
 a HEAD/compare fallback before writing. The fallback keeps duplicate skips and
 conflict handling correct and surfaces the degraded capability in
-`gonimbus.warning.v1` and the final `gonimbus.reflow.summary.v1`; cross-process
-create-if-absent atomicity remains limited by the destination.
+`gonimbus.warning.v1` (`REFLOW_IFABSENT_FALLBACK_ACTIVE`) and the final
+`gonimbus.reflow.summary.v1`; when the probe fails, both records also carry
+closed `probe_error_code` and `probe_error_reason` fields (or
+`probe_error_reason: "mutation_disabled"` without `probe_error_code` on dry-run
+or read-only runs) so consumers can classify the failure without parsing
+free-text `probe_error`. Cross-process create-if-absent atomicity remains limited
+by the destination.
 
 `overwrite-if-source-newer` resolves a real conflict with an `If-Match` (ETag)
 conditional overwrite, so its concurrent-mutation guard assumes the destination

@@ -1,0 +1,346 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/3leaps/gonimbus/pkg/output"
+	"github.com/3leaps/gonimbus/pkg/preflight"
+	"github.com/3leaps/gonimbus/pkg/provider"
+	reflowpkg "github.com/3leaps/gonimbus/pkg/reflow"
+)
+
+type cliProbeTestProvider struct {
+	putErr         error
+	ignoreIfAbsent bool
+	created        map[string]bool
+}
+
+func newCLIProbeTestProvider() *cliProbeTestProvider {
+	return &cliProbeTestProvider{created: map[string]bool{}}
+}
+
+func (p *cliProbeTestProvider) List(context.Context, provider.ListOptions) (*provider.ListResult, error) {
+	return &provider.ListResult{}, nil
+}
+
+func (p *cliProbeTestProvider) Head(context.Context, string) (*provider.ObjectMeta, error) {
+	return nil, &provider.ProviderError{Op: "Head", Provider: provider.ProviderS3, Err: provider.ErrNotFound}
+}
+
+func (p *cliProbeTestProvider) Close() error { return nil }
+
+func (p *cliProbeTestProvider) DeleteObject(_ context.Context, key string) error {
+	delete(p.created, key)
+	return nil
+}
+
+func (p *cliProbeTestProvider) PutObjectConditional(_ context.Context, key string, _ io.Reader, _ int64, precond provider.PutPrecondition) (provider.PutResult, error) {
+	if p.putErr != nil {
+		return provider.PutResult{}, p.putErr
+	}
+	if precond.IfAbsent && p.created[key] && !p.ignoreIfAbsent {
+		return provider.PutResult{}, &provider.ProviderError{
+			Op:       "PutObjectConditional",
+			Provider: provider.ProviderS3,
+			Key:      key,
+			Err:      provider.ErrPreconditionFailed,
+		}
+	}
+	p.created[key] = true
+	return provider.PutResult{ETag: "probe-etag"}, nil
+}
+
+func cliProbeProviderErr(sentinel error) error {
+	return &provider.ProviderError{
+		Op:       "PutObjectConditional",
+		Provider: provider.ProviderS3,
+		Bucket:   "dest-bucket",
+		Key:      ".gonimbus-preflight/probe",
+		Err:      errors.Join(sentinel, errors.New("sdk detail")),
+	}
+}
+
+func emitWarningDetails(t *testing.T, collCfg collisionConfig, dest *reflowDestSpec, cap reflowIfAbsentCapability) (map[string]any, bool) {
+	t.Helper()
+	var buf bytes.Buffer
+	w := output.NewJSONLWriter(&buf, "job-probe-test", "s3")
+	t.Cleanup(func() { _ = w.Close() })
+	require.NoError(t, emitIfAbsentFallbackWarning(context.Background(), w, collCfg, dest, cap))
+	if buf.Len() == 0 {
+		return nil, false
+	}
+	var env struct {
+		Type string `json:"type"`
+		Data struct {
+			Code    string         `json:"code"`
+			Message string         `json:"message"`
+			Details map[string]any `json:"details"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &env))
+	require.Equal(t, reflowpkg.WarningRecordType, env.Type)
+	require.Equal(t, ifAbsentFallbackWarning, env.Data.Code)
+	return env.Data.Details, true
+}
+
+func marshalSummaryMap(t *testing.T, sum reflowpkg.SummaryRecord) map[string]any {
+	t.Helper()
+	raw, err := json.Marshal(sum)
+	require.NoError(t, err)
+	var out map[string]any
+	require.NoError(t, json.Unmarshal(raw, &out))
+	return out
+}
+
+func TestCLIIfAbsentProbeCauseCodeAllErrorClasses(t *testing.T) {
+	tests := []struct {
+		name       string
+		err        error
+		wantCode   string
+		wantReason string
+	}{
+		{
+			name:       "credentials expired",
+			err:        cliProbeProviderErr(provider.ErrCredentialsExpired),
+			wantCode:   output.ErrCodeCredentialsExpired,
+			wantReason: "credentials_expired",
+		},
+		{
+			name:       "credentials refresh failed",
+			err:        cliProbeProviderErr(provider.ErrCredentialsRefreshFailed),
+			wantCode:   output.ErrCodeCredentialsRefreshFailed,
+			wantReason: "credentials_refresh_failed",
+		},
+		{
+			name:       "credentials refresh disabled",
+			err:        cliProbeProviderErr(provider.ErrCredentialsRefreshDisabled),
+			wantCode:   output.ErrCodeCredentialsRefreshDisabled,
+			wantReason: "token_refresh_needed",
+		},
+		{
+			name:       "access denied",
+			err:        cliProbeProviderErr(provider.ErrAccessDenied),
+			wantCode:   output.ErrCodeAccessDenied,
+			wantReason: "access_denied",
+		},
+		{
+			name:       "invalid credentials",
+			err:        cliProbeProviderErr(provider.ErrInvalidCredentials),
+			wantCode:   output.ErrCodeAccessDenied,
+			wantReason: "invalid_credentials",
+		},
+		{
+			name:       "throttled",
+			err:        cliProbeProviderErr(provider.ErrThrottled),
+			wantCode:   output.ErrCodeThrottled,
+			wantReason: "provider.throttled",
+		},
+		{
+			name:       "provider unavailable",
+			err:        cliProbeProviderErr(provider.ErrProviderUnavailable),
+			wantCode:   output.ErrCodeProviderUnavailable,
+			wantReason: "provider.unavailable",
+		},
+		{
+			name:       "transient network",
+			err:        &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: io.ErrUnexpectedEOF},
+			wantCode:   output.ErrCodeTransient,
+			wantReason: "transient.network",
+		},
+		{
+			name:       "internal",
+			err:        &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New("unexpected failure")},
+			wantCode:   output.ErrCodeInternal,
+			wantReason: "internal",
+		},
+	}
+
+	dest := &reflowDestSpec{Provider: string(provider.ProviderS3), Prefix: "landing/"}
+	collCfg := collisionConfig{Mode: reflowCollisionSkip}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dst := newCLIProbeTestProvider()
+			dst.putErr = tt.err
+
+			cap := detectReflowIfAbsentCapability(context.Background(), dst, dest, collCfg, false)
+			require.Equal(t, preflight.IfAbsentProbeInconclusive, cap.ProbeStatus)
+			require.Nil(t, cap.Honored)
+			require.True(t, cap.FallbackActive)
+			require.NotEmpty(t, cap.ProbeError)
+			require.Equal(t, tt.wantCode, cap.ProbeErrorCode)
+			require.Equal(t, tt.wantReason, cap.ProbeErrorReason)
+
+			details, emitted := emitWarningDetails(t, collCfg, dest, cap)
+			require.True(t, emitted)
+			require.Equal(t, string(preflight.IfAbsentProbeInconclusive), details["dest_ifabsent_probe_status"])
+			require.Equal(t, tt.wantCode, details["probe_error_code"])
+			require.Equal(t, tt.wantReason, details["probe_error_reason"])
+			require.Equal(t, cap.ProbeError, details["probe_error"])
+
+			summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
+			wire := marshalSummaryMap(t, summary)
+			require.Equal(t, tt.wantCode, wire["probe_error_code"])
+			require.Equal(t, tt.wantReason, wire["probe_error_reason"])
+		})
+	}
+}
+
+func TestCLIIfAbsentProbeDryRunAndReadOnlyEmitMutationDisabledReasonWithoutCode(t *testing.T) {
+	dest := &reflowDestSpec{Provider: string(provider.ProviderS3), Prefix: "landing/"}
+	collCfg := collisionConfig{Mode: reflowCollisionSkip}
+
+	t.Run("dry-run", func(t *testing.T) {
+		cap := detectReflowIfAbsentCapability(context.Background(), newCLIProbeTestProvider(), dest, collCfg, true)
+		require.Equal(t, preflight.IfAbsentProbeInconclusive, cap.ProbeStatus)
+		require.Nil(t, cap.Honored)
+		require.True(t, cap.FallbackActive)
+		require.Equal(t, "mutation disabled for dry-run or readonly mode", cap.ProbeError)
+		require.Empty(t, cap.ProbeErrorCode)
+		require.Equal(t, reflowpkg.ProbeErrorReasonMutationDisabled, cap.ProbeErrorReason)
+
+		details, emitted := emitWarningDetails(t, collCfg, dest, cap)
+		require.True(t, emitted)
+		_, hasCode := details["probe_error_code"]
+		require.False(t, hasCode)
+		require.Equal(t, reflowpkg.ProbeErrorReasonMutationDisabled, details["probe_error_reason"])
+
+		summary := newReflowRunStats().summary("s3://dest-bucket/landing/", true, collCfg, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
+		wire := marshalSummaryMap(t, summary)
+		_, hasCode = wire["probe_error_code"]
+		require.False(t, hasCode)
+		require.Equal(t, reflowpkg.ProbeErrorReasonMutationDisabled, wire["probe_error_reason"])
+	})
+
+	t.Run("read-only", func(t *testing.T) {
+		prev := readOnly
+		readOnly = true
+		t.Cleanup(func() { readOnly = prev })
+
+		cap := detectReflowIfAbsentCapability(context.Background(), newCLIProbeTestProvider(), dest, collCfg, false)
+		require.Equal(t, preflight.IfAbsentProbeInconclusive, cap.ProbeStatus)
+		require.Nil(t, cap.Honored)
+		require.True(t, cap.FallbackActive)
+		require.Equal(t, "mutation disabled for dry-run or readonly mode", cap.ProbeError)
+		require.Empty(t, cap.ProbeErrorCode)
+		require.Equal(t, reflowpkg.ProbeErrorReasonMutationDisabled, cap.ProbeErrorReason)
+
+		details, emitted := emitWarningDetails(t, collCfg, dest, cap)
+		require.True(t, emitted)
+		_, hasCode := details["probe_error_code"]
+		require.False(t, hasCode)
+		require.Equal(t, reflowpkg.ProbeErrorReasonMutationDisabled, details["probe_error_reason"])
+
+		summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
+		wire := marshalSummaryMap(t, summary)
+		_, hasCode = wire["probe_error_code"]
+		require.False(t, hasCode)
+		require.Equal(t, reflowpkg.ProbeErrorReasonMutationDisabled, wire["probe_error_reason"])
+	})
+}
+
+func TestCLIIfAbsentProbeHonoredAndErrorFreeNotHonoredOmitCauseFields(t *testing.T) {
+	dest := &reflowDestSpec{Provider: string(provider.ProviderS3), Prefix: "landing/"}
+	collCfg := collisionConfig{Mode: reflowCollisionSkip}
+
+	t.Run("honored", func(t *testing.T) {
+		dst := newCLIProbeTestProvider()
+		cap := detectReflowIfAbsentCapability(context.Background(), dst, dest, collCfg, false)
+		require.Equal(t, preflight.IfAbsentProbeHonored, cap.ProbeStatus)
+		require.NotNil(t, cap.Honored)
+		require.True(t, *cap.Honored)
+		require.False(t, cap.FallbackActive)
+		require.Empty(t, cap.ProbeError)
+		require.Empty(t, cap.ProbeErrorCode)
+		require.Empty(t, cap.ProbeErrorReason)
+
+		_, emitted := emitWarningDetails(t, collCfg, dest, cap)
+		require.False(t, emitted)
+
+		summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
+		wire := marshalSummaryMap(t, summary)
+		_, hasCode := wire["probe_error_code"]
+		_, hasReason := wire["probe_error_reason"]
+		require.False(t, hasCode)
+		require.False(t, hasReason)
+	})
+
+	t.Run("not_honored without error", func(t *testing.T) {
+		dst := newCLIProbeTestProvider()
+		dst.ignoreIfAbsent = true
+		cap := detectReflowIfAbsentCapability(context.Background(), dst, dest, collCfg, false)
+		require.Equal(t, preflight.IfAbsentProbeNotHonored, cap.ProbeStatus)
+		require.NotNil(t, cap.Honored)
+		require.False(t, *cap.Honored)
+		require.True(t, cap.FallbackActive)
+		require.Empty(t, cap.ProbeError)
+		require.Empty(t, cap.ProbeErrorCode)
+		require.Empty(t, cap.ProbeErrorReason)
+
+		details, emitted := emitWarningDetails(t, collCfg, dest, cap)
+		require.True(t, emitted)
+		require.Equal(t, map[string]any{
+			"on_collision":                    reflowCollisionSkip,
+			"fallback":                        "head_compare",
+			"dest_ifabsent_probe_status":      string(preflight.IfAbsentProbeNotHonored),
+			"dest_ifabsent_honored":           false,
+			"cross_process_atomicity_limited": true,
+			"provider":                        string(provider.ProviderS3),
+		}, details)
+
+		summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
+		wire := marshalSummaryMap(t, summary)
+		_, hasCode := wire["probe_error_code"]
+		_, hasReason := wire["probe_error_reason"]
+		require.False(t, hasCode)
+		require.False(t, hasReason)
+	})
+}
+
+func TestIfAbsentProbeCauseMatchesOperationErrorVocabulary(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"credentials expired", cliProbeProviderErr(provider.ErrCredentialsExpired)},
+		{"credentials refresh failed", cliProbeProviderErr(provider.ErrCredentialsRefreshFailed)},
+		{"credentials refresh disabled", cliProbeProviderErr(provider.ErrCredentialsRefreshDisabled)},
+		{"access denied", cliProbeProviderErr(provider.ErrAccessDenied)},
+		{"throttled", cliProbeProviderErr(provider.ErrThrottled)},
+		{"provider unavailable", cliProbeProviderErr(provider.ErrProviderUnavailable)},
+		{"transient network", &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: io.ErrUnexpectedEOF}},
+		{"internal", &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New("unexpected failure")}},
+	}
+
+	dest := &reflowDestSpec{Provider: string(provider.ProviderS3), Prefix: "landing/"}
+	collCfg := collisionConfig{Mode: reflowCollisionSkip}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dst := newCLIProbeTestProvider()
+			dst.putErr = tt.err
+			cap := detectReflowIfAbsentCapability(context.Background(), dst, dest, collCfg, false)
+
+			details, emitted := emitWarningDetails(t, collCfg, dest, cap)
+			require.True(t, emitted)
+
+			classification := classifyTransferReflowRunErrorWithConfig(tt.err, transferReflowCheckpointConfig{})
+			opCause := reflowOperationErrorCause(tt.err, classification)
+			require.NotNil(t, opCause)
+
+			require.Equal(t, opCause.Code, details["probe_error_code"], "warning probe_error_code must match operation.error.v1 cause.code")
+			require.Equal(t, opCause.Reason, details["probe_error_reason"], "warning probe_error_reason must match operation.error.v1 cause.reason")
+
+			summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
+			require.Equal(t, opCause.Code, summary.ProbeErrorCode, "summary probe_error_code must match operation.error.v1 cause.code")
+			require.Equal(t, opCause.Reason, summary.ProbeErrorReason, "summary probe_error_reason must match operation.error.v1 cause.reason")
+		})
+	}
+}

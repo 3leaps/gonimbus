@@ -675,10 +675,29 @@ probe is inconclusive because writes are disabled or cleanup cannot be verified,
 Gonimbus routes `skip-if-duplicate`, `fail`, `quarantine`, and
 `overwrite-if-source-newer` through a HEAD/compare fallback before writing. The
 fallback preserves duplicate/conflict correctness and emits a once-per-run
-`gonimbus.warning.v1` plus a terminal `gonimbus.reflow.summary.v1` with
-`dest_ifabsent_honored`, `dest_ifabsent_probe_status`, `fallback_active`, and
+`gonimbus.warning.v1` (`code: "REFLOW_IFABSENT_FALLBACK_ACTIVE"`) plus a
+terminal `gonimbus.reflow.summary.v1` with `dest_ifabsent_honored`,
+`dest_ifabsent_probe_status`, `fallback_active`, and
 `ifabsent_fallback_objects`. It does not restore cross-process create-if-absent
 atomicity on destinations that do not enforce the precondition.
+
+When the probe ends with an error (`dest_ifabsent_probe_status: "inconclusive"`),
+both `REFLOW_IFABSENT_FALLBACK_ACTIVE` (`details`) and
+`gonimbus.reflow.summary.v1` include closed cause fields produced by the same
+reflow error classifier used for `gonimbus.error.v1` and
+`gonimbus.operation.error.v1`:
+
+| Field                | Meaning                                                                                                                                                                                                                                                                                                  |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `probe_error_code`   | Closed error code (`CREDENTIALS_EXPIRED`, `CREDENTIALS_REFRESH_FAILED`, `CREDENTIALS_REFRESH_DISABLED`, `ACCESS_DENIED`, `THROTTLED`, `PROVIDER_UNAVAILABLE`, `TRANSIENT`, `INTERNAL`, …).                                                                                                               |
+| `probe_error_reason` | Closed cause reason (`credentials_expired`, `credentials_refresh_failed`, `token_refresh_needed`, `access_denied`, `invalid_credentials`, `provider.throttled`, `provider.unavailable`, `transient.network`, `internal`, or `mutation_disabled` when writes are disabled for dry-run or read-only mode). |
+
+For dry-run and read-only runs, `probe_error_reason` is `"mutation_disabled"`
+and `probe_error_code` is omitted. When the probe succeeds (`honored`, or
+`not_honored` without an error), both `probe_error_code` and
+`probe_error_reason` are omitted. Downstream consumers should match the closed
+`probe_error_code` and `probe_error_reason` fields rather than parsing the
+free-text `probe_error` message.
 
 For `quarantine`, provide a relative collision prefix:
 
