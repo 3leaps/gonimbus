@@ -15,6 +15,31 @@ changes.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
+**Streaming `json_path` and `delimited` (CSV/TSV) extractors for `content probe`, closed If-Absent probe cause codes in `transfer reflow`, and PDR-0008/PDR-0010 release tooling conformance.**
+
+Expands `content probe` under `read_strategy.mode: until_resolved` with single-pass streaming `json_path` extraction and a new `type: delimited` extractor for CSV, TSV, and custom single-rune delimited files; adds closed machine-readable cause codes (`probe_error_code`, `probe_error_reason`) for `transfer reflow --if-absent` destination probe errors with hardened CLI redaction; and conforms the release signing and publication toolchain to PDR-0008 and PDR-0010 while archiving the retired `v0.2.0`–`v0.4.2` minisign public key.
+
+See [`docs/releases/v0.6.0.md`](docs/releases/v0.6.0.md) for the release notes.
+
+### Added
+
+- `content probe` now supports `json_path` extractors under `read_strategy.mode: until_resolved` via a shared single-pass linear-time JSON token stream, with `termination_reason: "all_required_settled"` when all required extractors have settled on their first occurrence.
+- `content probe` adds `type: delimited` for CSV, TSV (`delimiter: "tab"` or `"\t"`), and custom single-rune delimited files in both `fixed_window` and `until_resolved` modes, built on stdlib `encoding/csv` with strict RFC 4180 quoting, optional headers (`has_header`), preamble skipping (`skip_lines` or RE2 `header_match`), named (`column`, optional `case_insensitive`) or indexed (`column_index`) lookup, `data_row` selection, UTF-8 BOM stripping, UTF-16 BOM rejection, duplicate requested-header ambiguity reporting (`unresolved_reason`), and shared single-pass streaming readers for extractors with identical table framing.
+- `transfer reflow` emits additive `probe_error_code` and `probe_error_reason` fields on `gonimbus.reflow.summary.v1` and `gonimbus.warning.v1` when `--if-absent` encounters destination existence probe errors, using the closed `gonimbus.operation.error.v1` error code vocabulary.
+- Release tooling conformance to PDR-0008 and PDR-0010: single-source release asset catalog (`config/release/release-assets.json`, `scripts/release-assets.py`), `decernor >= 0.1.9` enforcement without `PATH` fallback, atomic pre-publication verification lock/record (`GONIMBUS_PREPUBLISH_RECORD`), `prerelease`/`latest` conflict guards, `make release-find-run`, release-notes summary seeding in `make release-prepare-tag-message`, decision record `docs/security/decisions/PDR-0008-PDR-0010-release-conformance.md`, and archived retired `v0.2.0`–`v0.4.2` minisign public key `docs/security/gonimbus-minisign-retired-1.pub` (`DE44B5D37442A1C0`).
+
+### Changed
+
+- `content probe` `json_path` now treats JSON `null` as unresolved (missing) in both `fixed_window` and `until_resolved`, routing through `required` and `on_missing` (`fail` or `quarantine`) instead of emitting the literal string `"null"`.
+- Hardened CLI redaction for sensitive URL query parameters, authorization headers, and local credential paths in `transfer reflow` warnings and errors.
+
+### Fixed
+
+- `content probe` `json_path` now preserves exact integer digits for integer literals without a fraction or exponent (avoiding `float64` precision loss above 2^53) in both `fixed_window` and `until_resolved`, while fractional and exponential numbers continue normalizing via `float64`.
+- Hardened `pkg/reflow/source_match_test.go` against scheduling jitter under `-race`.
+
 ## [0.5.4] - 2026-12-07
 
 **Two-request bounded transport for `content probe` `until_resolved` (output-neutral) and throughput test stability fix.**

@@ -4,6 +4,28 @@ This file contains release notes for up to the three most recent releases in rev
 
 ---
 
+## [0.6.0] - 2026-12-08
+
+**Streaming `json_path` and `delimited` (CSV/TSV) extractors for `content probe`, closed If-Absent probe cause codes in `transfer reflow`, and PDR-0008/PDR-0010 release tooling conformance**
+
+v0.6.0 expands `content probe` under `read_strategy.mode: until_resolved` with single-pass streaming `json_path` extraction and a new `type: delimited` extractor for CSV, TSV, and custom single-rune delimited files; adds closed machine-readable cause codes (`probe_error_code`, `probe_error_reason`) for `transfer reflow --if-absent` destination probe errors with hardened CLI redaction; and conforms the release signing and publication toolchain to PDR-0008 and PDR-0010.
+
+- **Streaming `json_path` under `until_resolved`.** All `json_path` extractors share one single-pass linear-time JSON token stream, settling on the first occurrence of each path (`all_required_settled` stops early without scanning to `max_bytes`). In both `fixed_window` and `until_resolved`, JSON `null` is now treated as unresolved (missing) rather than `"null"` (behavior change), and integer literals without a fraction or exponent preserve exact digits above 2^53 (fix).
+- **Streaming `type: delimited` extractor.** New stdlib `encoding/csv` extractor with strict RFC 4180 quoting supports CSV, TSV (`"tab"` / `"\t"`), and custom single-rune delimiters, optional headers (`has_header`), preamble skipping (`skip_lines` or RE2 `header_match`), named (`column`, optional `case_insensitive`) or indexed (`column_index`) lookup, and `data_row` selection in both `fixed_window` and `until_resolved`. Extractors sharing identical table framing share one streaming reader.
+- **Closed If-Absent probe cause codes.** `transfer reflow` emits additive `probe_error_code` and `probe_error_reason` fields on `gonimbus.reflow.summary.v1` and `gonimbus.warning.v1` using the same closed vocabulary as `gonimbus.operation.error.v1`, alongside hardened CLI redaction.
+- **PDR-0008 / PDR-0010 release tooling conformance.** Unified release asset catalog (`config/release/release-assets.json`), `decernor >= 0.1.9` enforcement without `PATH` fallback, pre-publication verification record (`GONIMBUS_PREPUBLISH_RECORD`), `make release-find-run`, archived retired `v0.2.0`–`v0.4.2` minisign key (`DE44B5D37442A1C0`), and `pkg/reflow/source_match_test.go` stability hardening.
+
+### Upgrade
+
+```bash
+brew install 3leaps/tap/gonimbus
+go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.6.0
+```
+
+See [docs/releases/v0.6.0.md](docs/releases/v0.6.0.md) for the complete release notes.
+
+---
+
 ## [0.5.4] - 2026-12-07
 
 **Two-request bounded transport for `content probe` `until_resolved` (output-neutral) and throughput test stability fix**
@@ -43,27 +65,3 @@ go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.5.3
 ```
 
 See [docs/releases/v0.5.3.md](docs/releases/v0.5.3.md) for the complete release notes.
-
----
-
-## [0.5.2] - 2026-12-02
-
-**Terminal `gonimbus.operation.error.v1` record for failed `transfer reflow` and `content probe` runs, distinct `CREDENTIALS_*` failure codes, opt-in `--no-credential-refresh` for AWS SSO, `--readonly` enforcement on every reflow path, a process exit status that matches the reported code, and smaller stripped release binaries**
-
-v0.5.2 ends a `transfer reflow` or `content probe` run that fails after it has started with one machine-readable terminal record carrying a run-level error class and a stable cause code, distinguishes expired, failed and disabled credential refreshes, adds an opt-in mode that never refreshes an expired AWS SSO token, makes `transfer reflow` honor `--readonly` on every path, and ships release binaries about 30% smaller.
-
-- **Terminal operation error record.** Once a `transfer reflow` run header is written, every handled failure ends with exactly one `gonimbus.operation.error.v1` record as the last stdout line, on both execution paths and after provider setup failures; `content probe` writes it just before its summary. Exits before the run starts (flag, argument or environment rejection, a `--readonly` refusal) write no record; a failed stdout write, hard termination or a crash may leave no complete record or summary. Classify on `error_class` and `cause.code`, reading `cause.disposition` first. Successful runs and `--dry-run` emit none.
-- **Credential failure codes.** `CREDENTIALS_EXPIRED`, `CREDENTIALS_REFRESH_FAILED` and `CREDENTIALS_REFRESH_DISABLED` replace `INTERNAL` for credential refresh failures on S3 and GCS. Both reflow paths now abort on the same run-fatal failures. Upgrade producer and consumer together: older builds reject the new codes as unknown upstream codes.
-- **`--no-credential-refresh` / `GONIMBUS_NO_CREDENTIAL_REFRESH`.** An expired cached AWS SSO token is never refreshed and the token cache is never rewritten; requests fail with `CREDENTIALS_REFRESH_DISABLED` or `CREDENTIALS_EXPIRED`. Off by default; applies to SSO sessions, `doctor`, and background index builds.
-- **Process exit status matches the reported code.** A failed command exits with the code its error reports (for example `40`, `32`, `51`, or `130` for a cancelled reflow) instead of `1`; errors without a code, including flag parsing errors, still exit `1`. A script that tests for exactly `1` sees the specific code instead; with `pipefail` a failure is still a failure, but a caller that reads the numeric pipeline status sees the new code.
-- **`--readonly` on every reflow path.** A non-dry-run reflow or any `--resume-run` exits `40` before the run starts.
-- **Smaller release binaries.** Built with `-s -w` and `-trimpath`; about 30% smaller, with function names and line numbers kept in stack traces. Cooled Go dependency refresh.
-
-### Upgrade
-
-```bash
-brew install 3leaps/tap/gonimbus
-go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.5.2
-```
-
-See [docs/releases/v0.5.2.md](docs/releases/v0.5.2.md) for the complete release notes.
