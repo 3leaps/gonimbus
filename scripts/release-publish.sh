@@ -301,16 +301,20 @@ for want in ${expected[@]+"${expected[@]}"}; do
 done
 
 # 6. Write (or --resume and verify) retained pre-publication verification record
-#    via pinned dir_fd traversal (noclobber, O_NOFOLLOW, mode 0600, fsync) and
-#    retain a private copy in $pinned/prepublish.json for post-publish checks.
+#    via pinned dir_fd traversal (noclobber, O_NOFOLLOW, mode 0600, fsync),
+#    record a lock marker beside $src.anchor, and retain a private copy in
+#    $pinned/prepublish.json for post-publish checks.
 [[ -n "$record_path" ]] || record_path="$src.prepublish.json"
 [[ "$record_path" == /* ]] || record_path="$caller_pwd/$record_path"
-python3 -I - "$record_path" "$pinned/prepublish.json" "$resume" "$pinned/pre_promote.json" "$tag" "$anchor_object" "$anchor_commit" "$repo" "$release_id" \
+lock_path="$src.prepublish.lock"
+[[ "$lock_path" == /* ]] || lock_path="$caller_pwd/$lock_path"
+python3 -I - "$record_path" "$lock_path" "$pinned/prepublish.json" "$resume" "$pinned/pre_promote.json" "$tag" "$anchor_object" "$anchor_commit" "$repo" "$release_id" \
     "$decl_sha256" "$intent_prerelease" "$intent_latest" "$verified" ${expected[@]+"${expected[@]}"} << 'PY' || die "could not write or verify pre-publication record $record_path"
-import hashlib, json, os, pathlib, sys
+import hashlib, json, os, pathlib, stat, sys
 
 (
     record_path,
+    lock_path,
     private_record_path,
     resume_flag,
     pre_promote_path,
@@ -459,6 +463,38 @@ if not resumed:
     finally:
         os.close(parent_fd)
 
+# Write lock marker beside $src.anchor via pinned dir_fd (ignored on --resume if already present).
+lock_target = pathlib.Path(lock_path)
+lock_parent_fd, lock_leaf = open_parent_dir_fd(lock_target, create_missing=False)
+try:
+    write_lock = True
+    if resumed:
+        try:
+            st = os.lstat(lock_leaf, dir_fd=lock_parent_fd)
+            if stat.S_ISLNK(st.st_mode):
+                raise SystemExit(f'refusing symlink lock marker: {lock_path}')
+            write_lock = False
+        except FileNotFoundError:
+            write_lock = True
+    if write_lock:
+        lock_payload = (json.dumps({'tag': tag, 'release_id': release_id, 'record': record_path}, sort_keys=True) + '\n').encode('utf-8')
+        lflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+        lfd = os.open(lock_leaf, lflags, 0o600, dir_fd=lock_parent_fd)
+        try:
+            with os.fdopen(lfd, 'wb') as lfh:
+                lfh.write(lock_payload)
+                lfh.flush()
+                os.fsync(lfh.fileno())
+        except Exception:
+            try:
+                os.unlink(lock_leaf, dir_fd=lock_parent_fd)
+            except OSError:
+                pass
+            raise
+        os.fsync(lock_parent_fd)
+finally:
+    os.close(lock_parent_fd)
+
 pfd = os.open(private_record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
 with os.fdopen(pfd, 'wb') as pfh:
     pfh.write(payload)
@@ -589,19 +625,40 @@ if [[ "$intent_latest" == true ]]; then
         fail_with 5 PUBLISHED_VERIFICATION_FAILED "latest release is not $tag after promotion"
 else
     latest_rc=0
-    release_gh api "repos/$repo/releases/latest" > "$pinned/latest.out" 2> "$pinned/latest.err" || latest_rc=$?
+    release_gh api -i "repos/$repo/releases/latest" > "$pinned/latest.out" 2> "$pinned/latest.err" || latest_rc=$?
     python3 -I - "$latest_rc" "$pinned/latest.out" "$pinned/latest.err" "$tag" << 'PY' || fail_with 5 PUBLISHED_VERIFICATION_FAILED "latest release verification failed for latest=false intent"
-import json, pathlib, sys
+import json, pathlib, re, sys
 rc = int(sys.argv[1])
 out_text = pathlib.Path(sys.argv[2]).read_text(encoding='utf-8', errors='replace')
-err_text = pathlib.Path(sys.argv[3]).read_text(encoding='utf-8', errors='replace')
 tag = sys.argv[4]
+
+status = None
+body = out_text
+m = re.match(r'^HTTP/[0-9.]+ ([0-9]{3})\b', out_text)
+if m:
+    status = int(m.group(1))
+    if '\r\n\r\n' in out_text:
+        body = out_text.split('\r\n\r\n', 1)[1]
+    elif '\n\n' in out_text:
+        body = out_text.split('\n\n', 1)[1]
+    else:
+        body = ''
+
 if rc != 0:
-    combined = out_text + '\n' + err_text
-    if '404' in combined or 'Not Found' in combined:
+    if status == 404:
         raise SystemExit(0)
-    raise SystemExit(f'unexpected error querying releases/latest (rc={rc})')
-data = json.loads(out_text)
+    if status is None:
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict) and str(parsed.get('status', '')) == '404':
+            raise SystemExit(0)
+    raise SystemExit(f'unexpected error querying releases/latest (rc={rc}, status={status})')
+
+if status is not None and status != 200:
+    raise SystemExit(f'unexpected HTTP status {status} from releases/latest')
+data = json.loads(body)
 if not isinstance(data, dict):
     raise SystemExit('malformed releases/latest response')
 latest_tag = data.get('tag_name')

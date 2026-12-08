@@ -119,6 +119,28 @@ PY
 cat > "$scratch/bin/gh" << 'SH'
 #!/usr/bin/env bash
 case "$1 $2" in
+"api -i"*)
+    if [[ "$3" == *releases/latest ]]; then
+        if [[ -n "${FIXTURE_LATEST_HTTP_STATUS:-}" ]]; then
+            printf 'HTTP/2.0 %s\r\nContent-Type: application/json\r\n\r\n%s\n' \
+                "$FIXTURE_LATEST_HTTP_STATUS" "${FIXTURE_LATEST_HTTP_BODY:-{}}"
+            [[ "${FIXTURE_LATEST_HTTP_STATUS}" == 200* ]] || exit 1
+            exit 0
+        fi
+        if [[ -n "${FIXTURE_LATEST_ERR:-}" ]]; then
+            echo "$FIXTURE_LATEST_ERR" >&2
+            exit 1
+        fi
+        if [[ "${FIXTURE_LATEST_EMPTY:-0}" == 1 ]]; then
+            printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{}\n'
+            exit 0
+        fi
+        printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'
+        jq -n --arg t "${FIXTURE_LATEST_TAG:-v1.2.3}" '{tag_name: $t}'
+        exit 0
+    fi
+    exit 1
+    ;;
 "api repos/"*)
     if [[ "$2" == *releases/latest ]]; then
         if [[ -n "${FIXTURE_LATEST_ERR:-}" ]]; then
@@ -244,11 +266,12 @@ if (cd "$repo" && GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.
 fi
 [[ ! -e "$scratch/pub-missing" && ! -e "$scratch/pub-missing.anchor" ]]
 
-# Fail closed on symlink destination with trailing slash and symlink ancestor
+# Fail closed on symlink destination with trailing slash, symlink ancestor (without deleting sentinel), and existing regular directory
 stage_remote
 write_prepub_record "$record"
-mkdir -p "$scratch/real-target"
+mkdir -p "$scratch/real-target/child"
 printf 'keep\n' > "$scratch/real-target/sentinel"
+printf 'keep-child\n' > "$scratch/real-target/child/sentinel"
 ln -s "$scratch/real-target" "$scratch/sym-dest"
 if (cd "$repo" && GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/sym-dest/") > /dev/null 2>&1; then
     echo 'error: accepted symlink destination with trailing slash' >&2
@@ -259,7 +282,15 @@ if (cd "$repo" && GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.
     echo 'error: accepted symlink ancestor in destination' >&2
     exit 1
 fi
-[[ ! -e "$scratch/real-target/child" ]]
+[[ -f "$scratch/real-target/child/sentinel" ]]
+
+mkdir -p "$scratch/existing-dest"
+printf 'preserve\n' > "$scratch/existing-dest/sentinel"
+if (cd "$repo" && GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/existing-dest") > /dev/null 2>&1; then
+    echo 'error: accepted existing regular directory as destination' >&2
+    exit 1
+fi
+[[ -f "$scratch/existing-dest/sentinel" && ! -d "$scratch/existing-dest/staged" && ! -e "$scratch/existing-dest.anchor" ]]
 
 # Fail closed on release_id mismatch and per-asset id mismatch
 stage_remote
@@ -275,7 +306,7 @@ if (cd "$repo" && FIXTURE_BAD_ASSET_ID=1 GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/r
     exit 1
 fi
 
-# Fail closed when latest=false and releases/latest returns $tag, empty JSON, or non-404 error
+# Fail closed when latest=false and releases/latest returns $tag, empty JSON, or non-404 HTTP error (even with 404/Not Found substrings); pass on literal HTTP 404
 stage_remote
 FIXTURE_REC_LATEST=false write_prepub_record "$record"
 if (cd "$repo" && FIXTURE_LATEST_TAG=v1.2.3 GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-bad-lat") > /dev/null 2>&1; then
@@ -286,10 +317,16 @@ if (cd "$repo" && FIXTURE_LATEST_EMPTY=1 GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/r
     echo 'error: accepted latest=false when releases/latest returned empty JSON' >&2
     exit 1
 fi
-if (cd "$repo" && FIXTURE_LATEST_ERR='HTTP 500' GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-err-lat") > /dev/null 2>&1; then
-    echo 'error: accepted latest=false when releases/latest failed with non-404' >&2
+if (cd "$repo" && FIXTURE_LATEST_HTTP_STATUS='500 Internal Server Error' FIXTURE_LATEST_HTTP_BODY='{"message":"request_id=404abc"}' GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-err500-lat") > /dev/null 2>&1; then
+    echo 'error: accepted latest=false when releases/latest failed with HTTP 500 containing 404 substring' >&2
     exit 1
 fi
+if (cd "$repo" && FIXTURE_LATEST_HTTP_STATUS='502 Bad Gateway' FIXTURE_LATEST_HTTP_BODY='{"message":"upstream Not Found"}' GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-err502-lat") > /dev/null 2>&1; then
+    echo 'error: accepted latest=false when releases/latest failed with HTTP 502 containing Not Found substring' >&2
+    exit 1
+fi
+(cd "$repo" && FIXTURE_LATEST_HTTP_STATUS='404 Not Found' FIXTURE_LATEST_HTTP_BODY='{"message":"Not Found","status":"404"}' GONIMBUS_RELEASE_TAG=v1.2.3 ./scripts/release-stage-published.sh "$scratch/pub-404-lat") > /dev/null
+[[ -f "$scratch/pub-404-lat/SHA256SUMS" && -f "$scratch/pub-404-lat.anchor" ]]
 
 # Fail closed on published release body mismatch or attestation databaseId mismatch
 stage_remote

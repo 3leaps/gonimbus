@@ -87,12 +87,8 @@ scratch="$(mktemp -d)"
 chmod 700 "$scratch"
 staged="$scratch/staged"
 mkdir -p "$staged"
-staged_ok=0
 cleanup() {
     rm -rf "$scratch"
-    if [[ "$staged_ok" -ne 1 ]]; then
-        rm -rf "$dest" "$dest.anchor"
-    fi
 }
 trap cleanup EXIT
 
@@ -122,8 +118,8 @@ with os.fdopen(wfd, 'wb') as wfh:
     wfh.write(data)
 PY
 
-# Verify no symlink ancestors exist along $dest / $dest.anchor before clearing any prior staging output.
-python3 -I - "$dest" "$dest.anchor" << 'PY' || die 'unsafe published staging destination (symlink ancestor)'
+# Verify no symlink ancestors exist along $dest / $dest.anchor and neither target already exists.
+python3 -I - "$dest" "$dest.anchor" << 'PY' || die 'unsafe or existing published staging destination'
 import os, pathlib, stat, sys
 dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
 for raw in sys.argv[1:]:
@@ -144,12 +140,12 @@ for raw in sys.argv[1:]:
                 st = os.lstat(p.parts[-1], dir_fd=cur_fd)
                 if stat.S_ISLNK(st.st_mode):
                     raise SystemExit(f'symlink leaf in destination path: {raw}')
+                raise SystemExit(f'destination already exists: {raw}')
             except FileNotFoundError:
                 pass
     finally:
         os.close(cur_fd)
 PY
-rm -rf "$dest" "$dest.anchor"
 
 GONIMBUS_RELEASE_TAG="$tag" GONIMBUS_ANCHOR_OUT="$scratch/anchor" "$root/scripts/release-verify-published-tag.sh" > /dev/null ||
     fail_verify "published tag $tag failed verification"
@@ -238,19 +234,40 @@ if [[ "$intent_latest" == true ]]; then
         fail_verify "published release $tag is not marked latest as recorded"
 else
     latest_rc=0
-    release_gh api "repos/$repo/releases/latest" > "$scratch/latest.out" 2> "$scratch/latest.err" || latest_rc=$?
+    release_gh api -i "repos/$repo/releases/latest" > "$scratch/latest.out" 2> "$scratch/latest.err" || latest_rc=$?
     python3 -I - "$latest_rc" "$scratch/latest.out" "$scratch/latest.err" "$tag" << 'PY' || fail_verify "latest release verification failed for latest=false intent"
-import json, pathlib, sys
+import json, pathlib, re, sys
 rc = int(sys.argv[1])
 out_text = pathlib.Path(sys.argv[2]).read_text(encoding='utf-8', errors='replace')
-err_text = pathlib.Path(sys.argv[3]).read_text(encoding='utf-8', errors='replace')
 tag = sys.argv[4]
+
+status = None
+body = out_text
+m = re.match(r'^HTTP/[0-9.]+ ([0-9]{3})\b', out_text)
+if m:
+    status = int(m.group(1))
+    if '\r\n\r\n' in out_text:
+        body = out_text.split('\r\n\r\n', 1)[1]
+    elif '\n\n' in out_text:
+        body = out_text.split('\n\n', 1)[1]
+    else:
+        body = ''
+
 if rc != 0:
-    combined = out_text + '\n' + err_text
-    if '404' in combined or 'Not Found' in combined:
+    if status == 404:
         raise SystemExit(0)
-    raise SystemExit(f'unexpected error querying releases/latest (rc={rc})')
-data = json.loads(out_text)
+    if status is None:
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict) and str(parsed.get('status', '')) == '404':
+            raise SystemExit(0)
+    raise SystemExit(f'unexpected error querying releases/latest (rc={rc}, status={status})')
+
+if status is not None and status != 200:
+    raise SystemExit(f'unexpected HTTP status {status} from releases/latest')
+data = json.loads(body)
 if not isinstance(data, dict):
     raise SystemExit('malformed releases/latest response')
 latest_tag = data.get('tag_name')
@@ -408,7 +425,7 @@ done
     fail_verify 'manifest signature verification failed'
 
 python3 -I - "$staged" "$scratch/anchor" "$dest" << 'PY' || fail_verify 'could not install published staging directory and anchor exclusively'
-import errno, os, pathlib, sys
+import os, pathlib, sys
 
 staged_path, anchor_src, dest_raw = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
 if not dest_raw.is_absolute() or '..' in dest_raw.parts or len(dest_raw.parts) < 2:
@@ -432,52 +449,58 @@ try:
     dest_name = dest_raw.parts[-1]
     anchor_name = f'{dest_name}.anchor'
 
-    # Refuse if dest_name was concurrently recreated so rename can never nest inside an existing directory.
+    # Atomically create dest_name in pinned parent_fd (fails with FileExistsError if it already exists).
+    os.mkdir(dest_name, 0o755, dir_fd=parent_fd)
+    dest_fd = -1
+    created_files = []
+    anchor_created = False
     try:
-        os.lstat(dest_name, dir_fd=parent_fd)
-    except FileNotFoundError:
-        pass
-    else:
-        raise SystemExit(f'destination already exists: {dest_raw}')
+        dest_fd = os.open(dest_name, dir_flags, dir_fd=parent_fd)
+        for item in sorted(staged_path.iterdir()):
+            if not item.is_file() or item.is_symlink():
+                raise SystemExit(f'unexpected staged item: {item.name}')
+            data = item.read_bytes()
+            wfd = os.open(item.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o644, dir_fd=dest_fd)
+            created_files.append(item.name)
+            with os.fdopen(wfd, 'wb') as wfh:
+                wfh.write(data)
+                wfh.flush()
+                os.fsync(wfh.fileno())
 
-    try:
-        os.rename(str(staged_path), dest_name, dst_dir_fd=parent_fd)
-    except OSError as exc:
-        if exc.errno != errno.EXDEV:
-            raise
-        os.mkdir(dest_name, 0o755, dir_fd=parent_fd)
-        dst_fd = os.open(dest_name, dir_flags, dir_fd=parent_fd)
-        try:
-            for item in sorted(staged_path.iterdir()):
-                if not item.is_file() or item.is_symlink():
-                    raise SystemExit(f'unexpected staged item: {item.name}')
-                data = item.read_bytes()
-                wfd = os.open(item.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o644, dir_fd=dst_fd)
-                with os.fdopen(wfd, 'wb') as wfh:
-                    wfh.write(data)
-                    wfh.flush()
-                    os.fsync(wfh.fileno())
-            os.fsync(dst_fd)
-        finally:
-            os.close(dst_fd)
-
-    anchor_payload = anchor_src.read_bytes()
-    afd = os.open(anchor_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600, dir_fd=parent_fd)
-    try:
+        anchor_payload = anchor_src.read_bytes()
+        afd = os.open(anchor_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600, dir_fd=parent_fd)
+        anchor_created = True
         with os.fdopen(afd, 'wb') as afh:
             afh.write(anchor_payload)
             afh.flush()
             os.fsync(afh.fileno())
+
+        os.fsync(dest_fd)
+        os.fsync(parent_fd)
     except Exception:
+        if anchor_created:
+            try:
+                os.unlink(anchor_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        if dest_fd != -1:
+            for fname in created_files:
+                try:
+                    os.unlink(fname, dir_fd=dest_fd)
+                except OSError:
+                    pass
+            os.close(dest_fd)
+            dest_fd = -1
         try:
-            os.unlink(anchor_name, dir_fd=parent_fd)
+            os.rmdir(dest_name, dir_fd=parent_fd)
         except OSError:
             pass
         raise
-    os.fsync(parent_fd)
+    finally:
+        if dest_fd != -1:
+            os.close(dest_fd)
 finally:
     os.close(parent_fd)
 PY
-staged_ok=1
 echo "[ok] published release $tag staged and verified in $dest"
 echo "STATUS=COMPLETE"

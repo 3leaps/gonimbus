@@ -234,7 +234,7 @@ cd "$repo"
 
 fail() {
     : > "$scratch/calls"
-    rm -f "$scratch/local.prepublish.json"
+    rm -f "$scratch/local.prepublish.json" "$scratch/local.prepublish.lock"
     if "$@" > "$scratch/output" 2>&1; then
         echo 'error: expected promotion/recovery rejection' >&2
         exit 1
@@ -245,7 +245,7 @@ fail() {
     fi
 }
 
-rm -f "$scratch/local.prepublish.json"
+rm -f "$scratch/local.prepublish.json" "$scratch/local.prepublish.lock"
 : > "$scratch/calls"
 ./scripts/release-publish.sh v1.2.3 "$scratch/local" > /dev/null
 
@@ -258,7 +258,23 @@ if ./scripts/release-upload-provenance.sh --recovery v1.2.3 "$scratch/local" > /
     echo 'error: --recovery upload succeeded while pre-publication record existed' >&2
     exit 1
 fi
-rm -f "$scratch/local.prepublish.json"
+rm -f "$scratch/local.prepublish.json" "$scratch/local.prepublish.lock"
+
+# Negative control: custom --record path writes a lock marker beside $DIR.anchor,
+# blocking upload even when GONIMBUS_PREPUBLISH_RECORD is unset.
+: > "$scratch/calls"
+rc=0
+./scripts/release-publish.sh --stage-only --record "$scratch/custom-rec.json" v1.2.3 "$scratch/local" > /dev/null 2>&1 || rc=$?
+[[ "$rc" == 3 && -f "$scratch/custom-rec.json" && -f "$scratch/local.prepublish.lock" ]]
+if env -u GONIMBUS_PREPUBLISH_RECORD ./scripts/release-upload-provenance.sh v1.2.3 "$scratch/local" > /dev/null 2>&1; then
+    echo 'error: ordinary upload succeeded despite custom-record prepublish lock' >&2
+    exit 1
+fi
+if env -u GONIMBUS_PREPUBLISH_RECORD ./scripts/release-upload-provenance.sh --recovery v1.2.3 "$scratch/local" > /dev/null 2>&1; then
+    echo 'error: --recovery upload succeeded despite custom-record prepublish lock' >&2
+    exit 1
+fi
+rm -f "$scratch/custom-rec.json" "$scratch/local.prepublish.lock"
 
 for name in gonimbus-linux-amd64 SHA256SUMS SHA256SUMS.minisig; do
     printf poison > "$scratch/remote/$name"
@@ -274,7 +290,7 @@ rm "$scratch/remote/SHA512SUMS.minisig"
 printf poison > "$scratch/remote/SHA256SUMS.minisig"
 ./scripts/release-upload-provenance.sh --recovery v1.2.3 "$scratch/local" > /dev/null
 ./scripts/release-upload-provenance.sh v1.2.3 "$scratch/local" > /dev/null
-rm -f "$scratch/local.prepublish.json"
+rm -f "$scratch/local.prepublish.json" "$scratch/local.prepublish.lock"
 : > "$scratch/calls"
 ./scripts/release-publish.sh v1.2.3 "$scratch/local" > /dev/null
 
@@ -285,7 +301,7 @@ rm "$scratch/remote/extra"
 fail env PUBLIC=1 ./scripts/release-upload-provenance.sh v1.2.3 "$scratch/local"
 fail env PUBLIC=1 ./scripts/release-publish.sh v1.2.3 "$scratch/local"
 fail env MOVED=1 ./scripts/release-publish.sh v1.2.3 "$scratch/local"
-rm -f "$scratch/local.prepublish.json"
+rm -f "$scratch/local.prepublish.json" "$scratch/local.prepublish.lock"
 : > "$scratch/calls"
 if FIXTURE_IMMUTABLE=false ./scripts/release-publish.sh v1.2.3 "$scratch/local" > "$scratch/output" 2>&1; then
     echo 'error: expected post-promote immutability failure' >&2

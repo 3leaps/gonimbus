@@ -77,7 +77,7 @@ tagged_commit="$(git -C "$repo" rev-parse HEAD)"
 
 d="$scratch/dist"
 stage() {
-    rm -rf "$d" "$d.prepublish.json" "$scratch/draft" "$scratch/verify.count"
+    rm -rf "$d" "$d.prepublish.json" "$d.prepublish.lock" "$scratch/draft" "$scratch/verify.count"
     : > "$scratch/gh.log"
     mkdir -p "$d" "$scratch/draft"
     for f in linux-amd64 linux-arm64 windows-amd64.exe windows-arm64.exe darwin-arm64; do
@@ -146,6 +146,30 @@ PY
 "api -X"*)
     [[ "${FIXTURE_PATCH_FAIL:-0}" == 0 ]] || exit 1
     echo '{"id":42,"draft":false}'
+    ;;
+"api -i"*)
+    endpoint="$3"
+    case "$endpoint" in
+        *releases/latest)
+            if [[ -n "${FIXTURE_LATEST_HTTP_STATUS:-}" ]]; then
+                printf 'HTTP/2.0 %s\r\nContent-Type: application/json\r\n\r\n%s\n' \
+                    "$FIXTURE_LATEST_HTTP_STATUS" "${FIXTURE_LATEST_HTTP_BODY:-{}}"
+                [[ "${FIXTURE_LATEST_HTTP_STATUS}" == 200* ]] || exit 1
+                exit 0
+            fi
+            if [[ -n "${FIXTURE_LATEST_ERR:-}" ]]; then
+                echo "$FIXTURE_LATEST_ERR" >&2
+                exit 1
+            fi
+            if [[ "${FIXTURE_LATEST_EMPTY:-0}" == 1 ]]; then
+                printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{}\n'
+                exit 0
+            fi
+            printf 'HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n'
+            jq -n --arg t "${FIXTURE_LATEST_TAG:-v1.2.3}" '{tag_name: $t}'
+            ;;
+        *) exit 1 ;;
+    esac
     ;;
 "api repos/"*)
     endpoint="$2"
@@ -271,7 +295,7 @@ export PATH="$scratch/bin:$PATH" FIXTURE_LOG="$scratch/gh.log" FIXTURE_DRAFT="$s
 refuse() {
     local reason="$1"
     : > "$FIXTURE_LOG"
-    rm -f "$d.prepublish.json" "$scratch/verify.count"
+    rm -f "$d.prepublish.json" "$d.prepublish.lock" "$scratch/verify.count"
     if (cd "$repo" && ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1; then
         echo "error: expected rejection: $reason" >&2
         exit 1
@@ -514,7 +538,7 @@ stage
 rc=0
 (cd "$repo" && FIXTURE_LATEST_TAG=v1.2.2 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
 [[ "$rc" == 5 ]] || { echo "error: expected exit 5 on latest mismatch, got $rc" >&2; exit 1; }
-# --no-latest fails with exit 5 if releases/latest returns $tag, empty JSON, or non-404 error; passes on 404.
+# --no-latest fails with exit 5 if releases/latest returns $tag, empty JSON, or non-404 HTTP error (even with 404/Not Found substrings); passes on literal HTTP 404.
 stage
 rc=0
 (cd "$repo" && FIXTURE_LATEST_TAG=v1.2.3 ./scripts/release-publish.sh --no-latest v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
@@ -526,10 +550,14 @@ rc=0
 [[ "$rc" == 5 ]] || { echo "error: expected exit 5 when --no-latest and releases/latest returns empty object, got $rc" >&2; exit 1; }
 stage
 rc=0
-(cd "$repo" && FIXTURE_LATEST_ERR='HTTP 500 Internal Server Error' ./scripts/release-publish.sh --no-latest v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
-[[ "$rc" == 5 ]] || { echo "error: expected exit 5 when --no-latest and releases/latest returns 500, got $rc" >&2; exit 1; }
+(cd "$repo" && FIXTURE_LATEST_HTTP_STATUS='500 Internal Server Error' FIXTURE_LATEST_HTTP_BODY='{"message":"request_id=404abc"}' ./scripts/release-publish.sh --no-latest v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 when --no-latest and releases/latest returns HTTP 500 with 404 substring, got $rc" >&2; exit 1; }
 stage
-(cd "$repo" && FIXTURE_LATEST_ERR='gh: Not Found (HTTP 404)' ./scripts/release-publish.sh --no-latest v1.2.3 "$d") > /dev/null
+rc=0
+(cd "$repo" && FIXTURE_LATEST_HTTP_STATUS='502 Bad Gateway' FIXTURE_LATEST_HTTP_BODY='{"message":"upstream Not Found"}' ./scripts/release-publish.sh --no-latest v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 when --no-latest and releases/latest returns HTTP 502 with Not Found substring, got $rc" >&2; exit 1; }
+stage
+(cd "$repo" && FIXTURE_LATEST_HTTP_STATUS='404 Not Found' FIXTURE_LATEST_HTTP_BODY='{"message":"Not Found","status":"404"}' ./scripts/release-publish.sh --no-latest v1.2.3 "$d") > /dev/null
 # Post-publish body mismatch fails with exit 5.
 stage
 rc=0

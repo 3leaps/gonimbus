@@ -43,6 +43,10 @@ if [[ -e "${DIR}.prepublish.json" || -L "${DIR}.prepublish.json" ]]; then
     echo "❌ Refusing to mutate draft: pre-publication record already exists (${DIR}.prepublish.json)" >&2
     exit 1
 fi
+if [[ -e "${DIR}.prepublish.lock" || -L "${DIR}.prepublish.lock" ]]; then
+    echo "❌ Refusing to mutate draft: pre-publication lock already exists (${DIR}.prepublish.lock)" >&2
+    exit 1
+fi
 if [[ -n "${GONIMBUS_PREPUBLISH_RECORD:-}" && ( -e "${GONIMBUS_PREPUBLISH_RECORD}" || -L "${GONIMBUS_PREPUBLISH_RECORD}" ) ]]; then
     echo "❌ Refusing to mutate draft: pre-publication record already exists (${GONIMBUS_PREPUBLISH_RECORD})" >&2
     exit 1
