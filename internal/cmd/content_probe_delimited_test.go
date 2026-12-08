@@ -114,4 +114,52 @@ func TestRunContentProbeUntilResolvedDelimited(t *testing.T) {
 		require.Contains(t, got.extractErr.Error(), "UTF-16 input is not supported")
 		require.Equal(t, probe.TerminationParseError, got.audit.TerminationReason)
 	})
+
+	t.Run("extractor name containing eof does not misclassify bare CR syntax error at max_bytes", func(t *testing.T) {
+		badPrefix := []byte("col_a,col_b\n\"a\"\r,\"b")
+		badFull := append(append([]byte(nil), badPrefix...), []byte("rest\"\n")...)
+		prov := newRangeProbeProvider("bad_cr.csv", badFull)
+
+		// 1. With on_missing: quarantine, termination_reason must still be parse_error (not max_bytes_reached).
+		cfgQuarantine := &probe.Config{
+			ReadStrategy:     probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "20", ChunkBytes: "10"},
+			QuarantinePrefix: "_unresolved/",
+			Extract: []probe.ExtractorConfig{
+				{Name: "dateofbirth", Type: "delimited", Column: "col_b", Required: true, OnMissing: probe.OnMissingQuarantine},
+			},
+		}
+		require.NoError(t, cfgQuarantine.Validate())
+		pQuarantine, err := probe.New(*cfgQuarantine)
+		require.NoError(t, err)
+
+		gotQ, err := runContentProbeUntilResolved(context.Background(), prov, "bad_cr.csv", pQuarantine, cfgQuarantine, nil)
+		require.NoError(t, err)
+		require.Equal(t, probe.TerminationParseError, gotQ.audit.TerminationReason)
+
+		// 2. With on_missing: fail, extractErr is non-nil and termination_reason is parse_error.
+		cfgFail := &probe.Config{
+			ReadStrategy: probe.ReadStrategyConfig{Mode: probe.ReadStrategyUntilResolved, MaxBytes: "20", ChunkBytes: "10"},
+			Extract: []probe.ExtractorConfig{
+				{Name: "dateofbirth", Type: "delimited", Column: "col_b", Required: true, OnMissing: probe.OnMissingFail},
+			},
+		}
+		require.NoError(t, cfgFail.Validate())
+		pFail, err := probe.New(*cfgFail)
+		require.NoError(t, err)
+
+		gotF, err := runContentProbeUntilResolved(context.Background(), prov, "bad_cr.csv", pFail, cfgFail, nil)
+		require.NoError(t, err)
+		require.Error(t, gotF.extractErr)
+		require.Equal(t, probe.TerminationParseError, gotF.audit.TerminationReason)
+
+		// 3. Genuine mid-quote truncation with the same extractor name remains max_bytes_reached.
+		truncFull := []byte("col_a,col_b\n\"a\",\"long quoted field exceeding twenty bytes\"\n")
+		truncProv := newRangeProbeProvider("trunc_quote.csv", truncFull)
+		truncGot, err := runContentProbeUntilResolved(context.Background(), truncProv, "trunc_quote.csv", pQuarantine, cfgQuarantine, nil)
+		require.NoError(t, err)
+		require.Nil(t, truncGot.extractErr)
+		require.Equal(t, "quarantine", truncGot.routingClass)
+		require.Equal(t, "_unresolved", truncGot.vars["dateofbirth"])
+		require.Equal(t, probe.TerminationMaxBytesReached, truncGot.audit.TerminationReason)
+	})
 }

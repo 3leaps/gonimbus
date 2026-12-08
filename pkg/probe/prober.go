@@ -552,14 +552,29 @@ func (e *xmlXPathPriorityExtractor) Observe(data []byte, terminationReason strin
 	return extractorObservation{}, nil
 }
 
-func isIncompleteXMLError(err error) bool {
+// IsIncompleteParseError reports whether err represents a parser EOF or
+// truncation error rather than a definite syntax error. It unwraps any
+// ExtractError wrapper so extractor names containing substrings such as
+// "eof" cannot cause false positives.
+func IsIncompleteParseError(err error) bool {
 	if err == nil {
 		return false
+	}
+	var extractErr *ExtractError
+	for errors.As(err, &extractErr) && extractErr.Err != nil {
+		err = extractErr.Err
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "unexpected eof") ||
 		strings.Contains(msg, "unexpected end") ||
 		strings.Contains(msg, "eof")
+}
+
+func isIncompleteXMLError(err error) bool {
+	return IsIncompleteParseError(err)
 }
 
 func isNonEOFPriorityTermination(terminationReason string) bool {
