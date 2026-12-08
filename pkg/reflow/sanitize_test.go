@@ -145,6 +145,36 @@ func TestSanitizeDetailsSuppressesEscapedCredentialPayload(t *testing.T) {
 			payload: `token="prefix;FAKE-SECRET"`,
 			secret:  "FAKE-SECRET",
 		},
+		{
+			name:    "80 escaped backspaces before Bearer",
+			payload: `{"Authorization":"` + strings.Repeat(`\b`, 80) + `Bearer FAKE-SECRET"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "quoted json token",
+			payload: `{"token":"FAKE-SECRET"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "quoted json x-amz-security-token",
+			payload: `{"x-amz-security-token":"FAKE-SECRET"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "escaped json x-amz-security-token",
+			payload: `{\"x-amz-security-token\":\"FAKE-SECRET\"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "unicode-escaped unix credential cache path",
+			payload: `open /home/alice/\u002eaws/sso/cache/FAKE-CACHE.json: denied`,
+			secret:  "FAKE-CACHE",
+		},
+		{
+			name:    "unicode-escaped windows credential cache path",
+			payload: `open C:\\Users\\alice\\\u002eaws\\sso\\cache\\FAKE-WINCACHE.json: denied`,
+			secret:  "FAKE-WINCACHE",
+		},
 	}
 
 	for _, tc := range cases {

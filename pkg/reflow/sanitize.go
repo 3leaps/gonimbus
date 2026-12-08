@@ -106,10 +106,10 @@ func sanitizeDetailValue(key string, value any) any {
 		if uriDetailKeys[strings.ToLower(key)] {
 			return sanitizeSourceURI(v)
 		}
-		// Suppress the entire string when credential material is detected so
-		// escaped or partial regex replacements cannot leave secret suffixes
-		// behind.
-		if operationCauseContainsCredentialMaterial(v) {
+		// Suppress the entire string when credential material or a credential
+		// cache path is detected so escaped or partial regex replacements
+		// cannot leave secret suffixes behind.
+		if operationCauseContainsCredentialMaterial(v) || operationCauseContainsCredentialPath(v) {
 			return "redacted"
 		}
 		return v

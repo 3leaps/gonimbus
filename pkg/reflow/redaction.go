@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
 
 	"github.com/3leaps/gonimbus/pkg/opcheckpoint"
 	"github.com/3leaps/gonimbus/pkg/provider"
@@ -80,8 +81,8 @@ func FormatErrorMessage(prefix string, err error) string {
 var (
 	operationCauseURLPattern           = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	operationCauseBearerPattern        = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[^,\s;]+`)
-	operationCauseAuthBearerAnyPattern = regexp.MustCompile(`(?is)\bauthorization\b.{0,64}?\bbearer\s+\S+`)
-	operationCauseJSONOAuthPattern     = regexp.MustCompile(`(?i)\\*"(refresh_token|access_token|id_token|client_secret)\\*"\s*:\s*\\*"[^"\\]*(?:\\*")?`)
+	operationCauseAuthBearerAnyPattern = regexp.MustCompile(`(?i)\bauthorization\b[^\n]*?\bbearer\s+\S+`)
+	operationCauseJSONOAuthPattern     = regexp.MustCompile(`(?i)\\*"(refresh_token|access_token|id_token|client_secret|token|sessiontoken|authtoken|sig|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token)\\*"\s*:\s*\\*"[^"\\]*(?:\\*")?`)
 	operationCauseKeyValuePattern      = regexp.MustCompile(`(?i)\b(x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token|aws_secret_access_key|aws_session_token|access_token|refresh_token|sessiontoken|authtoken|client_secret|sig|token)\s*[:=]\s*[^,\s;&]+`)
 	// operationCauseLocalCredentialPathPattern matches local credential and
 	// token-cache file paths (for example an SSO token cache file), which
@@ -148,9 +149,14 @@ func operationCauseContainsCredentialMaterial(message string) bool {
 		return true
 	}
 	if normalized != message {
-		return operationCauseTextContainsCredentialMaterial(normalized)
+		return operationCauseTextContainsCredentialMaterial(normalized) || operationCauseContainsCredentialPath(normalized)
 	}
 	return false
+}
+
+func operationCauseContainsCredentialPath(message string) bool {
+	return operationCauseHomeCredentialPathPattern.MatchString(message) ||
+		operationCauseLocalCredentialPathPattern.MatchString(message)
 }
 
 func operationCauseTextContainsCredentialMaterial(message string) bool {
@@ -199,7 +205,13 @@ func normalizeForCredentialScan(s string) (string, bool) {
 			unresolved = true
 		}
 	}
-	return strings.Join(strings.Fields(cur), " "), unresolved
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, cur)
+	return strings.Join(strings.Fields(cleaned), " "), unresolved
 }
 
 func decodeJSONEscapePass(cur string) string {

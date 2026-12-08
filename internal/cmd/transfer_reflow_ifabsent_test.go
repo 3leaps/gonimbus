@@ -544,6 +544,36 @@ func TestCLIIfAbsentProbeErrorRedactsQuotedOAuthAndAuthHeaderPayloads(t *testing
 			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`token="prefix;FAKE-SEMI-TOKEN"`)},
 			secret: "FAKE-SEMI-TOKEN",
 		},
+		{
+			name:   "80 escaped backspaces before Bearer",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"Authorization":"` + strings.Repeat(`\b`, 80) + `Bearer FAKE-80BS-BEARER"}`)},
+			secret: "FAKE-80BS-BEARER",
+		},
+		{
+			name:   "quoted json token",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"token":"FAKE-JSON-TOKEN"}`)},
+			secret: "FAKE-JSON-TOKEN",
+		},
+		{
+			name:   "quoted json x-amz-security-token",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"x-amz-security-token":"FAKE-AMZ-SECTOK"}`)},
+			secret: "FAKE-AMZ-SECTOK",
+		},
+		{
+			name:   "escaped json x-amz-security-token",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{\"x-amz-security-token\":\"FAKE-ESC-AMZ-SECTOK\"}`)},
+			secret: "FAKE-ESC-AMZ-SECTOK",
+		},
+		{
+			name:   "unicode-escaped unix credential cache path",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`open /home/alice/\u002eaws/sso/cache/FAKE-UNIX-CACHE.json: denied`)},
+			secret: "FAKE-UNIX-CACHE",
+		},
+		{
+			name:   "unicode-escaped windows credential cache path",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`open C:\\Users\\alice\\\u002eaws\\sso\\cache\\FAKE-WIN-CACHE.json: denied`)},
+			secret: "FAKE-WIN-CACHE",
+		},
 	}
 
 	for _, tc := range cases {
