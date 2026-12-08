@@ -100,7 +100,7 @@ func detectReflowIfAbsentCapability(ctx context.Context, dst provider.Provider, 
 		ProbeError:  "",
 	}
 	if result.Err != nil {
-		capability.ProbeError = result.Err.Error()
+		capability.ProbeError = reflowpkg.SanitizeOperationCauseMessage(result.Err)
 		capability.ProbeErrorCode, capability.ProbeErrorReason = reflowpkg.ClassifyError(result.Err)
 	}
 	capability.FallbackActive = result.Status != preflight.IfAbsentProbeHonored

@@ -120,6 +120,12 @@ func TestIfAbsentProbeCauseCodeAllErrorClasses(t *testing.T) {
 			wantReason: "transient.network",
 		},
 		{
+			name:       "context canceled",
+			err:        &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: context.Canceled},
+			wantCode:   ErrCodeTimeout,
+			wantReason: "interrupted.canceled",
+		},
+		{
 			name:       "internal",
 			err:        &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New("unexpected failure")},
 			wantCode:   ErrCodeInternal,

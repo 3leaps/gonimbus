@@ -1,6 +1,7 @@
 package reflow
 
 import (
+	"context"
 	"errors"
 
 	"github.com/3leaps/gonimbus/pkg/provider"
@@ -119,6 +120,8 @@ func reflowErrCode(err error) string {
 		return ErrCodeProviderUnavailable
 	case transfer.IsTransientNetworkError(err):
 		return ErrCodeTransient
+	case errors.Is(err, context.Canceled):
+		return ErrCodeTimeout
 	default:
 		return ErrCodeInternal
 	}
@@ -134,6 +137,8 @@ func reflowReasonForErr(err error, code string) string {
 		return "replay_unverifiable"
 	case code == ErrCodeAccessDenied && provider.IsInvalidCredentials(err) && !provider.IsAccessDenied(err):
 		return "invalid_credentials"
+	case code == ErrCodeTimeout && errors.Is(err, context.Canceled):
+		return "interrupted.canceled"
 	default:
 		return reflowReasonForErrCode(code)
 	}

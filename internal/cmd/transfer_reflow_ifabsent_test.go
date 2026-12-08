@@ -155,6 +155,12 @@ func TestCLIIfAbsentProbeCauseCodeAllErrorClasses(t *testing.T) {
 			wantReason: "transient.network",
 		},
 		{
+			name:       "context canceled",
+			err:        &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: context.Canceled},
+			wantCode:   output.ErrCodeTimeout,
+			wantReason: "interrupted.canceled",
+		},
+		{
 			name:       "internal",
 			err:        &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New("unexpected failure")},
 			wantCode:   output.ErrCodeInternal,
@@ -313,9 +319,11 @@ func TestIfAbsentProbeCauseMatchesOperationErrorVocabulary(t *testing.T) {
 		{"credentials refresh failed", cliProbeProviderErr(provider.ErrCredentialsRefreshFailed)},
 		{"credentials refresh disabled", cliProbeProviderErr(provider.ErrCredentialsRefreshDisabled)},
 		{"access denied", cliProbeProviderErr(provider.ErrAccessDenied)},
+		{"invalid credentials", cliProbeProviderErr(provider.ErrInvalidCredentials)},
 		{"throttled", cliProbeProviderErr(provider.ErrThrottled)},
 		{"provider unavailable", cliProbeProviderErr(provider.ErrProviderUnavailable)},
 		{"transient network", &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: io.ErrUnexpectedEOF}},
+		{"context canceled", &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: context.Canceled}},
 		{"internal", &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New("unexpected failure")}},
 	}
 
@@ -341,6 +349,68 @@ func TestIfAbsentProbeCauseMatchesOperationErrorVocabulary(t *testing.T) {
 			summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
 			require.Equal(t, opCause.Code, summary.ProbeErrorCode, "summary probe_error_code must match operation.error.v1 cause.code")
 			require.Equal(t, opCause.Reason, summary.ProbeErrorReason, "summary probe_error_reason must match operation.error.v1 cause.reason")
+		})
+	}
+}
+
+func TestCLIIfAbsentProbeErrorRedactsSensitiveMaterial(t *testing.T) {
+	dest := &reflowDestSpec{Provider: string(provider.ProviderS3), Prefix: "landing/"}
+	collCfg := collisionConfig{Mode: reflowCollisionSkip}
+
+	cases := []struct {
+		name           string
+		err            error
+		forbiddenParts []string
+		wantCode       string
+		wantReason     string
+	}{
+		{
+			name: "bearer token and signed URL",
+			err: &provider.ProviderError{
+				Op:       "PutObjectConditional",
+				Provider: provider.ProviderS3,
+				Err: errors.Join(
+					provider.ErrAccessDenied,
+					errors.New("request failed: Authorization: Bearer SECRET-BEARER-TOKEN https://bucket.example.com/key?X-Amz-Signature=SIGSECRET123&X-Amz-Security-Token=TOKSECRET456"),
+				),
+			},
+			forbiddenParts: []string{"SECRET-BEARER-TOKEN", "SIGSECRET123", "TOKSECRET456"},
+			wantCode:       output.ErrCodeAccessDenied,
+			wantReason:     "access_denied",
+		},
+		{
+			name: "SSO refresh secrets and local cache path",
+			err: &provider.ProviderError{
+				Op:       "PutObjectConditional",
+				Provider: provider.ProviderS3,
+				Err: errors.Join(
+					provider.ErrCredentialsRefreshFailed,
+					errors.New("refresh_token=FAKE-REFRESH-SECRET access_token=FAKE-ACCESS-SECRET client_secret=FAKE-CLIENT-SECRET /home/someone/.aws/sso/cache/0123456789abcdef.json"),
+				),
+			},
+			forbiddenParts: []string{"FAKE-REFRESH-SECRET", "FAKE-ACCESS-SECRET", "FAKE-CLIENT-SECRET", "/home/someone", ".aws/sso/cache", "0123456789abcdef"},
+			wantCode:       output.ErrCodeCredentialsRefreshFailed,
+			wantReason:     "credentials_refresh_failed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := newCLIProbeTestProvider()
+			dst.putErr = tc.err
+
+			cap := detectReflowIfAbsentCapability(context.Background(), dst, dest, collCfg, false)
+			require.Equal(t, tc.wantCode, cap.ProbeErrorCode)
+			require.Equal(t, tc.wantReason, cap.ProbeErrorReason)
+
+			details, emitted := emitWarningDetails(t, collCfg, dest, cap)
+			require.True(t, emitted)
+			probeErr, ok := details["probe_error"].(string)
+			require.True(t, ok)
+			require.NotEmpty(t, probeErr)
+			for _, secret := range tc.forbiddenParts {
+				require.NotContains(t, probeErr, secret, "probe_error leaked %q: %s", secret, probeErr)
+			}
 		})
 	}
 }

@@ -583,7 +583,7 @@ func reflowOperationErrorCause(err error, classification opcheckpoint.Classifica
 		return nil
 	}
 	code := reflowErrCode(err)
-	reason := reflowReasonForErrCode(code)
+	reason := reflowReasonForErr(err, code)
 	if classification.Class == opcheckpoint.ErrorClassInterrupted && code == output.ErrCodeInternal {
 		code = output.ErrCodeTimeout
 		reason = "interrupted"
