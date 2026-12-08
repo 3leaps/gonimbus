@@ -80,7 +80,7 @@ func FormatErrorMessage(prefix string, err error) string {
 var (
 	operationCauseURLPattern           = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	operationCauseBearerPattern        = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[^,\s;]+`)
-	operationCauseAuthBearerAnyPattern = regexp.MustCompile(`(?i)authorization[^\n]*?bearer\s+[^,\s;\]"'}\\]+`)
+	operationCauseAuthBearerAnyPattern = regexp.MustCompile(`(?is)\bauthorization\b.{0,64}?\bbearer\s+\S+`)
 	operationCauseJSONOAuthPattern     = regexp.MustCompile(`(?i)\\*"(refresh_token|access_token|id_token|client_secret)\\*"\s*:\s*\\*"[^"\\]*(?:\\*")?`)
 	operationCauseKeyValuePattern      = regexp.MustCompile(`(?i)\b(x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token|aws_secret_access_key|aws_session_token|access_token|refresh_token|sessiontoken|authtoken|client_secret|sig|token)\s*[:=]\s*[^,\s;&]+`)
 	// operationCauseLocalCredentialPathPattern matches local credential and
@@ -106,6 +106,10 @@ var (
 		"aws_secret_access_key",
 		"aws_session_token",
 		"sharedaccesssignature",
+		"refresh_token",
+		"access_token",
+		"id_token",
+		"client_secret",
 	}
 )
 
@@ -136,6 +140,16 @@ func operationCauseRootMessage(err error) string {
 }
 
 func operationCauseContainsCredentialMaterial(message string) bool {
+	if operationCauseTextContainsCredentialMaterial(message) {
+		return true
+	}
+	if normalized := normalizeForCredentialScan(message); normalized != message {
+		return operationCauseTextContainsCredentialMaterial(normalized)
+	}
+	return false
+}
+
+func operationCauseTextContainsCredentialMaterial(message string) bool {
 	lower := strings.ToLower(message)
 	for _, needle := range operationCauseSensitiveNeedles {
 		if strings.Contains(lower, needle) {
@@ -157,6 +171,89 @@ func operationCauseContainsCredentialMaterial(message string) bool {
 		}
 	}
 	return false
+}
+
+// normalizeForCredentialScan decodes common JSON escape sequences (\uXXXX,
+// \", \\, \/, \n, \r, \t) across two passes (covering double-escaped JSON
+// payloads) so credential detection cannot be bypassed by escaping.
+func normalizeForCredentialScan(s string) string {
+	cur := s
+	for pass := 0; pass < 2; pass++ {
+		if !strings.ContainsRune(cur, '\\') {
+			break
+		}
+		var b strings.Builder
+		b.Grow(len(cur))
+		for i := 0; i < len(cur); {
+			if cur[i] == '\\' && i+1 < len(cur) {
+				switch cur[i+1] {
+				case '"':
+					b.WriteByte('"')
+					i += 2
+					continue
+				case '\\':
+					b.WriteByte('\\')
+					i += 2
+					continue
+				case '/':
+					b.WriteByte('/')
+					i += 2
+					continue
+				case 'n':
+					b.WriteByte('\n')
+					i += 2
+					continue
+				case 'r':
+					b.WriteByte('\r')
+					i += 2
+					continue
+				case 't':
+					b.WriteByte('\t')
+					i += 2
+					continue
+				case 'u':
+					if i+6 <= len(cur) {
+						if r, ok := decodeHex4(cur[i+2 : i+6]); ok {
+							b.WriteRune(r)
+							i += 6
+							continue
+						}
+					}
+				}
+			}
+			b.WriteByte(cur[i])
+			i++
+		}
+		next := b.String()
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return cur
+}
+
+func decodeHex4(s string) (rune, bool) {
+	if len(s) != 4 {
+		return 0, false
+	}
+	var r rune
+	for i := 0; i < 4; i++ {
+		c := s[i]
+		var nibble rune
+		switch {
+		case c >= '0' && c <= '9':
+			nibble = rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			nibble = rune(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			nibble = rune(c-'A') + 10
+		default:
+			return 0, false
+		}
+		r = (r << 4) | nibble
+	}
+	return r, true
 }
 
 func operationCauseURLContainsCredentialMaterial(raw string) bool {

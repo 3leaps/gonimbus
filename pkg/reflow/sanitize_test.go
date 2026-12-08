@@ -117,3 +117,14 @@ func TestSanitizeDetailsRedactsSensitiveFields(t *testing.T) {
 func TestSanitizeDetailsNil(t *testing.T) {
 	require.Nil(t, sanitizeDetails(nil))
 }
+
+func TestSanitizeDetailsSuppressesEscapedCredentialPayload(t *testing.T) {
+	in := map[string]any{
+		"probe_error": `{"client_secret":"prefix\\FAKE-SECRET"}`,
+	}
+	out := sanitizeDetails(in)
+	got, ok := out["probe_error"].(string)
+	require.True(t, ok)
+	require.NotContains(t, got, "FAKE-SECRET")
+	require.Equal(t, "redacted", got)
+}

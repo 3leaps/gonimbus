@@ -470,24 +470,34 @@ func TestCLIIfAbsentProbeErrorRedactsQuotedOAuthAndAuthHeaderPayloads(t *testing
 			secret: "FAKE-ESCAPED-SECRET",
 		},
 		{
-			name:   "over-2048-byte json refresh_token spanning truncation boundary",
-			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"pad":"` + strings.Repeat("a", 2015) + `","refresh_token":"FAKE-LONG-REFRESH-TOKEN"}`)},
-			secret: "FAKE-LONG-REFRESH",
+			name:   "escaped newline between refresh_token key and value",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`\"refresh_token\":\n \"FAKE-NL-REFRESH\"`)},
+			secret: "FAKE-NL-REFRESH",
 		},
 		{
-			name:   "over-2048-byte json access_token spanning truncation boundary",
-			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"pad":"` + strings.Repeat("a", 2015) + `","access_token":"FAKE-LONG-ACCESS-TOKEN"}`)},
-			secret: "FAKE-LONG-ACCESS",
+			name:   "escaped tab between access_token key and value",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`\"access_token\":\t\"FAKE-TAB-ACCESS\"`)},
+			secret: "FAKE-TAB-ACCESS",
 		},
 		{
-			name:   "over-2048-byte json id_token spanning truncation boundary",
-			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"pad":"` + strings.Repeat("a", 2018) + `","id_token":"FAKE-LONG-ID-TOKEN"}`)},
-			secret: "FAKE-LONG-ID",
+			name:   "escaped newline between id_token key and value",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`\"id_token\":\n \"FAKE-NL-ID\"`)},
+			secret: "FAKE-NL-ID",
 		},
 		{
-			name:   "over-2048-byte json client_secret spanning truncation boundary",
-			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"pad":"` + strings.Repeat("a", 2015) + `","client_secret":"FAKE-LONG-CLIENT-SECRET"}`)},
-			secret: "FAKE-LONG-CLIENT",
+			name:   "escaped tab between client_secret key and value",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`\"client_secret\":\t\"FAKE-TAB-CLIENT\"`)},
+			secret: "FAKE-TAB-CLIENT",
+		},
+		{
+			name:   "unicode-escaped refresh_token key",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"refresh\u005ftoken":"FAKE-UNICODE-REFRESH"}`)},
+			secret: "FAKE-UNICODE-REFRESH",
+		},
+		{
+			name:   "json authorization bearer with tab separator",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"Authorization":"Bearer\tFAKE-TAB-BEARER"}`)},
+			secret: "FAKE-TAB-BEARER",
 		},
 	}
 
@@ -503,6 +513,37 @@ func TestCLIIfAbsentProbeErrorRedactsQuotedOAuthAndAuthHeaderPayloads(t *testing
 			require.True(t, ok)
 			require.NotEmpty(t, probeErr)
 			require.NotContains(t, probeErr, tc.secret, "probe_error leaked %q: %s", tc.secret, probeErr)
+		})
+	}
+
+	for _, field := range []string{"refresh_token", "access_token", "id_token", "client_secret"} {
+		t.Run("over-2048-byte json "+field+" spanning truncation boundary", func(t *testing.T) {
+			const secret = "FAKE-LONG-SECRET-TOKEN-VALUE"
+			// Calibrate against the full ProviderError.Error() string (which
+			// prepends "s3 PutObjectConditional: ") so the secret begins before
+			// byte 2048 and its tail and closing quote sit after byte 2048.
+			overhead := len("s3 PutObjectConditional: ") + len(`{"pad":"`) + len(`","`) + len(field) + len(`":"`)
+			padLen := 2030 - overhead
+			err := &provider.ProviderError{
+				Op:       "PutObjectConditional",
+				Provider: provider.ProviderS3,
+				Err:      errors.New(`{"pad":"` + strings.Repeat("a", padLen) + `","` + field + `":"` + secret + `"}`),
+			}
+			full := err.Error()
+			idx := strings.Index(full, secret)
+			require.Greater(t, idx, 0)
+			require.Less(t, idx, 2048, "secret must start before byte 2048")
+			require.Greater(t, idx+len(secret), 2048, "secret and closing quote must span past byte 2048")
+
+			dst := newCLIProbeTestProvider()
+			dst.putErr = err
+			cap := detectReflowIfAbsentCapability(context.Background(), dst, dest, collCfg, false)
+			details, emitted := emitWarningDetails(t, collCfg, dest, cap)
+			require.True(t, emitted)
+			probeErr, ok := details["probe_error"].(string)
+			require.True(t, ok)
+			require.NotEmpty(t, probeErr)
+			require.NotContains(t, probeErr, "FAKE-LONG", "probe_error leaked secret fragment: %s", probeErr)
 		})
 	}
 }
