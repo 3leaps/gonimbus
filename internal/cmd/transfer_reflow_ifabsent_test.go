@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
@@ -457,6 +458,36 @@ func TestCLIIfAbsentProbeErrorRedactsQuotedOAuthAndAuthHeaderPayloads(t *testing
 			name:   "credential sentinel fixed message without regex reliance",
 			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.Join(provider.ErrCredentialsExpired, errors.New("raw opaque blob UNSTRUCTURED-SECRET-BLOB"))},
 			secret: "UNSTRUCTURED-SECRET-BLOB",
+		},
+		{
+			name:   "backslash-escaped json refresh_token",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{\"refresh_token\":\"FAKE-ESCAPED-REFRESH\"}`)},
+			secret: "FAKE-ESCAPED-REFRESH",
+		},
+		{
+			name:   "backslash-escaped json client_secret",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{\"client_secret\":\"FAKE-ESCAPED-SECRET\"}`)},
+			secret: "FAKE-ESCAPED-SECRET",
+		},
+		{
+			name:   "over-2048-byte json refresh_token spanning truncation boundary",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"pad":"` + strings.Repeat("a", 2015) + `","refresh_token":"FAKE-LONG-REFRESH-TOKEN"}`)},
+			secret: "FAKE-LONG-REFRESH",
+		},
+		{
+			name:   "over-2048-byte json access_token spanning truncation boundary",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"pad":"` + strings.Repeat("a", 2015) + `","access_token":"FAKE-LONG-ACCESS-TOKEN"}`)},
+			secret: "FAKE-LONG-ACCESS",
+		},
+		{
+			name:   "over-2048-byte json id_token spanning truncation boundary",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"pad":"` + strings.Repeat("a", 2018) + `","id_token":"FAKE-LONG-ID-TOKEN"}`)},
+			secret: "FAKE-LONG-ID",
+		},
+		{
+			name:   "over-2048-byte json client_secret spanning truncation boundary",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"pad":"` + strings.Repeat("a", 2015) + `","client_secret":"FAKE-LONG-CLIENT-SECRET"}`)},
+			secret: "FAKE-LONG-CLIENT",
 		},
 	}
 

@@ -35,7 +35,7 @@ func SanitizeOperationCauseMessage(err error) string {
 	if msg := credentialSentinelMessage(err); msg != "" {
 		return msg
 	}
-	raw := compactOperationErrorMessage(err.Error())
+	raw := strings.Join(strings.Fields(strings.TrimSpace(err.Error())), " ")
 	if raw == "" {
 		return ""
 	}
@@ -80,8 +80,8 @@ func FormatErrorMessage(prefix string, err error) string {
 var (
 	operationCauseURLPattern           = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	operationCauseBearerPattern        = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[^,\s;]+`)
-	operationCauseAuthBearerAnyPattern = regexp.MustCompile(`(?i)authorization[^\n]*?bearer\s+[^,\s;\]"'}]+`)
-	operationCauseJSONOAuthPattern     = regexp.MustCompile(`(?i)"(refresh_token|access_token|id_token|client_secret)"\s*:\s*"[^"]+"`)
+	operationCauseAuthBearerAnyPattern = regexp.MustCompile(`(?i)authorization[^\n]*?bearer\s+[^,\s;\]"'}\\]+`)
+	operationCauseJSONOAuthPattern     = regexp.MustCompile(`(?i)\\*"(refresh_token|access_token|id_token|client_secret)\\*"\s*:\s*\\*"[^"\\]*(?:\\*")?`)
 	operationCauseKeyValuePattern      = regexp.MustCompile(`(?i)\b(x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token|aws_secret_access_key|aws_session_token|access_token|refresh_token|sessiontoken|authtoken|client_secret|sig|token)\s*[:=]\s*[^,\s;&]+`)
 	// operationCauseLocalCredentialPathPattern matches local credential and
 	// token-cache file paths (for example an SSO token cache file), which
