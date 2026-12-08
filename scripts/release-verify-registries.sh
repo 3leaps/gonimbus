@@ -76,7 +76,7 @@ object="$(awk -F= '$1=="object" {print $2}' "$anchor")"
 if [[ -n "${GONIMBUS_SKIP_STAGE_CHECKS:-}" ]]; then
     die 'GONIMBUS_SKIP_STAGE_CHECKS is not permitted'
 fi
-binary="${GONIMBUS_BINARY_NAME:-gonimbus}"
+binary="gonimbus"
 GONIMBUS_RELEASE_TAG="$tag" GONIMBUS_EXPECTED_TAG_OBJECT="$object" GONIMBUS_EXPECTED_COMMIT="$commit" \
     "$root/scripts/release-verify-published-tag.sh" > /dev/null ||
     die 'published tag no longer matches the verified anchor'

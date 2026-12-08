@@ -27,7 +27,7 @@ The text and NDJSON anchors in [`keys/`](../../keys/) use Decernor's
 `openpgp-fingerprint-v1` primary and `minisign-public-blob-sha256-v1` schemes.
 The minisign fingerprint covers the decoded public blob, not its comment or
 whole file. Verify exported public material against both anchors with Decernor
-0.1.8 or newer:
+0.1.9 or newer:
 
 ```bash
 decernor fingerprint verify \
@@ -38,8 +38,17 @@ decernor fingerprint verify \
 ```
 
 Then use the approved minisign public key to verify both manifests and check
-every listed digest. Require the complete expected asset set; do not use
-`--ignore-missing` for a full release verification.
+every listed digest. Require the complete expected asset set declared in
+[`config/release/release-assets.json`](../../config/release/release-assets.json);
+do not use `--ignore-missing` for a full release verification. See
+[`decisions/PDR-0008-PDR-0010-release-conformance.md`](decisions/PDR-0008-PDR-0010-release-conformance.md)
+for the full publication profile, verification commands, and conformance record.
+
+### Retired keys
+
+| File                                                                 | Algorithm          | Key ID             | Coverage                                     | Notes                                                                                                      |
+| -------------------------------------------------------------------- | ------------------ | ------------------ | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| [`gonimbus-minisign-retired-1.pub`](gonimbus-minisign-retired-1.pub) | Minisign (Ed25519) | `DE44B5D37442A1C0` | `v0.2.0`–`v0.4.2` (last signed tag `v0.4.2`) | Previous minisign pin for historical verification; excluded from `keys/expected-fingerprints.{txt,ndjson}` |
 
 Tag verification (`scripts/verify-pinned-tag.sh`) uses an isolated keyring and
 requires the exact signing subkey and the committed tagger identity. GitHub

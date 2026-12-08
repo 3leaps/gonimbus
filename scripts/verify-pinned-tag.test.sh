@@ -2,6 +2,7 @@
 # Synthetic, short-lived signing fixture; all generated material stays outside git.
 # Trust material is committed: verification reads it from the tagged commit.
 set -euo pipefail
+unset GONIMBUS_PGP_KEY_ID GONIMBUS_RELEASE_ANCHOR_FILE
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 bin="${GONIMBUS_DECERNOR_BIN:-$(command -v decernor || true)}"
 [[ -n "$bin" && -x "$bin" && "$bin" == /* && ! -L "$bin" ]] || {

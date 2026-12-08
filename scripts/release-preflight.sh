@@ -2,7 +2,7 @@
 # Pre-tag gate: every check that would otherwise fail only after the signed tag
 # is pushed. Read-only; run from the exact main commit that will be tagged.
 #
-# Usage: release-preflight.sh   (GONIMBUS_RELEASE_TAG, else v<VERSION>)
+# Usage: GONIMBUS_RELEASE_TAG=vX.Y.Z release-preflight.sh
 set -euo pipefail
 for _git_var in $(compgen -e); do
     case "$_git_var" in
@@ -20,7 +20,9 @@ ok() { echo "[ok] $*"; }
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$root"
 version="$(tr -d ' \t\r\n' < VERSION)"
-tag="${GONIMBUS_RELEASE_TAG:-v$version}"
+tag="${GONIMBUS_RELEASE_TAG:-}"
+[[ -n "$tag" ]] || die "GONIMBUS_RELEASE_TAG is required (no default from VERSION)"
+[[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || die "GONIMBUS_RELEASE_TAG must be canonical vX.Y.Z"
 [[ "$tag" == "v$version" ]] || die "release tag $tag does not match VERSION $version"
 
 [[ -z "$(git status --porcelain)" ]] || die 'working tree is not clean'

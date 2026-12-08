@@ -23,55 +23,46 @@ if [[ ! -d "${DIR}" ]]; then
     exit 1
 fi
 
-shopt -s nullglob
-
-binaries=("${DIR}/gonimbus-"*)
-filtered_binaries=()
-for b in ${binaries[@]+"${binaries[@]}"}; do
-    case "$b" in
-        *.minisig | *.asc | *.sig) ;;
-        *)
-            if [[ "$(basename "$b")" == "gonimbus-minisign.pub" ]]; then
-                continue
-            fi
-            filtered_binaries+=("$b")
-            ;;
-    esac
-done
-
-provenance=(
-    "${DIR}/SHA256SUMS"
-    "${DIR}/SHA256SUMS.minisig"
-    "${DIR}/SHA256SUMS.asc"
-    "${DIR}/SHA512SUMS"
-    "${DIR}/SHA512SUMS.minisig"
-    "${DIR}/SHA512SUMS.asc"
-    "${DIR}/gonimbus-minisign.pub"
-    "${DIR}/gonimbus-release-signing-key.asc"
-    "${DIR}/expected-fingerprints.txt"
-    "${DIR}/expected-fingerprints.ndjson"
-    "${DIR}/release-notes-${TAG}.md"
-)
-
-final_assets=()
-for f in ${filtered_binaries[@]+"${filtered_binaries[@]}"} ${provenance[@]+"${provenance[@]}"}; do
-    if [[ -f "$f" ]]; then
-        final_assets+=("$f")
-    fi
-done
-
-if [[ ${#final_assets[@]} -eq 0 ]]; then
-    echo "❌ No release assets found in ${DIR}" >&2
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+REPO="3leaps/gonimbus"
+anchor="${DIR}.anchor"
+if [[ ! -f "$anchor" || -L "$anchor" ]]; then
+    echo "❌ Missing ${anchor} (stage packages with make release-download first)" >&2
+    exit 1
+fi
+if [[ "$(awk -F= '$1=="tag" {print $2}' "$anchor")" != "${TAG}" ]]; then
+    echo "❌ Staged anchor ${anchor} is for a different tag" >&2
+    exit 1
+fi
+anchor_commit="$(awk -F= '$1=="commit" {print $2}' "$anchor")"
+if [[ ! "$anchor_commit" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "❌ Malformed commit in ${anchor}" >&2
     exit 1
 fi
 
-is_draft="$(release_gh release view "${TAG}" --json isDraft --jq .isDraft)"
+final_assets=()
+while IFS= read -r _name; do
+    [[ -z "$_name" ]] && continue
+    if [[ ! -f "${DIR}/${_name}" || -L "${DIR}/${_name}" ]]; then
+        echo "❌ Missing declared release asset: ${DIR}/${_name}" >&2
+        exit 1
+    fi
+    final_assets+=("${DIR}/${_name}")
+done < <(python3 -I -B "$root/scripts/release-assets.py" --repo-root "$root" list --commit "$anchor_commit" --tag "$TAG" --group all)
+unset _name
+
+if [[ ${#final_assets[@]} -eq 0 ]]; then
+    echo "❌ No release assets declared for ${TAG}" >&2
+    exit 1
+fi
+
+is_draft="$(release_gh release view "${TAG}" --repo "${REPO}" --json isDraft --jq .isDraft)"
 if [[ "${is_draft}" != "true" ]]; then
     echo "❌ Refusing to upload: release ${TAG} is not a draft (isDraft=${is_draft})" >&2
     exit 1
 fi
 
 echo "→ Uploading ${#final_assets[@]} assets to ${TAG} (clobber enabled)"
-release_gh release upload "${TAG}" ${final_assets[@]+"${final_assets[@]}"} --clobber
+release_gh release upload "${TAG}" --repo "${REPO}" ${final_assets[@]+"${final_assets[@]}"} --clobber
 
 echo "✅ Upload complete"

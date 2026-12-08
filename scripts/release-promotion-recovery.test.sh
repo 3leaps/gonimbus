@@ -14,16 +14,17 @@ cleanup() {
 trap cleanup EXIT
 
 repo="$scratch/repo"
-mkdir -p "$repo/scripts" "$repo/keys" "$repo/docs/security" "$repo/docs/releases" "$scratch/bin" "$scratch/gpg" "$scratch/local" "$scratch/remote"
+mkdir -p "$repo/scripts" "$repo/keys" "$repo/docs/security" "$repo/docs/releases" "$repo/config/release" "$scratch/bin" "$scratch/gpg" "$scratch/local" "$scratch/remote"
 chmod 700 "$scratch/gpg"
-cp "$root/scripts/"{release-publish.sh,release-upload-provenance.sh,release-decernor.sh,release-gh.sh} "$repo/scripts/"
+cp "$root/scripts/"{release-publish.sh,release-upload-provenance.sh,release-decernor.sh,release-gh.sh,release-assets.py} "$repo/scripts/"
+cp "$root/config/release/release-assets.json" "$repo/config/release/"
 
 cat > "$scratch/bin/decernor" << 'EOF'
 #!/usr/bin/env bash
 case "${1:-} ${2:-}" in
-  'version ' | 'version') echo 'decernor 0.1.8' ;;
+  'version ' | 'version') echo 'decernor 0.1.9' ;;
   'version -e')
-    printf 'Version:         0.1.8\nCommit:          fake\nBuild Date:      fake\nGo Version:      fake\nGofulmen:        fake\nCrucible:        fake\n'
+    printf 'Version:         0.1.9\nCommit:          fake\nBuild Date:      fake\nGo Version:      fake\nGofulmen:        fake\nCrucible:        fake\n'
     ;;
   'fingerprint verify') exit 0 ;;
   *) exit 0 ;;
@@ -119,8 +120,47 @@ PY
 "release edit")
     echo edited
     ;;
+"api -X"*)
+    echo patched
+    ;;
 "api repos/"*)
-    jq -n --argjson d false --argjson i "${FIXTURE_IMMUTABLE:-true}" '{draft: $d, immutable: $i}'
+    endpoint="$2"
+    case "$endpoint" in
+        *releases\?per_page=100)
+            python3 - "$FIXTURE_REMOTE" "$FIXTURE_COMMIT" << 'PY'
+import json, os, pathlib, sys
+print(json.dumps([{
+    "id": 42,
+    "tag_name": "v1.2.3",
+    "target_commitish": sys.argv[2],
+    "draft": os.environ.get("PUBLIC", "0") != "1",
+    "prerelease": False,
+    "body": "# notes\n",
+    "assets": [{"name": p.name} for p in sorted(pathlib.Path(sys.argv[1]).iterdir())],
+}]))
+PY
+            ;;
+        *releases/42)
+            python3 - "$FIXTURE_REMOTE" "$FIXTURE_COMMIT" << 'PY'
+import json, os, pathlib, sys
+print(json.dumps({
+    "id": 42,
+    "tag_name": "v1.2.3",
+    "target_commitish": sys.argv[2],
+    "draft": os.environ.get("PUBLIC", "0") != "1",
+    "prerelease": False,
+    "body": "# notes\n",
+    "assets": [{"name": p.name} for p in sorted(pathlib.Path(sys.argv[1]).iterdir())],
+}))
+PY
+            ;;
+        *releases/latest)
+            jq -n '{tag_name: "v1.2.3"}'
+            ;;
+        *)
+            jq -n --argjson d false --argjson i "${FIXTURE_IMMUTABLE:-true}" --argjson p false '{tag_name: "v1.2.3", draft: $d, immutable: $i, prerelease: $p}'
+            ;;
+    esac
     ;;
 *)
     exit 1
@@ -128,21 +168,23 @@ PY
 esac
 SH
 chmod +x "$scratch/bin/gh"
-export PATH="$scratch/bin:$PATH" FIXTURE_REMOTE="$scratch/remote" FIXTURE_CALLS="$scratch/calls"
+export PATH="$scratch/bin:$PATH" FIXTURE_REMOTE="$scratch/remote" FIXTURE_CALLS="$scratch/calls" FIXTURE_COMMIT="$commit"
 cd "$repo"
 
 fail() {
     : > "$scratch/calls"
+    rm -f "$scratch/local.prepublish.json"
     if "$@" > "$scratch/output" 2>&1; then
         echo 'error: expected promotion/recovery rejection' >&2
         exit 1
     fi
-    if grep -q -- '--draft=false' "$scratch/calls"; then
+    if grep -q -- 'api -X PATCH' "$scratch/calls"; then
         echo 'error: held bytes were promoted' >&2
         exit 1
     fi
 }
 
+rm -f "$scratch/local.prepublish.json"
 ./scripts/release-publish.sh v1.2.3 "$scratch/local" > /dev/null
 
 for name in gonimbus-linux-amd64 SHA256SUMS SHA256SUMS.minisig; do
@@ -158,6 +200,7 @@ rm "$scratch/remote/SHA512SUMS.minisig"
 printf poison > "$scratch/remote/SHA256SUMS.minisig"
 ./scripts/release-upload-provenance.sh v1.2.3 "$scratch/local" > /dev/null
 ./scripts/release-upload-provenance.sh v1.2.3 "$scratch/local" > /dev/null
+rm -f "$scratch/local.prepublish.json"
 ./scripts/release-publish.sh v1.2.3 "$scratch/local" > /dev/null
 
 printf extra > "$scratch/remote/extra"
@@ -167,11 +210,12 @@ rm "$scratch/remote/extra"
 fail env PUBLIC=1 ./scripts/release-upload-provenance.sh v1.2.3 "$scratch/local"
 fail env PUBLIC=1 ./scripts/release-publish.sh v1.2.3 "$scratch/local"
 fail env MOVED=1 ./scripts/release-publish.sh v1.2.3 "$scratch/local"
+rm -f "$scratch/local.prepublish.json"
 if FIXTURE_IMMUTABLE=false ./scripts/release-publish.sh v1.2.3 "$scratch/local" > "$scratch/output" 2>&1; then
     echo 'error: expected post-promote immutability failure' >&2
     exit 1
 fi
-grep -q 'is not immutable on GitHub' "$scratch/output" || {
+grep -q 'STATUS=PUBLISHED_VERIFICATION_FAILED' "$scratch/output" || {
     cat "$scratch/output" >&2
     exit 1
 }

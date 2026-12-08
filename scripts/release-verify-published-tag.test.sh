@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Synthetic controls for the published-tag gate; all keys and remotes are temporary.
 set -euo pipefail
+unset GONIMBUS_PGP_KEY_ID GONIMBUS_RELEASE_ANCHOR_FILE
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 bin="${GONIMBUS_DECERNOR_BIN:-$(command -v decernor || true)}"
 [[ -n "$bin" && -x "$bin" && "$bin" == /* ]] || {

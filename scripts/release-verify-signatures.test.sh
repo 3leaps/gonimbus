@@ -175,26 +175,39 @@ refuse 'minisign key without a comment line' "$d" 'staged minisign key is malfor
 stage "$d" "$scratch/gpg-good" "$scratch/minisign.key" "$primary!"
 refuse 'PGP signed by the primary, not the pinned subkey' "$d" 'is not a good signature by the pinned subkey'
 
-# The Make target fails closed and resolves paths the same way, relative or absolute.
+# The Make target fails closed, requires GONIMBUS_RELEASE_TAG (PDR-0008 B1),
+# and resolves paths the same way, relative or absolute.
 mk="$scratch/mk"
-mkdir -p "$mk/scripts" "$mk/keys"
+mkdir -p "$mk/scripts" "$mk/keys" "$mk/docs/security"
 cp "$repo/scripts/release-verify-signatures.sh" "$repo/scripts/release-decernor.sh" "$mk/scripts/"
 cp "$repo/keys/expected-fingerprints.txt" "$repo/keys/expected-fingerprints.ndjson" "$mk/keys/"
-sed -n '/^release-verify-signatures:/,/^$/p' "$root/Makefile" > "$mk/Makefile"
-printf 'DIST_RELEASE ?= dist/release\n' >> "$mk/Makefile"
 stage "$mk/dist/release"
-make --no-print-directory -C "$mk" release-verify-signatures > /dev/null
-make --no-print-directory -C "$mk" release-verify-signatures DIST_RELEASE="$mk/dist/release" > /dev/null
+cp "$mk/dist/release/gonimbus-release-signing-key.asc" "$mk/docs/security/release-signing-keys.asc"
+cp "$mk/dist/release/gonimbus-minisign.pub" "$mk/docs/security/gonimbus-minisign.pub"
+git -C "$mk" init -q -b main
+git -C "$mk" config commit.gpgsign false
+git -C "$mk" -c user.name=Fixture -c user.email=fixture@example.invalid add keys docs/security
+git -C "$mk" -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm fixture
+git -C "$mk" tag v1.2.3
+sed -n '/^release-guard-tag-name:/,/^$/p' "$root/Makefile" > "$mk/Makefile"
+sed -n '/^release-verify-signatures:/,/^$/p' "$root/Makefile" >> "$mk/Makefile"
+printf 'DIST_RELEASE ?= dist/release\n' >> "$mk/Makefile"
+if env -u GONIMBUS_RELEASE_TAG make --no-print-directory -C "$mk" release-verify-signatures > /dev/null 2>&1; then
+    echo 'error: make release-verify-signatures accepted unset GONIMBUS_RELEASE_TAG' >&2
+    exit 1
+fi
+make --no-print-directory -C "$mk" release-verify-signatures GONIMBUS_RELEASE_TAG=v1.2.3 > /dev/null
+make --no-print-directory -C "$mk" release-verify-signatures GONIMBUS_RELEASE_TAG=v1.2.3 DIST_RELEASE="$mk/dist/release" > /dev/null
 rm "$mk/dist/release/SHA512SUMS.asc"
 for target_dir in dist/release "$mk/dist/release"; do
-    if make --no-print-directory -C "$mk" release-verify-signatures DIST_RELEASE="$target_dir" > /dev/null 2>&1; then
+    if make --no-print-directory -C "$mk" release-verify-signatures GONIMBUS_RELEASE_TAG=v1.2.3 DIST_RELEASE="$target_dir" > /dev/null 2>&1; then
         echo "error: make target accepted a missing PGP signature (DIST_RELEASE=$target_dir)" >&2
         exit 1
     fi
 done
 stage "$mk/dist/release"
 head -c 40 "$mk/dist/release/SHA256SUMS.minisig" > "$scratch/cut" && mv "$scratch/cut" "$mk/dist/release/SHA256SUMS.minisig"
-if make --no-print-directory -C "$mk" release-verify-signatures > /dev/null 2>&1; then
+if make --no-print-directory -C "$mk" release-verify-signatures GONIMBUS_RELEASE_TAG=v1.2.3 > /dev/null 2>&1; then
     echo 'error: make target accepted a damaged minisign signature' >&2
     exit 1
 fi

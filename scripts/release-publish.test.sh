@@ -18,15 +18,16 @@ for tool in minisign gpg jq git; do
     }
 done
 repo="$scratch/repo"
-mkdir -p "$repo/scripts" "$repo/keys" "$repo/docs/security" "$scratch/bin" "$scratch/gpg"
+mkdir -p "$repo/scripts" "$repo/keys" "$repo/docs/security" "$repo/config/release" "$scratch/bin" "$scratch/gpg"
 chmod 700 "$scratch/gpg"
-cp "$root/scripts/release-publish.sh" "$root/scripts/release-decernor.sh" "$root/scripts/release-gh.sh" "$repo/scripts/"
+cp "$root/scripts/release-publish.sh" "$root/scripts/release-decernor.sh" "$root/scripts/release-gh.sh" "$root/scripts/release-assets.py" "$repo/scripts/"
+cp "$root/config/release/release-assets.json" "$repo/config/release/"
 cat > "$scratch/bin/decernor" << 'EOF'
 #!/usr/bin/env bash
 case "${1:-} ${2:-}" in
-  'version ' | 'version') echo 'decernor 0.1.8' ;;
+  'version ' | 'version') echo 'decernor 0.1.9' ;;
   'version -e')
-    printf 'Version:         0.1.8\nCommit:          fake\nBuild Date:      fake\nGo Version:      fake\nGofulmen:        fake\nCrucible:        fake\n'
+    printf 'Version:         0.1.9\nCommit:          fake\nBuild Date:      fake\nGo Version:      fake\nGofulmen:        fake\nCrucible:        fake\n'
     ;;
   'fingerprint verify') exit 0 ;;
   *) exit 0 ;;
@@ -36,6 +37,15 @@ chmod +x "$scratch/bin/decernor"
 export GONIMBUS_DECERNOR_BIN="$scratch/bin/decernor"
 cat > "$repo/scripts/release-verify-published-tag.sh" << 'SH'
 #!/usr/bin/env bash
+count_file="${FIXTURE_VERIFY_COUNT:-/dev/null}"
+if [[ "$count_file" != /dev/null ]]; then
+    n="$(($(cat "$count_file" 2> /dev/null || echo 0) + 1))"
+    printf '%s\n' "$n" > "$count_file"
+    if [[ "${FIXTURE_TAG_REPLACED_ON_CALL:-0}" == "$n" ]]; then
+        echo 'error: tag replaced immediately before promote' >&2
+        exit 1
+    fi
+fi
 [[ "${FIXTURE_TAG_REPLACED:-0}" == 0 ]] || { echo 'error: tag replaced' >&2; exit 1; }
 SH
 chmod +x "$repo/scripts/release-verify-published-tag.sh"
@@ -60,13 +70,15 @@ git -C "$repo" init -q -b main
 git -C "$repo" config commit.gpgsign false
 git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid add docs/releases/v1.2.3.md \
     keys/expected-fingerprints.txt keys/expected-fingerprints.ndjson \
-    docs/security/release-signing-keys.asc docs/security/gonimbus-minisign.pub
+    docs/security/release-signing-keys.asc docs/security/gonimbus-minisign.pub \
+    config/release/release-assets.json
 git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false commit -qm fixture
 tagged_commit="$(git -C "$repo" rev-parse HEAD)"
 
 d="$scratch/dist"
 stage() {
-    rm -rf "$d" "$scratch/draft"
+    rm -rf "$d" "$d.prepublish.json" "$scratch/draft" "$scratch/verify.count"
+    : > "$scratch/gh.log"
     mkdir -p "$d" "$scratch/draft"
     for f in linux-amd64 linux-arm64 windows-amd64.exe windows-arm64.exe darwin-arm64; do
         printf 'pkg %s\n' "$f" > "$d/gonimbus-$f"
@@ -91,10 +103,6 @@ cat > "$scratch/bin/gh" << 'SH'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$FIXTURE_LOG"
 case "$1 $2" in
-"release view")
-    names="$(cd "$FIXTURE_DRAFT" && ls -1 | jq -R . | jq -s 'map({name: .})')"
-    jq -n --argjson a "$names" --argjson d "${FIXTURE_IS_DRAFT:-true}" '{isDraft: $d, assets: $a}'
-    ;;
 "release download")
     dir=""
     while [[ $# -gt 0 ]]; do
@@ -103,19 +111,48 @@ case "$1 $2" in
     done
     cp "$FIXTURE_DRAFT"/* "$dir/"
     ;;
-"release edit") ;;
+"api -X"*)
+    [[ "${FIXTURE_PATCH_FAIL:-0}" == 0 ]] || exit 1
+    echo '{"id":42,"draft":false}'
+    ;;
 "api repos/"*)
-    jq -n --argjson d "${FIXTURE_POST_DRAFT:-false}" --argjson i "${FIXTURE_IMMUTABLE:-true}" '{draft: $d, immutable: $i}'
+    endpoint="$2"
+    case "$endpoint" in
+        *releases\?per_page=100)
+            names="$(cd "$FIXTURE_DRAFT" && ls -1 | jq -R . | jq -s 'map({name: .})')"
+            jq -n --argjson a "$names" --argjson d "${FIXTURE_IS_DRAFT:-true}" \
+                --arg target "${FIXTURE_TARGET_COMMIT:-$FIXTURE_COMMIT}" \
+                --arg body "${FIXTURE_DRAFT_BODY:-# notes}" \
+                '[{id: 42, tag_name: "v1.2.3", target_commitish: $target, draft: $d, prerelease: false, body: ($body + "\n"), assets: $a}]'
+            ;;
+        *releases/42)
+            if [[ "${FIXTURE_REREAD_FAIL:-0}" == 1 ]] && grep -q '^api -X PATCH' "$FIXTURE_LOG"; then
+                exit 1
+            fi
+            names="$(cd "$FIXTURE_DRAFT" && ls -1 | jq -R . | jq -s 'map({name: .})')"
+            jq -n --argjson a "$names" --argjson d "${FIXTURE_REREAD_DRAFT:-${FIXTURE_IS_DRAFT:-true}}" \
+                '{id: 42, tag_name: "v1.2.3", draft: $d, prerelease: false, assets: $a}'
+            ;;
+        *releases/latest)
+            jq -n --arg t "${FIXTURE_LATEST_TAG:-v1.2.3}" '{tag_name: $t}'
+            ;;
+        *)
+            jq -n --argjson d "${FIXTURE_POST_DRAFT:-false}" --argjson i "${FIXTURE_IMMUTABLE:-true}" \
+                --argjson p "${FIXTURE_POST_PRERELEASE:-false}" \
+                '{tag_name: "v1.2.3", draft: $d, immutable: $i, prerelease: $p}'
+            ;;
+    esac
     ;;
 *) exit 1 ;;
 esac
 SH
 chmod +x "$scratch/bin/gh"
-export PATH="$scratch/bin:$PATH" FIXTURE_LOG="$scratch/gh.log" FIXTURE_DRAFT="$scratch/draft"
+export PATH="$scratch/bin:$PATH" FIXTURE_LOG="$scratch/gh.log" FIXTURE_DRAFT="$scratch/draft" FIXTURE_COMMIT="$tagged_commit" FIXTURE_VERIFY_COUNT="$scratch/verify.count"
 
 refuse() {
     local reason="$1"
     : > "$FIXTURE_LOG"
+    rm -f "$d.prepublish.json" "$scratch/verify.count"
     if (cd "$repo" && ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1; then
         echo "error: expected rejection: $reason" >&2
         exit 1
@@ -125,7 +162,7 @@ refuse() {
         cat "$scratch/out" >&2
         exit 1
     }
-    ! grep -q '^release edit' "$FIXTURE_LOG" || {
+    ! grep -q '^api -X PATCH' "$FIXTURE_LOG" || {
         echo "error: promoted despite: $reason" >&2
         exit 1
     }
@@ -227,7 +264,7 @@ for p in ${pins[@]+"${pins[@]}"}; do rm "$repo/$p"; done
 stage
 : > "$FIXTURE_LOG"
 (cd "$repo" && ./scripts/release-publish.sh v1.2.3 "$d") > /dev/null
-[[ "$(grep -c '^release edit v1.2.3 .*--draft=false' "$FIXTURE_LOG")" == 1 ]]
+[[ "$(grep -c '^api -X PATCH repos/3leaps/gonimbus/releases/42' "$FIXTURE_LOG")" == 1 ]]
 restore_pins
 # A later key rotation committed on main, anchor still on the tagged commit: the
 # release must stay bound to the tagged pins. B-signed is refused ...
@@ -240,16 +277,19 @@ refuse 'staged minisign key is not the key committed in the tagged commit'
 stage
 : > "$FIXTURE_LOG"
 (cd "$repo" && ./scripts/release-publish.sh v1.2.3 "$d") > /dev/null
-[[ "$(grep -c '^release edit v1.2.3 .*--draft=false' "$FIXTURE_LOG")" == 1 ]]
+[[ "$(grep -c '^api -X PATCH repos/3leaps/gonimbus/releases/42' "$FIXTURE_LOG")" == 1 ]]
 # A tagged commit without the pins refuses outright.
 notes_blob="$(git -C "$repo" rev-parse "$tagged_commit:docs/releases/v1.2.3.md")"
+decl_blob="$(git -C "$repo" rev-parse "$tagged_commit:config/release/release-assets.json")"
 releases_tree="$(printf '100644 blob %s\tv1.2.3.md\n' "$notes_blob" | git -C "$repo" mktree)"
 docs_tree="$(printf '040000 tree %s\treleases\n' "$releases_tree" | git -C "$repo" mktree)"
-unpinned_tree="$(printf '040000 tree %s\tdocs\n' "$docs_tree" | git -C "$repo" mktree)"
+cfg_rel_tree="$(printf '100644 blob %s\trelease-assets.json\n' "$decl_blob" | git -C "$repo" mktree)"
+cfg_tree="$(printf '040000 tree %s\trelease\n' "$cfg_rel_tree" | git -C "$repo" mktree)"
+unpinned_tree="$(printf '040000 tree %s\tconfig\n040000 tree %s\tdocs\n' "$cfg_tree" "$docs_tree" | git -C "$repo" mktree)"
 unpinned_commit="$(git -C "$repo" -c user.name=Fixture -c user.email=fixture@example.invalid commit-tree "$unpinned_tree" -m 'notes, no pins')"
 stage
 printf 'tag=v1.2.3\nobject=%040d\ncommit=%s\n' 1 "$unpinned_commit" > "$d.anchor"
-refuse 'committed keys/expected-fingerprints.txt required in the tagged commit'
+FIXTURE_COMMIT="$unpinned_commit" refuse 'committed keys/expected-fingerprints.txt required in the tagged commit'
 
 # The PGP key asset published beside the signatures must be the committed key:
 # signatures stay valid, only the exported key is swapped or damaged.
@@ -275,25 +315,83 @@ gpg --homedir "$home" --batch --armor --export "$primary" > "$d/gonimbus-release
 cp "$d/gonimbus-release-signing-key.asc" "$scratch/draft/"
 : > "$FIXTURE_LOG"
 (cd "$repo" && ./scripts/release-publish.sh v1.2.3 "$d") > /dev/null
-[[ "$(grep -c '^release edit v1.2.3 .*--draft=false' "$FIXTURE_LOG")" == 1 ]]
+[[ "$(grep -c '^api -X PATCH repos/3leaps/gonimbus/releases/42' "$FIXTURE_LOG")" == 1 ]]
 
-# PDR-0010 §2.4: post-promote immutability check fails closed if .immutable != true.
+# PDR-0010 A3: reject prerelease=true + latest=true, wrong draft body, wrong target_commitish.
 stage
-: > "$FIXTURE_LOG"
-if FIXTURE_IMMUTABLE=false bash -c 'cd "$1" && ./scripts/release-publish.sh v1.2.3 "$2"' _ "$repo" "$d" > "$scratch/out" 2>&1; then
-    echo 'error: expected rejection when published release is not immutable' >&2
+if (cd "$repo" && ./scripts/release-publish.sh --prerelease --latest v1.2.3 "$d") > "$scratch/out" 2>&1; then
+    echo 'error: accepted prerelease=true with latest=true' >&2
     exit 1
 fi
-grep -q 'is not immutable on GitHub' "$scratch/out" || {
-    echo 'error: missing immutability rejection' >&2
-    cat "$scratch/out" >&2
-    exit 1
-}
+grep -q 'cannot both be set' "$scratch/out"
+stage
+FIXTURE_DRAFT_BODY='# tampered notes' refuse 'draft release body differs'
+stage
+FIXTURE_TARGET_COMMIT='0000000000000000000000000000000000000000' refuse 'draft target_commitish'
 
-# Every gate holds: promotion happens exactly once, after the byte comparison.
+# PDR-0010 A2/A6: --stage-only writes noclobber pre-pub record and exits 3 (STAGED_UNPUBLISHED).
+stage
+rc=0
+(cd "$repo" && ./scripts/release-publish.sh --stage-only v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 3 ]] || { echo "error: expected exit 3 for --stage-only, got $rc" >&2; exit 1; }
+[[ -f "$d.prepublish.json" ]]
+grep -q 'STATUS=STAGED_UNPUBLISHED' "$scratch/out"
+# Noclobber: second run to same record path must refuse.
+if (cd "$repo" && ./scripts/release-publish.sh --stage-only v1.2.3 "$d") > /dev/null 2>&1; then
+    echo 'error: pre-publication record was silently overwritten' >&2
+    exit 1
+fi
+
+# PDR-0010 A4: tag replaced right before promote (2nd verify call) exits 3 without PATCH.
 stage
 : > "$FIXTURE_LOG"
-(cd "$repo" && ./scripts/release-publish.sh v1.2.3 "$d") > /dev/null
-[[ "$(grep -c '^release edit v1.2.3 .*--draft=false' "$FIXTURE_LOG")" == 1 ]]
-[[ "$(grep -n '' "$FIXTURE_LOG" | grep -E 'release (download|edit)' | head -1)" == *'release download'* ]]
-echo '[ok] publish promotes only a byte-verified, pin-signed draft and asserts immutability'
+rc=0
+(cd "$repo" && FIXTURE_TAG_REPLACED_ON_CALL=2 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 3 ]] || { echo "error: expected exit 3 on pre-promote tag drift, got $rc" >&2; exit 1; }
+! grep -q '^api -X PATCH' "$FIXTURE_LOG"
+
+# PDR-0010 A6: failed PATCH with draft re-read -> exit 4 (PUBLICATION_FAILED); failed re-read -> exit 6.
+stage
+rc=0
+(cd "$repo" && FIXTURE_PATCH_FAIL=1 FIXTURE_REREAD_DRAFT=true ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 4 ]] || { echo "error: expected exit 4 on PUBLICATION_FAILED, got $rc" >&2; exit 1; }
+grep -q 'STATUS=PUBLICATION_FAILED' "$scratch/out"
+stage
+rc=0
+(cd "$repo" && FIXTURE_PATCH_FAIL=1 FIXTURE_REREAD_FAIL=1 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 6 ]] || { echo "error: expected exit 6 on PUBLICATION_STATE_UNKNOWN, got $rc" >&2; exit 1; }
+grep -q 'STATUS=PUBLICATION_STATE_UNKNOWN' "$scratch/out"
+
+# PDR-0010 A3/A6: post-promote immutability or latest mismatch fails with exit 5 (PUBLISHED_VERIFICATION_FAILED).
+stage
+: > "$FIXTURE_LOG"
+rc=0
+(cd "$repo" && FIXTURE_IMMUTABLE=false ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 when not immutable, got $rc" >&2; exit 1; }
+grep -q 'STATUS=PUBLISHED_VERIFICATION_FAILED' "$scratch/out"
+stage
+rc=0
+(cd "$repo" && FIXTURE_LATEST_TAG=v1.2.2 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 on latest mismatch, got $rc" >&2; exit 1; }
+
+# PDR-0010 A7: mutation pass — removing immutability assertion must break the negative control.
+mut_script="$repo/scripts/release-publish-mutated.sh"
+sed 's/\.immutable == true/.immutable == .immutable/' "$repo/scripts/release-publish.sh" > "$mut_script"
+chmod +x "$mut_script"
+stage
+if ! (cd "$repo" && FIXTURE_IMMUTABLE=false "$mut_script" v1.2.3 "$d") > /dev/null 2>&1; then
+    rm -f "$mut_script"
+    echo 'error: mutation pass did not bypass immutability check as expected' >&2
+    exit 1
+fi
+rm -f "$mut_script"
+
+# Every gate holds: promotion happens exactly once, after byte comparison and 2nd tag verify.
+stage
+: > "$FIXTURE_LOG"
+(cd "$repo" && ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out"
+[[ "$(grep -c '^api -X PATCH repos/3leaps/gonimbus/releases/42' "$FIXTURE_LOG")" == 1 ]]
+[[ "$(cat "$scratch/verify.count")" == 2 ]]
+[[ "$(grep -n '' "$FIXTURE_LOG" | grep -E 'release download|api -X PATCH' | head -1)" == *'release download'* ]]
+grep -q 'STATUS=COMPLETE' "$scratch/out"
+echo '[ok] publish promotes only a byte-verified, pin-signed draft, writes pre-pub record, and enforces PDR-0010 outcomes'

@@ -6,7 +6,8 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
-unset RELEASE_TAG GONIMBUS_RELEASE_TAG
+unset RELEASE_TAG
+export GONIMBUS_RELEASE_TAG=v1.2.3
 
 repo="$scratch/repo"
 mkdir -p "$repo/scripts" "$repo/config/release" "$repo/docs/releases" "$repo/docs/security" "$repo/keys" "$scratch/bin"
@@ -106,6 +107,13 @@ run() {
     : > "$FIXTURE_LOG"
     (cd "$repo" && "$@" ./scripts/release-preflight.sh) > "$scratch/out" 2>&1
 }
+
+# Unset GONIMBUS_RELEASE_TAG must fail closed (PDR-0008 §2.4: no VERSION default).
+if run env -u GONIMBUS_RELEASE_TAG FIXTURE_PR_FINAL=pass; then
+    echo 'error: preflight passed without GONIMBUS_RELEASE_TAG' >&2
+    exit 1
+fi
+grep -q 'GONIMBUS_RELEASE_TAG is required' "$scratch/out"
 
 # Final gate passes: preflight completes and pr-final was the terminal call.
 run env FIXTURE_PR_FINAL=pass || {

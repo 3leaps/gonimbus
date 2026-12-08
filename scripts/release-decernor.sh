@@ -13,22 +13,16 @@ export GIT_NO_REPLACE_OBJECTS=1
 
 resolve_release_decernor() {
     export GIT_NO_REPLACE_OBJECTS=1
-    local mode="${1:-general}" candidate short extended version
-    if [[ "$mode" == ceremony ]]; then
-        [[ -n "${GONIMBUS_DECERNOR_BIN:-}" ]] || {
-            echo 'error: GONIMBUS_DECERNOR_BIN is required for the release ceremony' >&2
-            return 1
-        }
-        candidate="$GONIMBUS_DECERNOR_BIN"
-    else
-        candidate="${GONIMBUS_DECERNOR_BIN:-${DECERNOR_BIN:-}}"
-        if [[ -z "$candidate" ]]; then
-            candidate="$(command -v decernor)" || {
-                echo 'error: decernor is unavailable' >&2
-                return 1
-            }
-        fi
-    fi
+    local mode="${1:-ceremony}" candidate short extended version
+    [[ "$mode" == ceremony ]] || {
+        echo "error: unsupported Decernor resolver mode: $mode (only ceremony is permitted)" >&2
+        return 1
+    }
+    [[ -n "${GONIMBUS_DECERNOR_BIN:-}" ]] || {
+        echo 'error: GONIMBUS_DECERNOR_BIN is required for the release ceremony' >&2
+        return 1
+    }
+    candidate="$GONIMBUS_DECERNOR_BIN"
     [[ "$candidate" == /* && -f "$candidate" && ! -L "$candidate" && -x "$candidate" ]] || {
         echo 'error: Decernor binary must be an absolute executable regular file' >&2
         return 1
@@ -54,8 +48,8 @@ if len(lines) != 6 or not re.fullmatch(r'Version:\s+' + re.escape(version), line
     for label, line in zip(('Commit', 'Build Date', 'Go Version', 'Gofulmen', 'Crucible'), lines[1:])
 ):
     raise SystemExit('error: invalid Decernor extended identity')
-if tuple(map(int, version.split('.'))) < (0, 1, 8):
-    raise SystemExit('error: Decernor >= 0.1.8 required')
+if tuple(map(int, version.split('.'))) < (0, 1, 9):
+    raise SystemExit('error: Decernor >= 0.1.9 required')
 PY
     # shellcheck disable=SC2034 # Consumed by scripts sourcing this helper.
     RELEASE_DECERNOR_BIN="$candidate"

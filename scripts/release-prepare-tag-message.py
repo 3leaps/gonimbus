@@ -27,6 +27,52 @@ def subject_for(tag: str) -> str:
     return f"Release {tag[1:]}" if tag.startswith("v") else tag
 
 
+def allowed_subjects(subject: str) -> set[str]:
+    """Accept both 'Release X.Y.Z' and 'Release vX.Y.Z' for canonical subjects."""
+    out = {subject}
+    if subject.startswith("Release "):
+        rest = subject[len("Release ") :]
+        if rest.startswith("v"):
+            out.add(f"Release {rest[1:]}")
+        else:
+            out.add(f"Release v{rest}")
+    return out
+
+
+def extract_notes_summary(root: Path, tag: str) -> str | None:
+    """Extract the first summary paragraph from docs/releases/<tag>.md if present."""
+    notes = root / "docs" / "releases" / f"{tag}.md"
+    if notes.is_symlink() or not notes.is_file():
+        return None
+    lines = notes.read_text(encoding="utf-8", errors="replace").splitlines()
+    para: list[str] = []
+    in_fence = False
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith("```") or line.startswith("~~~"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if not line:
+            if para:
+                break
+            continue
+        if (
+            line.startswith("#")
+            or line.startswith("|")
+            or line.startswith(">")
+            or line.startswith("---")
+        ):
+            if para:
+                break
+            continue
+        para.append(line)
+    if not para:
+        return None
+    return "\n".join(para)
+
+
 def validate_message(data: bytes, subject: str | None = None) -> str:
     try:
         message = data.decode("utf-8")
@@ -47,8 +93,10 @@ def validate_message(data: bytes, subject: str | None = None) -> str:
         fail("tag message contains an unresolved placeholder")
     if RETIRED_FOOTER.search(message) or not FOOTER.search(message):
         fail("tag message must end with the complete attribution footer")
-    if subject is not None and message.split("\n", 1)[0] != subject:
-        fail(f"tag message subject must be {subject!r}")
+    if subject is not None and message.split("\n", 1)[0] not in allowed_subjects(
+        subject
+    ):
+        fail(f"tag message subject must be {subject!r} (or with leading v)")
     return message
 
 
@@ -96,9 +144,10 @@ def prepare() -> None:
     directory = message_dir(root, tag)
 
     file = directory / f"{tag.replace('/', '__')}.txt"
+    summary_body = extract_notes_summary(root, tag) or "<SUMMARY OF THE RELEASE>"
     skeleton = (
         f"{subject_for(tag)}\n\n"
-        "<SUMMARY OF THE RELEASE>\n\n"
+        f"{summary_body}\n\n"
         "Role: <role>\n"
         "Co-authored-by: <model> <noreply@3leaps.net>\n"
         "Committer-of-Record: @3leapsdave\n"
