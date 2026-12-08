@@ -566,13 +566,28 @@ func TestCLIIfAbsentProbeErrorRedactsQuotedOAuthAndAuthHeaderPayloads(t *testing
 		},
 		{
 			name:   "unicode-escaped unix credential cache path",
-			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`open /home/alice/\u002eaws/sso/cache/FAKE-UNIX-CACHE.json: denied`)},
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`open /home/someone/\u002eaws/sso/cache/FAKE-UNIX-CACHE.json: denied`)},
 			secret: "FAKE-UNIX-CACHE",
 		},
 		{
 			name:   "unicode-escaped windows credential cache path",
-			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`open C:\\Users\\alice\\\u002eaws\\sso\\cache\\FAKE-WIN-CACHE.json: denied`)},
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`open C:\\Users\\someone\\\u002eaws\\sso\\cache\\FAKE-WIN-CACHE.json: denied`)},
 			secret: "FAKE-WIN-CACHE",
+		},
+		{
+			name:   "json array value for x-amz-security-token",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"x-amz-security-token":["FAKE-ARRAY-SECRET"]}`)},
+			secret: "FAKE-ARRAY-SECRET",
+		},
+		{
+			name:   "json object value for token",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"token":{"nested":"FAKE-OBJECT-SECRET"}}`)},
+			secret: "FAKE-OBJECT-SECRET",
+		},
+		{
+			name:   "json numeric value for sig",
+			err:    &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Err: errors.New(`{"sig":123456}`)},
+			secret: "123456",
 		},
 	}
 

@@ -167,13 +167,28 @@ func TestSanitizeDetailsSuppressesEscapedCredentialPayload(t *testing.T) {
 		},
 		{
 			name:    "unicode-escaped unix credential cache path",
-			payload: `open /home/alice/\u002eaws/sso/cache/FAKE-CACHE.json: denied`,
+			payload: `open /home/someone/\u002eaws/sso/cache/FAKE-CACHE.json: denied`,
 			secret:  "FAKE-CACHE",
 		},
 		{
 			name:    "unicode-escaped windows credential cache path",
-			payload: `open C:\\Users\\alice\\\u002eaws\\sso\\cache\\FAKE-WINCACHE.json: denied`,
+			payload: `open C:\\Users\\someone\\\u002eaws\\sso\\cache\\FAKE-WINCACHE.json: denied`,
 			secret:  "FAKE-WINCACHE",
+		},
+		{
+			name:    "json array value for x-amz-security-token",
+			payload: `{"x-amz-security-token":["FAKE-ARRAY-SECRET"]}`,
+			secret:  "FAKE-ARRAY-SECRET",
+		},
+		{
+			name:    "json object value for token",
+			payload: `{"token":{"nested":"FAKE-OBJECT-SECRET"}}`,
+			secret:  "FAKE-OBJECT-SECRET",
+		},
+		{
+			name:    "json numeric value for sig",
+			payload: `{"sig":123456}`,
+			secret:  "123456",
 		},
 	}
 

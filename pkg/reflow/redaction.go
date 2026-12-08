@@ -79,11 +79,12 @@ func FormatErrorMessage(prefix string, err error) string {
 }
 
 var (
-	operationCauseURLPattern           = regexp.MustCompile(`https?://[^\s"'<>]+`)
-	operationCauseBearerPattern        = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[^,\s;]+`)
-	operationCauseAuthBearerAnyPattern = regexp.MustCompile(`(?i)\bauthorization\b[^\n]*?\bbearer\s+\S+`)
-	operationCauseJSONOAuthPattern     = regexp.MustCompile(`(?i)\\*"(refresh_token|access_token|id_token|client_secret|token|sessiontoken|authtoken|sig|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token)\\*"\s*:\s*\\*"[^"\\]*(?:\\*")?`)
-	operationCauseKeyValuePattern      = regexp.MustCompile(`(?i)\b(x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token|aws_secret_access_key|aws_session_token|access_token|refresh_token|sessiontoken|authtoken|client_secret|sig|token)\s*[:=]\s*[^,\s;&]+`)
+	operationCauseURLPattern              = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	operationCauseBearerPattern           = regexp.MustCompile(`(?i)(authorization\s*:\s*bearer\s+)[^,\s;]+`)
+	operationCauseAuthBearerAnyPattern    = regexp.MustCompile(`(?i)\bauthorization\b[^\n]*?\bbearer\s+\S+`)
+	operationCauseJSONSensitiveKeyPattern = regexp.MustCompile(`(?i)\\*"(refresh_token|access_token|id_token|client_secret|token|sessiontoken|authtoken|sig|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token)\\*"\s*:`)
+	operationCauseJSONOAuthPattern        = regexp.MustCompile(`(?i)\\*"(refresh_token|access_token|id_token|client_secret|token|sessiontoken|authtoken|sig|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token)\\*"\s*:\s*\\*"[^"\\]*(?:\\*")?`)
+	operationCauseKeyValuePattern         = regexp.MustCompile(`(?i)\b(x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token|aws_secret_access_key|aws_session_token|access_token|refresh_token|sessiontoken|authtoken|client_secret|sig|token)\s*[:=]\s*[^,\s;&]+`)
 	// operationCauseLocalCredentialPathPattern matches local credential and
 	// token-cache file paths (for example an SSO token cache file), which
 	// would otherwise disclose a home directory.
@@ -172,7 +173,8 @@ func operationCauseTextContainsCredentialMaterial(message string) bool {
 	if operationCauseServiceAccountEmailPattern.MatchString(message) {
 		return true
 	}
-	if operationCauseJSONOAuthPattern.MatchString(message) ||
+	if operationCauseJSONSensitiveKeyPattern.MatchString(message) ||
+		operationCauseJSONOAuthPattern.MatchString(message) ||
 		operationCauseBearerPattern.MatchString(message) ||
 		operationCauseAuthBearerAnyPattern.MatchString(message) ||
 		operationCauseKeyValuePattern.MatchString(message) {
