@@ -2,9 +2,7 @@ package probe
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
-	"io"
 	"math/rand"
 	"runtime"
 	"strings"
