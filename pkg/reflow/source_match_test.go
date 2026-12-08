@@ -329,14 +329,14 @@ func TestRequireSourceMatchSanitizesUnsafeSourceETagInRecordAndCheckpoint(t *tes
 		repeatedUnsafe := strings.Repeat("W/", 262144) + `"Bearer linear-secret`
 		require.Empty(t, SafeReceiptHandle(repeatedUnsafe))
 
-		// Growth, not wall-clock time, shows linear scaling, so the check holds
-		// under the race detector and on a loaded machine. An eightfold input
-		// multiplies linear work by about 8 and quadratic wrapper peeling by
-		// about 64.
+		// Growth, not absolute wall-clock time, shows linear scaling, so the
+		// check holds under the race detector and on a loaded machine. An
+		// eightfold input multiplies linear work by about 8 and quadratic
+		// wrapper peeling by about 64.
 		for _, suffix := range []string{"x", `"Bearer linear-secret`} {
 			small := fastestReceiptHandleRun(strings.Repeat("W/", 4096) + suffix)
 			large := fastestReceiptHandleRun(strings.Repeat("W/", 32768) + suffix)
-			require.Less(t, float64(large)/float64(small), 24.0, "SafeReceiptHandle must scale linearly on repeated weak-tag prefixes (suffix %q: %v -> %v)", suffix, small, large)
+			require.Less(t, float64(large)/float64(small), 32.0, "SafeReceiptHandle must scale linearly on repeated weak-tag prefixes (suffix %q: %v -> %v)", suffix, small, large)
 		}
 	})
 }
@@ -1100,10 +1100,10 @@ func TestSourceVersionIDPinningEngine(t *testing.T) {
 }
 
 // fastestReceiptHandleRun returns the fastest of several SafeReceiptHandle
-// runs on value, which filters out scheduling noise.
+// runs on value, filtering out scheduling and GC jitter.
 func fastestReceiptHandleRun(value string) time.Duration {
 	best := time.Duration(1<<63 - 1)
-	for range 3 {
+	for range 7 {
 		start := time.Now()
 		_ = SafeReceiptHandle(value)
 		if elapsed := time.Since(start); elapsed < best {

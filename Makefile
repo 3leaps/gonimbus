@@ -187,7 +187,7 @@ release-prepare:  ## Prepare for release (tests, version bump)
 # - Signs manifests only (do not sign each artifact)
 # - Env vars (all GONIMBUS_ prefixed):
 #     GONIMBUS_RELEASE_TAG  - release tag being signed/uploaded, e.g. v0.2.2
-#     GONIMBUS_DECERNOR_BIN - absolute path to decernor >= 0.1.8 (ceremony)
+#     GONIMBUS_DECERNOR_BIN - absolute path to decernor >= 0.1.9 (ceremony)
 #     GONIMBUS_MINISIGN_KEY - path to minisign secret key
 #     GONIMBUS_MINISIGN_PUB - path to minisign public key (one-time pin bootstrap only)
 #     GONIMBUS_PGP_KEY_ID   - gpg subkey selector (<subkey>!) for PGP signing
@@ -251,10 +251,10 @@ release-build: sync-embedded-identity release-clean ## Build release artifacts i
 release-github-preflight: ## Verify remote GitHub Tag Publish Protection ruleset and immutable releases
 	@./scripts/release-github-preflight.sh
 
-release-preflight: ## Pre-tag gate: clean synced main, notes, pins, dates, and release surface scan
+release-preflight: release-guard-tag-name ## Pre-tag gate: clean synced main, notes, pins, dates, and release surface scan
 	@./scripts/release-verify-committed-anchors.sh
 	@$(MAKE) surface-scan-release
-	@./scripts/release-preflight.sh
+	@GONIMBUS_RELEASE_TAG="$(GONIMBUS_RELEASE_TAG)" ./scripts/release-preflight.sh
 
 # Post-tag operations also bind to the checked-out VERSION: a stale
 # GONIMBUS_RELEASE_TAG naming another real, signed tag must not drive signing or
@@ -337,6 +337,9 @@ checksums: release-checksums ## Deprecated: use release-checksums
 release-verify-checksums: ## Verify SHA256SUMS / SHA512SUMS match actual artifacts
 	@./scripts/verify-checksums.sh "$(DIST_RELEASE)"
 
+release-find-run: release-guard-tag-name ## Print GONIMBUS_RELEASE_RUN_ID and GONIMBUS_RELEASE_RUN_ATTEMPT for GONIMBUS_RELEASE_TAG
+	@GONIMBUS_RELEASE_TAG="$(GONIMBUS_RELEASE_TAG)" ./scripts/release-find-run.sh
+
 release-download: release-guard-tag-version ## Download CI-built artifacts for the verified tag (workflow artifact)
 	@GONIMBUS_RELEASE_TAG="$(GONIMBUS_RELEASE_TAG)" ./scripts/release-verify-published-tag.sh
 	@./scripts/release-fetch-ci-artifacts.sh "$(GONIMBUS_RELEASE_TAG)" "$(DIST_RELEASE)"
@@ -361,8 +364,8 @@ release-verify-keys: ## Verify both exported public keys and fingerprint anchors
 	@./scripts/verify-minisign-public-key.sh "$(DIST_RELEASE)/$(BINARY_NAME)-minisign.pub"
 	@./scripts/verify-public-key.sh "$(DIST_RELEASE)/$(BINARY_NAME)-release-signing-key.asc"
 
-release-verify-signatures: ## Verify all four manifest signatures and both public keys (fail closed)
-	@./scripts/release-verify-signatures.sh "$(DIST_RELEASE)"
+release-verify-signatures: release-guard-tag-name ## Verify all four manifest signatures and both public keys (fail closed)
+	@./scripts/release-verify-signatures.sh --tag "$(GONIMBUS_RELEASE_TAG)" "$(DIST_RELEASE)"
 
 # Deprecated alias (kept for one cycle).
 verify-release-keys: release-verify-keys ## Deprecated: use release-verify-keys
@@ -399,13 +402,19 @@ release-post-tag-selector: ## Verify post-tag ceremony env vars (tag, primary, s
 	@./scripts/release-post-tag-selector.sh
 
 release-record-anchor: release-guard-tag-version ## Verify published tag and record external ceremony anchor
+	@if [ -z "$(GONIMBUS_EXPECTED_TAG_OBJECT)" ] || [ -z "$(GONIMBUS_EXPECTED_COMMIT)" ]; then \
+		echo "❌ GONIMBUS_EXPECTED_TAG_OBJECT and GONIMBUS_EXPECTED_COMMIT are required (no local git rev-parse default)" >&2; \
+		exit 1; \
+	fi
 	@GONIMBUS_RELEASE_TAG="$(GONIMBUS_RELEASE_TAG)" \
-		GONIMBUS_EXPECTED_TAG_OBJECT="$${GONIMBUS_EXPECTED_TAG_OBJECT:-$$(git rev-parse "refs/tags/$(GONIMBUS_RELEASE_TAG)" 2>/dev/null || true)}" \
-		GONIMBUS_EXPECTED_COMMIT="$${GONIMBUS_EXPECTED_COMMIT:-$$(git rev-parse "refs/tags/$(GONIMBUS_RELEASE_TAG)^{commit}" 2>/dev/null || true)}" \
+		GONIMBUS_EXPECTED_TAG_OBJECT="$(GONIMBUS_EXPECTED_TAG_OBJECT)" \
+		GONIMBUS_EXPECTED_COMMIT="$(GONIMBUS_EXPECTED_COMMIT)" \
 		./scripts/release-record-anchor.sh
 
 release-stage-published: release-guard-tag-name ## Clean-room download and verify the published immutable GitHub release
-	@GONIMBUS_RELEASE_TAG="$(GONIMBUS_RELEASE_TAG)" ./scripts/release-stage-published.sh "$(DIST_PUBLISHED)"
+	@GONIMBUS_RELEASE_TAG="$(GONIMBUS_RELEASE_TAG)" \
+		GONIMBUS_PREPUBLISH_RECORD="$${GONIMBUS_PREPUBLISH_RECORD:-$(DIST_RELEASE).prepublish.json}" \
+		./scripts/release-stage-published.sh "$(DIST_PUBLISHED)"
 
 release-verify-registries: release-guard-tag-name ## Verify Go proxy, Homebrew tap, and Scoop bucket against staged published release
 	@GONIMBUS_RELEASE_TAG="$(GONIMBUS_RELEASE_TAG)" ./scripts/release-verify-registries.sh --directory "$(DIST_PUBLISHED)" --registry "$(REGISTRY)"
@@ -589,16 +598,17 @@ api-stability: ## Verify library API stability manifest and soft diff gate
 pr-final: verify-embedded-identity verify-app-version api-stability contract-fixture-integrity release-provenance-check surface-scan lint lint-cross-os validate-roles test test-nocgo license-audit build-all ## Final non-mutating gate (identity, API, contracts, provenance, surface-scan, lint, tests, licenses, multi-platform build)
 	@echo "✅ pr-final gate passed"
 
-release-provenance-check: release-workflow-check release-anchors-check ## Check workflow pins, read-only release workflow, and committed release anchors
+release-provenance-check: release-workflow-check release-anchors-check release-assets-check ## Check workflow pins, read-only release workflow, committed release anchors, and asset declaration
+
+release-assets-check: ## Validate config/release/release-assets.json declaration
+	@python3 -I -B ./scripts/release-assets.py validate
 
 release-workflow-check: ## Check workflow pins and the read-only release workflow
 	@python3 -B -E ./scripts/release-workflow-pin.py check
 	@./scripts/release-workflow-permissions.test.sh
 
-release-anchors-check: ## Check the committed public keys against both fingerprint anchors (needs gpg, decernor or GONIMBUS_DECERNOR_BIN)
-	@DECERNOR_PATH="$${GONIMBUS_DECERNOR_BIN:-}"; \
-	if [ -z "$$DECERNOR_PATH" ] && [ -z "$${CI:-}" ]; then DECERNOR_PATH="$${DECERNOR_BIN:-$$(command -v decernor 2>/dev/null || true)}"; fi; \
-	GONIMBUS_DECERNOR_BIN="$$DECERNOR_PATH" ./scripts/release-verify-committed-anchors.sh
+release-anchors-check: ## Check the committed public keys against both fingerprint anchors (requires GONIMBUS_DECERNOR_BIN)
+	@./scripts/release-verify-committed-anchors.sh
 	@./scripts/validate-release-anchors.sh
 
 check-all: fmt verify-embedded-identity api-stability contract-fixture-integrity release-provenance-check surface-scan lint validate-roles test test-nocgo  ## Run all quality checks (ensures fmt, API stability, contracts, provenance, surface-scan, lint, test)

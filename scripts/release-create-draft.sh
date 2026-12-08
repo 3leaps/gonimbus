@@ -34,16 +34,27 @@ root="$(cd "$(dirname "$0")/.." && pwd -P)"
 source "$root/scripts/release-gh.sh"
 command -v gh > /dev/null 2>&1 || die 'gh (GitHub CLI) not found in PATH'
 [[ -d "$src" && ! -L "$src" ]] || die "source dir not found: $src"
-binary="${GONIMBUS_BINARY_NAME:-gonimbus}"
-# Must match the binaries built by make release-build.
-expected=(
-    "${binary}-linux-amd64"
-    "${binary}-linux-arm64"
-    "${binary}-darwin-arm64"
-    "${binary}-windows-amd64.exe"
-    "${binary}-windows-arm64.exe"
-)
-manifests=(SHA256SUMS SHA512SUMS)
+repo="3leaps/gonimbus"
+# The packages were staged against a verified tag object and commit. Read the
+# anchor first so the release asset declaration comes from the anchored commit,
+# never the working tree.
+anchor="$src.anchor"
+[[ -f "$anchor" && ! -L "$anchor" ]] || die "missing $anchor; stage packages with make release-download"
+[[ "$(awk -F= '$1=="tag" {print $2}' "$anchor")" == "$tag" ]] || die 'staged anchor is for a different tag'
+anchor_object="$(awk -F= '$1=="object" {print $2}' "$anchor")"
+anchor_commit="$(awk -F= '$1=="commit" {print $2}' "$anchor")"
+[[ "$anchor_object" =~ ^[0-9a-f]{40}$ && "$anchor_commit" =~ ^[0-9a-f]{40}$ ]] || die 'staged anchor is malformed'
+
+expected=()
+while IFS= read -r _line; do
+    [[ -n "$_line" ]] && expected+=("$_line")
+done < <(python3 -I -B "$root/scripts/release-assets.py" --repo-root "$root" list --commit "$anchor_commit" --tag "$tag" --group packages)
+manifests=()
+while IFS= read -r _line; do
+    [[ -n "$_line" ]] && manifests+=("$_line")
+done < <(python3 -I -B "$root/scripts/release-assets.py" --repo-root "$root" list --commit "$anchor_commit" --tag "$tag" --group manifests)
+unset _line
+[[ ${#expected[@]} -gt 0 && ${#manifests[@]} -gt 0 ]] || die 'release-assets.json declared no packages or manifests'
 
 # The directory holds exactly the expected binaries and manifests. Signatures,
 # keys and notes are uploaded later by the provenance step, not here.
@@ -88,18 +99,9 @@ for manifest, algorithm, width in (('SHA256SUMS', 'sha256', 64), ('SHA512SUMS', 
             raise SystemExit(f'error: {manifest} digest mismatch for {name}')
 PY
 
-if release_gh release view "$tag" --repo 3leaps/gonimbus > /dev/null 2>&1; then
+if release_gh release view "$tag" --repo "$repo" > /dev/null 2>&1; then
     die "a release for $tag already exists; do not replace it"
 fi
-# The packages were staged against a verified tag object and commit. Bind the
-# pre-API re-verification to that exact anchor: a replacement tag, even one
-# signed by the approved key, must not attach these packages to another object.
-anchor="$src.anchor"
-[[ -f "$anchor" && ! -L "$anchor" ]] || die "missing $anchor; stage packages with make release-download"
-[[ "$(awk -F= '$1=="tag" {print $2}' "$anchor")" == "$tag" ]] || die 'staged anchor is for a different tag'
-anchor_object="$(awk -F= '$1=="object" {print $2}' "$anchor")"
-anchor_commit="$(awk -F= '$1=="commit" {print $2}' "$anchor")"
-[[ "$anchor_object" =~ ^[0-9a-f]{40}$ && "$anchor_commit" =~ ^[0-9a-f]{40}$ ]] || die 'staged anchor is malformed'
 # Re-verify the published tag immediately before the API call, against the anchor.
 GONIMBUS_RELEASE_TAG="$tag" GONIMBUS_EXPECTED_TAG_OBJECT="$anchor_object" GONIMBUS_EXPECTED_COMMIT="$anchor_commit" \
     "$root/scripts/release-verify-published-tag.sh" > /dev/null ||
@@ -118,6 +120,6 @@ files=()
 for want in ${expected[@]+"${expected[@]}"} ${manifests[@]+"${manifests[@]}"}; do
     files+=("$src/$want")
 done
-release_gh release create "$tag" --repo 3leaps/gonimbus --verify-tag --draft \
+release_gh release create "$tag" --repo "$repo" --verify-tag --draft \
     --title "$tag" --notes-file "$notes" ${files[@]+"${files[@]}"}
 echo "[ok] draft release $tag created from ${#expected[@]} verified package(s)"

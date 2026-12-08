@@ -55,7 +55,7 @@ done
 dir="${positional[0]:-dist/release}"
 [[ "$dir" == /* ]] || dir="$PWD/$dir"
 [[ -d "$dir" && ! -L "$dir" ]] || die "release dir not found: $dir"
-binary="${GONIMBUS_BINARY_NAME:-gonimbus}"
+binary="gonimbus"
 for tool in git minisign gpg gpgconf; do
     command -v "$tool" > /dev/null 2>&1 || die "$tool not found in PATH"
 done

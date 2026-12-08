@@ -1,0 +1,168 @@
+{
+  "schema_version": 1,
+  "format": "gonimbus-release-assets-v1",
+  "repository": "3leaps/gonimbus",
+  "binary_name": "gonimbus",
+  "canonical_tag_pattern": "^v(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+  "companion_tags": [],
+  "default_publish_intent": {
+    "prerelease": false,
+    "latest": true
+  },
+  "source_archives": {
+    "verified": false,
+    "note": "Forge-generated source archives (Source code zip/tar.gz) are outside the verified release asset set and are not maintainer-signed."
+  },
+  "registries": [
+    {
+      "name": "go-proxy",
+      "surface": "github.com/3leaps/gonimbus",
+      "order": 1
+    },
+    {
+      "name": "homebrew-tap",
+      "surface": "3leaps/homebrew-tap",
+      "order": 2
+    },
+    {
+      "name": "scoop-bucket",
+      "surface": "3leaps/scoop-bucket",
+      "order": 3
+    }
+  ],
+  "assets": [
+    {
+      "name": "gonimbus-linux-amd64",
+      "role": "package",
+      "disposition": "required",
+      "multiplicity": 1,
+      "manifests": [
+        "SHA256SUMS",
+        "SHA512SUMS"
+      ]
+    },
+    {
+      "name": "gonimbus-linux-arm64",
+      "role": "package",
+      "disposition": "required",
+      "multiplicity": 1,
+      "manifests": [
+        "SHA256SUMS",
+        "SHA512SUMS"
+      ]
+    },
+    {
+      "name": "gonimbus-darwin-arm64",
+      "role": "package",
+      "disposition": "required",
+      "multiplicity": 1,
+      "manifests": [
+        "SHA256SUMS",
+        "SHA512SUMS"
+      ]
+    },
+    {
+      "name": "gonimbus-windows-amd64.exe",
+      "role": "package",
+      "disposition": "required",
+      "multiplicity": 1,
+      "manifests": [
+        "SHA256SUMS",
+        "SHA512SUMS"
+      ]
+    },
+    {
+      "name": "gonimbus-windows-arm64.exe",
+      "role": "package",
+      "disposition": "required",
+      "multiplicity": 1,
+      "manifests": [
+        "SHA256SUMS",
+        "SHA512SUMS"
+      ]
+    },
+    {
+      "name": "SHA256SUMS",
+      "role": "manifest",
+      "algorithm": "sha256",
+      "disposition": "required",
+      "multiplicity": 1
+    },
+    {
+      "name": "SHA512SUMS",
+      "role": "manifest",
+      "algorithm": "sha512",
+      "disposition": "required",
+      "multiplicity": 1
+    },
+    {
+      "name": "SHA256SUMS.asc",
+      "role": "signature",
+      "scheme": "openpgp",
+      "covers": "SHA256SUMS",
+      "disposition": "required",
+      "multiplicity": 1
+    },
+    {
+      "name": "SHA256SUMS.minisig",
+      "role": "signature",
+      "scheme": "minisign",
+      "covers": "SHA256SUMS",
+      "disposition": "required",
+      "multiplicity": 1
+    },
+    {
+      "name": "SHA512SUMS.asc",
+      "role": "signature",
+      "scheme": "openpgp",
+      "covers": "SHA512SUMS",
+      "disposition": "required",
+      "multiplicity": 1
+    },
+    {
+      "name": "SHA512SUMS.minisig",
+      "role": "signature",
+      "scheme": "minisign",
+      "covers": "SHA512SUMS",
+      "disposition": "required",
+      "multiplicity": 1
+    },
+    {
+      "name": "gonimbus-minisign.pub",
+      "role": "public-key",
+      "scheme": "minisign",
+      "repo_path": "docs/security/gonimbus-minisign.pub",
+      "disposition": "required",
+      "multiplicity": 1
+    },
+    {
+      "name": "gonimbus-release-signing-key.asc",
+      "role": "public-key",
+      "scheme": "openpgp",
+      "repo_path": "docs/security/release-signing-keys.asc",
+      "disposition": "required",
+      "multiplicity": 1
+    },
+    {
+      "name": "expected-fingerprints.txt",
+      "role": "anchor",
+      "repo_path": "keys/expected-fingerprints.txt",
+      "disposition": "required",
+      "multiplicity": 1
+    },
+    {
+      "name": "expected-fingerprints.ndjson",
+      "role": "anchor",
+      "repo_path": "keys/expected-fingerprints.ndjson",
+      "disposition": "required",
+      "multiplicity": 1
+    },
+    {
+      "name": "release-notes-{tag}.md",
+      "role": "notes",
+      "repo_path": "docs/releases/{tag}.md",
+      "disposition": "required",
+      "multiplicity": 1
+    }
+  ]
+}

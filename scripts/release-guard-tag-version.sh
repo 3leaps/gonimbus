@@ -31,7 +31,11 @@ main() {
         exit 1
     fi
     expected="v${version}"
-    tag="${GONIMBUS_RELEASE_TAG:-$expected}"
+    tag="${GONIMBUS_RELEASE_TAG:-}"
+    if [[ -z "$tag" ]]; then
+        echo "error: GONIMBUS_RELEASE_TAG is required (no default from VERSION)" >&2
+        exit 1
+    fi
     require_tag="${GONIMBUS_REQUIRE_TAG:-0}"
 
     if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then

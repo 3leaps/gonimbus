@@ -3,8 +3,10 @@ content-check
 doctor
 host-path-check
 jq-portability
+release-assets
 release-ci-artifact-draft
 release-decernor
+release-find-run
 release-gh
 release-github-preflight
 release-guard-tag-version

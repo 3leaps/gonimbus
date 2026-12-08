@@ -38,19 +38,14 @@ cp "$fixture/public.pub" "$fixture/repo/docs/security/gonimbus-minisign.pub"
 export GONIMBUS_MINISIGN_PUB="$fixture/public.pub"
 export GONIMBUS_DECERNOR_BIN="$bin"
 (
-    # General resolver precedence is distinct from ceremony's explicit binding.
+    # Ceremony mode requires explicit GONIMBUS_DECERNOR_BIN; general mode is removed.
     source "$root/scripts/release-decernor.sh"
-    resolve_release_decernor general
+    resolve_release_decernor ceremony
     [[ "$RELEASE_DECERNOR_BIN" == "$bin" ]]
-    unset GONIMBUS_DECERNOR_BIN
-    DECERNOR_BIN="$bin" resolve_release_decernor general
-    [[ "$RELEASE_DECERNOR_BIN" == "$bin" ]]
-    unset DECERNOR_BIN
-    mkdir -p "$fixture/path"
-    cp "$bin" "$fixture/path/decernor"
-    PATH="$fixture/path:$PATH"
-    resolve_release_decernor general
-    [[ "$RELEASE_DECERNOR_BIN" == "$fixture/path/decernor" ]]
+    if resolve_release_decernor general > /dev/null 2>&1; then
+        echo 'error: general mode must be rejected' >&2
+        exit 1
+    fi
 )
 "$fixture/repo/scripts/release-insert-anchors.sh" > /dev/null
 "$fixture/repo/scripts/release-verify-committed-anchors.sh" > /dev/null
@@ -64,16 +59,16 @@ fail env GONIMBUS_DECERNOR_BIN="$fixture/symlink-decernor" "$fixture/repo/script
 cat > "$fixture/false-version" << 'EOF'
 #!/usr/bin/env bash
 case "$1 ${2:-}" in
-  'version ') echo 'decernor 0.1.8' ;;
-  'version -e') printf 'Version:         0.1.7\nCommit:          fake\nBuild Date:      fake\nGo Version:      fake\nGofulmen:        fake\nCrucible:        fake\n' ;;
+  'version ') echo 'decernor 0.1.9' ;;
+  'version -e') printf 'Version:         0.1.8\nCommit:          fake\nBuild Date:      fake\nGo Version:      fake\nGofulmen:        fake\nCrucible:        fake\n' ;;
 esac
 EOF
 chmod +x "$fixture/false-version"
 fail env GONIMBUS_DECERNOR_BIN="$fixture/false-version" "$fixture/repo/scripts/release-verify-committed-anchors.sh"
-sed 's/0\.1\.8/0.1.7/' "$fixture/false-version" > "$fixture/old-version"
+sed 's/0\.1\.9/0.1.8/' "$fixture/false-version" > "$fixture/old-version"
 chmod +x "$fixture/old-version"
 fail env GONIMBUS_DECERNOR_BIN="$fixture/old-version" "$fixture/repo/scripts/release-verify-committed-anchors.sh"
-sed 's/decernor 0.1.8/other 0.1.8/' "$fixture/false-version" > "$fixture/wrong-identity"
+sed 's/decernor 0.1.9/other 0.1.9/' "$fixture/false-version" > "$fixture/wrong-identity"
 chmod +x "$fixture/wrong-identity"
 fail env GONIMBUS_DECERNOR_BIN="$fixture/wrong-identity" "$fixture/repo/scripts/release-verify-committed-anchors.sh"
 cp "$fixture/repo/keys/expected-fingerprints.txt" "$fixture/good.txt"

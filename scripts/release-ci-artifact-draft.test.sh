@@ -2,6 +2,7 @@
 # Stub-gh controls for release-fetch-ci-artifacts.sh and release-create-draft.sh.
 # No live GitHub call is made; the stub records every invocation.
 set -euo pipefail
+unset GONIMBUS_RELEASE_ANCHOR_FILE
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 # shellcheck source=scripts/testdata/sha-helpers.sh
 source "$root/scripts/testdata/sha-helpers.sh"
@@ -17,12 +18,13 @@ mkdir -p "$repo/docs/releases" "$repo/.github/workflows" "$repo/config/release" 
 printf '# fixture v1.2.3\n\nCurated notes.\n' > "$repo/docs/releases/v1.2.3.md"
 cp "$root"/.github/workflows/*.yml "$repo/.github/workflows/"
 cp "$root/config/release/release-workflow.sha256" "$repo/config/release/release-workflow.sha256"
-git -C "$repo" add docs/releases/v1.2.3.md .github/workflows config/release/release-workflow.sha256
+cp "$root/config/release/release-assets.json" "$repo/config/release/release-assets.json"
+git -C "$repo" add docs/releases/v1.2.3.md .github/workflows config/release/release-workflow.sha256 config/release/release-assets.json
 git -C "$repo" commit -qm fixture
 git -C "$repo" tag -am 'Fixture release' v1.2.3
 commit="$(git -C "$repo" rev-parse HEAD)"
 cp "$root/scripts/release-fetch-ci-artifacts.sh" "$root/scripts/release-create-draft.sh" \
-    "$root/scripts/release-gh.sh" "$root/scripts/release-workflow-pin.py" "$repo/scripts/"
+    "$root/scripts/release-gh.sh" "$root/scripts/release-workflow-pin.py" "$root/scripts/release-assets.py" "$repo/scripts/"
 object="$(git -C "$repo" rev-parse refs/tags/v1.2.3)"
 # Stand-in for the trusted published-tag gate (its own suite uses real
 # signatures). It reports the fixture anchor, records any expected anchor it is
