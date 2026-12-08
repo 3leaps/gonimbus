@@ -443,27 +443,8 @@ if resume_flag == '1':
         finally:
             os.close(parent_fd)
 
-if not resumed:
-    parent_fd, leaf = open_parent_dir_fd(target, create_missing=True)
-    try:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
-        fd = os.open(leaf, flags, 0o600, dir_fd=parent_fd)
-        try:
-            with os.fdopen(fd, 'wb') as fh:
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-        except Exception:
-            try:
-                os.unlink(leaf, dir_fd=parent_fd)
-            except OSError:
-                pass
-            raise
-        os.fsync(parent_fd)
-    finally:
-        os.close(parent_fd)
-
-# Write lock marker beside $src.anchor via pinned dir_fd (ignored on --resume if already present).
+# Write and fsync lock marker beside $src.anchor via pinned dir_fd BEFORE creating
+# the pre-publication record (so a lock failure can never leave an unlocked record).
 lock_target = pathlib.Path(lock_path)
 lock_parent_fd, lock_leaf = open_parent_dir_fd(lock_target, create_missing=False)
 try:
@@ -494,6 +475,26 @@ try:
         os.fsync(lock_parent_fd)
 finally:
     os.close(lock_parent_fd)
+
+if not resumed:
+    parent_fd, leaf = open_parent_dir_fd(target, create_missing=True)
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(leaf, flags, 0o600, dir_fd=parent_fd)
+        try:
+            with os.fdopen(fd, 'wb') as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+        except Exception:
+            try:
+                os.unlink(leaf, dir_fd=parent_fd)
+            except OSError:
+                pass
+            raise
+        os.fsync(parent_fd)
+    finally:
+        os.close(parent_fd)
 
 pfd = os.open(private_record_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
 with os.fdopen(pfd, 'wb') as pfh:

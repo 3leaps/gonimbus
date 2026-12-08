@@ -448,24 +448,44 @@ try:
 
     dest_name = dest_raw.parts[-1]
     anchor_name = f'{dest_name}.anchor'
+    tmp_name = f'.{dest_name}.tmp.{os.getpid()}'
 
-    # Atomically create dest_name in pinned parent_fd (fails with FileExistsError if it already exists).
-    os.mkdir(dest_name, 0o755, dir_fd=parent_fd)
-    dest_fd = -1
+    # Assemble verified files inside a private 0700 sibling temp dir in pinned parent_fd,
+    # then atomically publish via same-filesystem dir_fd rename and verify (st_dev, st_ino).
+    os.mkdir(tmp_name, 0o700, dir_fd=parent_fd)
+    tmp_fd = -1
     created_files = []
+    renamed = False
     anchor_created = False
     try:
-        dest_fd = os.open(dest_name, dir_flags, dir_fd=parent_fd)
+        tmp_fd = os.open(tmp_name, dir_flags, dir_fd=parent_fd)
+        tmp_stat = os.fstat(tmp_fd)
         for item in sorted(staged_path.iterdir()):
             if not item.is_file() or item.is_symlink():
                 raise SystemExit(f'unexpected staged item: {item.name}')
             data = item.read_bytes()
-            wfd = os.open(item.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o644, dir_fd=dest_fd)
+            wfd = os.open(item.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o644, dir_fd=tmp_fd)
             created_files.append(item.name)
             with os.fdopen(wfd, 'wb') as wfh:
                 wfh.write(data)
                 wfh.flush()
                 os.fsync(wfh.fileno())
+        os.fsync(tmp_fd)
+
+        try:
+            os.lstat(dest_name, dir_fd=parent_fd)
+        except FileNotFoundError:
+            pass
+        else:
+            raise SystemExit(f'destination already exists: {dest_raw}')
+
+        os.rename(tmp_name, dest_name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        renamed = True
+        dest_stat = os.lstat(dest_name, dir_fd=parent_fd)
+        if (dest_stat.st_dev, dest_stat.st_ino) != (tmp_stat.st_dev, tmp_stat.st_ino):
+            raise SystemExit(f'destination identity changed across rename: {dest_raw}')
+        os.fchmod(tmp_fd, 0o755)
+        os.fsync(parent_fd)
 
         anchor_payload = anchor_src.read_bytes()
         afd = os.open(anchor_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600, dir_fd=parent_fd)
@@ -474,8 +494,6 @@ try:
             afh.write(anchor_payload)
             afh.flush()
             os.fsync(afh.fileno())
-
-        os.fsync(dest_fd)
         os.fsync(parent_fd)
     except Exception:
         if anchor_created:
@@ -483,22 +501,23 @@ try:
                 os.unlink(anchor_name, dir_fd=parent_fd)
             except OSError:
                 pass
-        if dest_fd != -1:
-            for fname in created_files:
-                try:
-                    os.unlink(fname, dir_fd=dest_fd)
-                except OSError:
-                    pass
-            os.close(dest_fd)
-            dest_fd = -1
-        try:
-            os.rmdir(dest_name, dir_fd=parent_fd)
-        except OSError:
-            pass
+        if not renamed:
+            if tmp_fd != -1:
+                for fname in created_files:
+                    try:
+                        os.unlink(fname, dir_fd=tmp_fd)
+                    except OSError:
+                        pass
+                os.close(tmp_fd)
+                tmp_fd = -1
+            try:
+                os.rmdir(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
         raise
     finally:
-        if dest_fd != -1:
-            os.close(dest_fd)
+        if tmp_fd != -1:
+            os.close(tmp_fd)
 finally:
     os.close(parent_fd)
 PY

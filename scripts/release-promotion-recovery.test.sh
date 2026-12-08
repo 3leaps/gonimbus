@@ -276,6 +276,17 @@ if env -u GONIMBUS_PREPUBLISH_RECORD ./scripts/release-upload-provenance.sh --re
 fi
 rm -f "$scratch/custom-rec.json" "$scratch/local.prepublish.lock"
 
+# Fault injection: if lock creation fails (e.g., symlink at $DIR.prepublish.lock),
+# a custom --record file must NOT be created.
+: > "$scratch/calls"
+ln -s "$scratch/nonexistent-lock-target" "$scratch/local.prepublish.lock"
+if ./scripts/release-publish.sh --stage-only --record "$scratch/custom-lockfail.json" v1.2.3 "$scratch/local" > /dev/null 2>&1; then
+    echo 'error: stage-only succeeded despite symlink at prepublish lock' >&2
+    exit 1
+fi
+[[ ! -e "$scratch/custom-lockfail.json" ]]
+rm -f "$scratch/local.prepublish.lock"
+
 for name in gonimbus-linux-amd64 SHA256SUMS SHA256SUMS.minisig; do
     printf poison > "$scratch/remote/$name"
     fail ./scripts/release-publish.sh v1.2.3 "$scratch/local"
