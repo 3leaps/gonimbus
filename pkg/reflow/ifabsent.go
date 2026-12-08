@@ -22,14 +22,21 @@ const (
 // IfAbsent support is unverified and the engine falls back to head-compare.
 const ifAbsentFallbackWarningCode = "REFLOW_IFABSENT_FALLBACK_ACTIVE"
 
+// ProbeErrorReasonMutationDisabled is the closed probe_error_reason reported
+// when the IfAbsent semantics probe did not run because writes are disabled
+// (dry-run or read-only mode). No probe_error_code is emitted for this case.
+const ProbeErrorReasonMutationDisabled = "mutation_disabled"
+
 // IfAbsentCapability records what the engine knows about a destination's
 // conditional-create (If-None-Match: *) support for the run, and whether the
 // head-compare fallback is active. Experimental.
 type IfAbsentCapability struct {
-	ProbeStatus    preflight.IfAbsentProbeStatus
-	Honored        *bool
-	FallbackActive bool
-	ProbeError     string
+	ProbeStatus      preflight.IfAbsentProbeStatus
+	Honored          *bool
+	FallbackActive   bool
+	ProbeError       string
+	ProbeErrorCode   string
+	ProbeErrorReason string
 }
 
 func isObjectStoreProviderID(providerID string) bool {
@@ -56,9 +63,10 @@ func dryRunIfAbsentCapability(providerID, mode string) IfAbsentCapability {
 		return IfAbsentCapability{}
 	}
 	return IfAbsentCapability{
-		ProbeStatus:    preflight.IfAbsentProbeInconclusive,
-		FallbackActive: true,
-		ProbeError:     "mutation disabled for dry-run or readonly mode",
+		ProbeStatus:      preflight.IfAbsentProbeInconclusive,
+		FallbackActive:   true,
+		ProbeError:       "mutation disabled for dry-run or readonly mode",
+		ProbeErrorReason: ProbeErrorReasonMutationDisabled,
 	}
 }
 
@@ -68,9 +76,10 @@ func liveIfAbsentCapability(ctx context.Context, dst provider.Provider, layout D
 	}
 	if readOnly {
 		return IfAbsentCapability{
-			ProbeStatus:    preflight.IfAbsentProbeInconclusive,
-			FallbackActive: true,
-			ProbeError:     "mutation disabled for dry-run or readonly mode",
+			ProbeStatus:      preflight.IfAbsentProbeInconclusive,
+			FallbackActive:   true,
+			ProbeError:       "mutation disabled for dry-run or readonly mode",
+			ProbeErrorReason: ProbeErrorReasonMutationDisabled,
 		}
 	}
 	result := preflight.ProbeIfAbsentSemantics(ctx, dst, preflight.Spec{
@@ -83,6 +92,7 @@ func liveIfAbsentCapability(ctx context.Context, dst provider.Provider, layout D
 	}
 	if result.Err != nil {
 		capability.ProbeError = SanitizeOperationCauseMessage(result.Err)
+		capability.ProbeErrorCode, capability.ProbeErrorReason = ClassifyError(result.Err)
 	}
 	capability.FallbackActive = result.Status != preflight.IfAbsentProbeHonored
 	return capability
@@ -115,6 +125,12 @@ func fallbackWarning(providerID, mode string, capability IfAbsentCapability) *Wa
 	}
 	if capability.ProbeError != "" {
 		details["probe_error"] = capability.ProbeError
+	}
+	if capability.ProbeErrorCode != "" {
+		details["probe_error_code"] = capability.ProbeErrorCode
+	}
+	if capability.ProbeErrorReason != "" {
+		details["probe_error_reason"] = capability.ProbeErrorReason
 	}
 	return &Warning{
 		Code:    ifAbsentFallbackWarningCode,

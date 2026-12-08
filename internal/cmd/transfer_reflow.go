@@ -753,7 +753,8 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	runErrs := &term.runErrs
 	noteRunError := func(err error) {
 		errorCount.Add(1)
-		runErrs.observeCode(reflowErrCode(err), time.Now().UTC())
+		code := reflowErrCode(err)
+		runErrs.observeCodeWithReason(code, reflowReasonForErr(err, code), time.Now().UTC())
 	}
 	noteRunInvalid := func() {
 		invalidCount.Add(1)
@@ -1616,7 +1617,8 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 		}
 		if err := s.Err(); err != nil {
 			inputErr = err
-			runErrs.observeInputFailure(reflowErrCode(err), time.Now().UTC())
+			code := reflowErrCode(err)
+			runErrs.observeInputFailureWithReason(code, reflowReasonForErr(err, code), time.Now().UTC())
 		}
 		if warning, ok := advisoryWarnings.CapSummaryWarning(); ok {
 			emitAdvisoryWarning(ctx, warning)
@@ -1630,7 +1632,8 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 			} else if recordFatalReflowError(inputErr) {
 				inputErr = nil
 			} else {
-				runErrs.observeInputFailure(reflowErrCode(inputErr), time.Now().UTC())
+				code := reflowErrCode(inputErr)
+				runErrs.observeInputFailureWithReason(code, reflowReasonForErr(inputErr, code), time.Now().UTC())
 			}
 		}
 	}

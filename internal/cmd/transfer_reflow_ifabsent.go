@@ -12,10 +12,12 @@ import (
 )
 
 type reflowIfAbsentCapability struct {
-	ProbeStatus    preflight.IfAbsentProbeStatus
-	Honored        *bool
-	FallbackActive bool
-	ProbeError     string
+	ProbeStatus      preflight.IfAbsentProbeStatus
+	Honored          *bool
+	FallbackActive   bool
+	ProbeError       string
+	ProbeErrorCode   string
+	ProbeErrorReason string
 }
 
 func runObjectStoreReflowDryRunPreflight(ctx context.Context, w output.Writer, dst provider.Provider, dest *reflowDestSpec) error {
@@ -82,9 +84,10 @@ func detectReflowIfAbsentCapability(ctx context.Context, dst provider.Provider, 
 	}
 	if dryRun || IsReadOnly() {
 		return reflowIfAbsentCapability{
-			ProbeStatus:    preflight.IfAbsentProbeInconclusive,
-			FallbackActive: true,
-			ProbeError:     "mutation disabled for dry-run or readonly mode",
+			ProbeStatus:      preflight.IfAbsentProbeInconclusive,
+			FallbackActive:   true,
+			ProbeError:       "mutation disabled for dry-run or readonly mode",
+			ProbeErrorReason: reflowpkg.ProbeErrorReasonMutationDisabled,
 		}
 	}
 	result := preflight.ProbeIfAbsentSemantics(ctx, dst, preflight.Spec{
@@ -97,7 +100,8 @@ func detectReflowIfAbsentCapability(ctx context.Context, dst provider.Provider, 
 		ProbeError:  "",
 	}
 	if result.Err != nil {
-		capability.ProbeError = result.Err.Error()
+		capability.ProbeError = reflowpkg.SanitizeOperationCauseMessage(result.Err)
+		capability.ProbeErrorCode, capability.ProbeErrorReason = reflowpkg.ClassifyError(result.Err)
 	}
 	capability.FallbackActive = result.Status != preflight.IfAbsentProbeHonored
 	return capability
@@ -119,6 +123,12 @@ func emitIfAbsentFallbackWarning(ctx context.Context, w *output.JSONLWriter, col
 	}
 	if capability.ProbeError != "" {
 		details["probe_error"] = capability.ProbeError
+	}
+	if capability.ProbeErrorCode != "" {
+		details["probe_error_code"] = capability.ProbeErrorCode
+	}
+	if capability.ProbeErrorReason != "" {
+		details["probe_error_reason"] = capability.ProbeErrorReason
 	}
 	return w.WriteAny(ctx, reflowpkg.WarningRecordType, reflowpkg.Warning{
 		Code:    ifAbsentFallbackWarning,

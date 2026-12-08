@@ -116,6 +116,8 @@ type SummaryRecord struct {
 	ConcurrencyStats
 	DestIfAbsentHonored     *bool            `json:"dest_ifabsent_honored"`
 	DestIfAbsentProbeStatus string           `json:"dest_ifabsent_probe_status,omitempty"`
+	ProbeErrorCode          string           `json:"probe_error_code,omitempty"`
+	ProbeErrorReason        string           `json:"probe_error_reason,omitempty"`
 	FallbackActive          bool             `json:"fallback_active"`
 	IfAbsentFallbackObjects int64            `json:"ifabsent_fallback_objects"`
 	Statuses                map[string]int64 `json:"statuses,omitempty"`

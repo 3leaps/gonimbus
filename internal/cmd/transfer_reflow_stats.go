@@ -48,6 +48,8 @@ func (s *reflowRunStats) summary(destURI string, dryRun bool, collCfg collisionC
 		ConcurrencyStats:        concurrency,
 		DestIfAbsentHonored:     capability.Honored,
 		DestIfAbsentProbeStatus: string(capability.ProbeStatus),
+		ProbeErrorCode:          capability.ProbeErrorCode,
+		ProbeErrorReason:        capability.ProbeErrorReason,
 		FallbackActive:          capability.FallbackActive,
 		IfAbsentFallbackObjects: s.fallbackObjects,
 		Statuses:                cloneInt64Map(s.statuses),

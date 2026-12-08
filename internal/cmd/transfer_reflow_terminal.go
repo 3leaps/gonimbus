@@ -60,10 +60,11 @@ func reflowClassForCode(code string) opcheckpoint.ErrorClass {
 type reflowRunErrors struct {
 	mu sync.Mutex
 
-	set   bool
-	class opcheckpoint.ErrorClass
-	code  string
-	at    time.Time
+	set    bool
+	class  opcheckpoint.ErrorClass
+	code   string
+	reason string
+	at     time.Time
 
 	firstInvalidAt time.Time
 
@@ -73,8 +74,15 @@ type reflowRunErrors struct {
 }
 
 func (r *reflowRunErrors) observeCode(code string, at time.Time) {
+	r.observeCodeWithReason(code, "", at)
+}
+
+func (r *reflowRunErrors) observeCodeWithReason(code, reason string, at time.Time) {
 	if code == "" {
 		code = output.ErrCodeInternal
+	}
+	if reason == "" {
+		reason = reflowReasonForErrCode(code)
 	}
 	class := reflowClassForCode(code)
 	r.mu.Lock()
@@ -88,6 +96,7 @@ func (r *reflowRunErrors) observeCode(code string, at time.Time) {
 	r.set = true
 	r.class = class
 	r.code = code
+	r.reason = reason
 	r.at = at
 }
 
@@ -101,7 +110,11 @@ func (r *reflowRunErrors) observeInvalid(at time.Time) {
 
 // observeInputFailure records a failure of the input stream itself.
 func (r *reflowRunErrors) observeInputFailure(code string, at time.Time) {
-	r.observeCode(code, at)
+	r.observeInputFailureWithReason(code, "", at)
+}
+
+func (r *reflowRunErrors) observeInputFailureWithReason(code, reason string, at time.Time) {
+	r.observeCodeWithReason(code, reason, at)
 	r.mu.Lock()
 	r.inputAborted = true
 	r.mu.Unlock()
@@ -123,9 +136,13 @@ func (r *reflowRunErrors) terminal() (class opcheckpoint.ErrorClass, cause *opch
 		if r.inputAborted {
 			message = "reflow input could not be read (" + r.code + ")"
 		}
+		reason := r.reason
+		if reason == "" {
+			reason = reflowReasonForErrCode(r.code)
+		}
 		return r.class, &opcheckpoint.ErrorCause{
 			Code:        r.code,
-			Reason:      reflowReasonForErrCode(r.code),
+			Reason:      reason,
 			Message:     message,
 			Resumable:   false,
 			Disposition: disposition,
@@ -291,7 +308,7 @@ func (st *reflowTerminalState) emitFallback(out io.Writer, err error) {
 	class := reflowClassForCode(code)
 	cause := &opcheckpoint.ErrorCause{
 		Code:        code,
-		Reason:      reflowReasonForErrCode(code),
+		Reason:      reflowReasonForErr(err, code),
 		Message:     reflowFallbackCauseMessage(err),
 		Resumable:   false,
 		Disposition: reflowOperationCauseDispositionNoCheckpt,

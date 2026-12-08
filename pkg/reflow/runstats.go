@@ -57,6 +57,8 @@ func (s *runStats) summary(destURI, collisionMode string, dryRun bool, capabilit
 		ConcurrencyStats:        concurrency,
 		DestIfAbsentHonored:     capability.Honored,
 		DestIfAbsentProbeStatus: string(capability.ProbeStatus),
+		ProbeErrorCode:          capability.ProbeErrorCode,
+		ProbeErrorReason:        capability.ProbeErrorReason,
 		FallbackActive:          capability.FallbackActive,
 		IfAbsentFallbackObjects: s.fallbackItems,
 		Statuses:                cloneInt64Map(s.statuses),

@@ -1,6 +1,7 @@
 package reflow
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -116,4 +117,88 @@ func TestSanitizeDetailsRedactsSensitiveFields(t *testing.T) {
 
 func TestSanitizeDetailsNil(t *testing.T) {
 	require.Nil(t, sanitizeDetails(nil))
+}
+
+func TestSanitizeDetailsSuppressesEscapedCredentialPayload(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload string
+		secret  string
+	}{
+		{
+			name:    "escaped client_secret value",
+			payload: `{"client_secret":"prefix\\FAKE-SECRET"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "80 escaped tabs before Bearer",
+			payload: `{"Authorization":"` + strings.Repeat(`\t`, 80) + `Bearer FAKE-SECRET"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "80 literal spaces before Bearer",
+			payload: `{"Authorization":"` + strings.Repeat(" ", 80) + `Bearer FAKE-SECRET"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "token key-value with semicolon suffix",
+			payload: `token="prefix;FAKE-SECRET"`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "80 escaped backspaces before Bearer",
+			payload: `{"Authorization":"` + strings.Repeat(`\b`, 80) + `Bearer FAKE-SECRET"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "quoted json token",
+			payload: `{"token":"FAKE-SECRET"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "quoted json x-amz-security-token",
+			payload: `{"x-amz-security-token":"FAKE-SECRET"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "escaped json x-amz-security-token",
+			payload: `{\"x-amz-security-token\":\"FAKE-SECRET\"}`,
+			secret:  "FAKE-SECRET",
+		},
+		{
+			name:    "unicode-escaped unix credential cache path",
+			payload: `open /home/someone/\u002eaws/sso/cache/FAKE-CACHE.json: denied`,
+			secret:  "FAKE-CACHE",
+		},
+		{
+			name:    "unicode-escaped windows credential cache path",
+			payload: `open C:\\Users\\someone\\\u002eaws\\sso\\cache\\FAKE-WINCACHE.json: denied`,
+			secret:  "FAKE-WINCACHE",
+		},
+		{
+			name:    "json array value for x-amz-security-token",
+			payload: `{"x-amz-security-token":["FAKE-ARRAY-SECRET"]}`,
+			secret:  "FAKE-ARRAY-SECRET",
+		},
+		{
+			name:    "json object value for token",
+			payload: `{"token":{"nested":"FAKE-OBJECT-SECRET"}}`,
+			secret:  "FAKE-OBJECT-SECRET",
+		},
+		{
+			name:    "json numeric value for sig",
+			payload: `{"sig":123456}`,
+			secret:  "123456",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := sanitizeDetails(map[string]any{"probe_error": tc.payload})
+			got, ok := out["probe_error"].(string)
+			require.True(t, ok)
+			require.NotContains(t, got, tc.secret)
+			require.Equal(t, "redacted", got)
+		})
+	}
 }

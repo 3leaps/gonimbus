@@ -106,13 +106,11 @@ func sanitizeDetailValue(key string, value any) any {
 		if uriDetailKeys[strings.ToLower(key)] {
 			return sanitizeSourceURI(v)
 		}
-		// Redact only when credential material is detected, so benign values pass
-		// through verbatim. Detection spans the needle/URL set plus the key-value
-		// (token=..., x-amz-signature=...) and bearer patterns the redactor strips.
-		if operationCauseContainsCredentialMaterial(v) ||
-			operationCauseKeyValuePattern.MatchString(v) ||
-			operationCauseBearerPattern.MatchString(v) {
-			return redactOperationCauseMessage(v)
+		// Suppress the entire string when credential material or a credential
+		// cache path is detected so escaped or partial regex replacements
+		// cannot leave secret suffixes behind.
+		if operationCauseContainsCredentialMaterial(v) || operationCauseContainsCredentialPath(v) {
+			return "redacted"
 		}
 		return v
 	case map[string]any:

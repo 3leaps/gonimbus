@@ -2070,7 +2070,7 @@ func failedRecordReason(err error, code string, collision *CollisionInfo) string
 		return "not_found"
 	}
 	if collision == nil {
-		return reflowReasonForErrCode(code)
+		return reflowReasonForErr(err, code)
 	}
 	if collision.Kind == collisionDuplicate {
 		return "collision.exists.duplicate"
