@@ -113,12 +113,12 @@ case "$1 $2" in
     ;;
 "release verify")
     [[ "${FIXTURE_ATT_FAIL:-0}" == 0 ]] || exit 1
-    python3 - "$FIXTURE_DRAFT" "$(printf '%040d' 1)" "${FIXTURE_ATT_BAD_ASSET:-0}" "${FIXTURE_ATT_DBID:-42}" "${FIXTURE_ATT_EXTRA_SUBJ:-0}" << 'PY'
+    python3 - "$FIXTURE_DRAFT" "$(printf '%040d' 1)" "${FIXTURE_ATT_BAD_ASSET:-0}" "${FIXTURE_ATT_DBID:-42}" "${FIXTURE_ATT_EXTRA_SUBJ:-0}" "${FIXTURE_ATT_DBID_INT:-0}" << 'PY'
 import hashlib, json, pathlib, sys
 draft = pathlib.Path(sys.argv[1])
 obj = sys.argv[2]
 bad = sys.argv[3] == "1"
-dbid = int(sys.argv[4])
+dbid = int(sys.argv[4]) if sys.argv[6] == "1" else sys.argv[4]
 extra_subj = sys.argv[5] == "1"
 subjects = [{"uri": "pkg:github/3leaps/gonimbus@v1.2.3", "digest": {"sha1": obj}}]
 for p in sorted(draft.iterdir()):
@@ -580,6 +580,12 @@ stage
 rc=0
 (cd "$repo" && FIXTURE_ATT_DBID=999 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
 [[ "$rc" == 5 ]] || { echo "error: expected exit 5 on attestation databaseId mismatch, got $rc" >&2; exit 1; }
+stage
+rc=0
+(cd "$repo" && FIXTURE_ATT_DBID=042 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?
+[[ "$rc" == 5 ]] || { echo "error: expected exit 5 on non-canonical string databaseId, got $rc" >&2; exit 1; }
+stage
+(cd "$repo" && FIXTURE_ATT_DBID_INT=1 ./scripts/release-publish.sh v1.2.3 "$d") > /dev/null
 stage
 rc=0
 (cd "$repo" && FIXTURE_ATT_EXTRA_SUBJ=1 ./scripts/release-publish.sh v1.2.3 "$d") > "$scratch/out" 2>&1 || rc=$?

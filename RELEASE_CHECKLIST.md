@@ -138,7 +138,7 @@ GitHub Release. A green tag workflow is not release authorization.
   ```bash
   export GONIMBUS_RELEASE_TAG=v<version>
   export GONIMBUS_RELEASE_ANCHOR_FILE=<abs-path-outside-repo>
-  export RELEASE_RUN_ID=<run id> RELEASE_RUN_ATTEMPT=<attempt>
+  export GONIMBUS_RELEASE_RUN_ID=<run id> GONIMBUS_RELEASE_RUN_ATTEMPT=<attempt>
   make release-clean
   make release-download
   make release-verify-checksums
@@ -152,7 +152,7 @@ GitHub Release. A green tag workflow is not release authorization.
 - [ ] Verify signatures (both minisign and exact signing-subkey OpenPGP signatures on `SHA256SUMS` and `SHA512SUMS`): `make release-verify-signatures`
 - [ ] Stage notes: `make release-notes`
 - [ ] Upload provenance assets (`SHA256SUMS`, `SHA512SUMS`, `.minisig`, `.asc`, both public keys, both fingerprint anchor files, and `release-notes-v<version>.md`) to the draft: `make release-upload`
-- [ ] Preserve the package-manager URL and SHA256 block printed by `make release-upload`
+- [ ] Preserve the package-manager release asset URLs and digests from `dist/release/SHA256SUMS`
 - [ ] Promote the draft after byte-verifying a pre-promote download against the local signed set and assert GitHub immutable release state (`.draft == false` and `.immutable == true`): `make release-publish`
 - [ ] Clean-room download and full verification of the published immutable GitHub release into `dist/published` (verifies `.draft == false`, `.immutable == true`, exact 16-asset set and digests, tagged-commit blob parity for public keys/anchors/notes, Decernor fingerprint verify, and minisign + OpenPGP signatures): `make release-stage-published`
 

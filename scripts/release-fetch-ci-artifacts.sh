@@ -45,10 +45,12 @@ fi
 python3 -B -E "$root/scripts/release-workflow-pin.py" verify-commit "$commit" > /dev/null ||
     die "release workflow pin check failed at tagged commit $commit"
 # The maintainer names the exact run and attempt (re-runs share a run id), or
-# when neither RELEASE_RUN_ID nor RELEASE_RUN_ATTEMPT is set in the environment,
-# deterministically selects the single successful push-triggered release.yml run
-# for this tag on the tagged commit.
-if [[ -z "${RELEASE_RUN_ID+x}" && -z "${RELEASE_RUN_ATTEMPT+x}" ]]; then
+# when neither GONIMBUS_RELEASE_RUN_* nor RELEASE_RUN_* is set in the
+# environment, deterministically selects the single successful push-triggered
+# release.yml run for this tag on the tagged commit. GONIMBUS_RELEASE_RUN_*
+# takes precedence over legacy RELEASE_RUN_* when set.
+if [[ -n "${GONIMBUS_RELEASE_RUN_ID:-}" || -n "${GONIMBUS_RELEASE_RUN_ATTEMPT:-}" ]] ||
+    [[ -z "${RELEASE_RUN_ID+x}" && -z "${RELEASE_RUN_ATTEMPT+x}" ]]; then
     runs="$(release_gh run list --repo 3leaps/gonimbus --workflow release.yml --branch "$tag" --limit 100 \
         --json databaseId,headSha,conclusion,event \
         --jq "[.[] | select(.headSha == \"$commit\" and .conclusion == \"success\" and .event == \"push\") | .databaseId]")" ||

@@ -120,6 +120,6 @@ files=()
 for want in ${expected[@]+"${expected[@]}"} ${manifests[@]+"${manifests[@]}"}; do
     files+=("$src/$want")
 done
-release_gh release create "$tag" --repo "$repo" --verify-tag --draft \
+release_gh release create "$tag" --repo "$repo" --verify-tag --target "$anchor_commit" --draft \
     --title "$tag" --notes-file "$notes" ${files[@]+"${files[@]}"}
 echo "[ok] draft release $tag created from ${#expected[@]} verified package(s)"
