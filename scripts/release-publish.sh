@@ -707,7 +707,12 @@ for entry in entries:
         continue
     if 'databaseId' in pred and pred['databaseId'] is not None:
         dbid = pred['databaseId']
-        if not isinstance(dbid, int) or isinstance(dbid, bool) or dbid != expected_release_id:
+        if isinstance(dbid, bool):
+            continue
+        if isinstance(dbid, str):
+            if dbid != str(expected_release_id):
+                continue
+        elif not isinstance(dbid, int) or dbid != expected_release_id:
             continue
     if 'purl' in pred and pred['purl'] is not None:
         if pred['purl'] != expected_uri:

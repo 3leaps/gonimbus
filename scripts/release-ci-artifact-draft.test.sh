@@ -86,6 +86,15 @@ case "$1 $2" in
     [[ -n "$body" ]] || exit 1
     if [[ -n "$jq_filter" ]]; then jq -c "$jq_filter" <<< "$body"; else printf '%s\n' "$body"; fi
     ;;
+"run list")
+    jq_filter=""
+    while [[ $# -gt 0 ]]; do
+        [[ "$1" == --jq ]] && { jq_filter="$2"; shift 2; continue; }
+        shift
+    done
+    body="$(jq -n --arg c "$FIXTURE_COMMIT" '[{databaseId: 11, headSha: $c, conclusion: "success", event: "push"}]')"
+    if [[ -n "$jq_filter" ]]; then jq -c "$jq_filter" <<< "$body"; else printf '%s\n' "$body"; fi
+    ;;
 "run download")
     dir=""
     name=""
@@ -365,12 +374,12 @@ draft_fail 'differs from the tagged commit'
 git -C "$repo" checkout -q -- docs/releases/v1.2.3.md
 
 # Valid creation: exactly the five archives plus both manifests, re-verified
-# immediately before the create call.
+# immediately before the create call and pinned to the anchored commit.
 stage "$d"
 : > "$FIXTURE_LOG"
 (cd "$repo" && ./scripts/release-create-draft.sh v1.2.3 "$d") > /dev/null
 create="$(grep '^release create' "$FIXTURE_LOG")"
-[[ "$create" == *' --verify-tag --draft '* ]]
+[[ "$create" == *" --verify-tag --target $commit --draft "* ]]
 [[ "$create" == *"--notes-file $repo/docs/releases/v1.2.3.md"* || "$create" == *'--notes-file '*'/docs/releases/v1.2.3.md'* ]]
 [[ "$create" != *'--generate-notes'* ]]
 [[ "$(grep -o 'gonimbus-\(linux\|darwin\|windows\)-\(amd64\|arm64\)\(\.exe\)\?' <<< "$create" | sort -u | wc -l | tr -d ' ')" == 5 ]]
@@ -378,4 +387,9 @@ create="$(grep '^release create' "$FIXTURE_LOG")"
 [[ "$(grep -n '' "$FIXTURE_LOG" | grep -E 'reverify|release create' | cut -d: -f2 | head -1)" == reverify* ]]
 # The pre-API re-verification is bound to exactly the staged anchor.
 grep -q "^reverify v1.2.3 expect=$object/$commit\$" "$FIXTURE_LOG"
+
+# GONIMBUS_RELEASE_RUN_ID / GONIMBUS_RELEASE_RUN_ATTEMPT take precedence over ambient RELEASE_RUN_*.
+reset_listings
+(cd "$repo" && FIXTURE_ATTEMPT="$good" FIXTURE_LATEST=2 RELEASE_RUN_ID='' RELEASE_RUN_ATTEMPT='' GONIMBUS_RELEASE_RUN_ID=11 GONIMBUS_RELEASE_RUN_ATTEMPT=2 ./scripts/release-fetch-ci-artifacts.sh v1.2.3 "$scratch/gonimbus-run-env") > /dev/null
+[[ -f "$scratch/gonimbus-run-env/gonimbus-linux-amd64" ]]
 echo '[ok] CI-artifact fetch and local draft controls passed'
