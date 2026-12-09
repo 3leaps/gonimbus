@@ -1,0 +1,382 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/bmatcuk/doublestar/v4"
+	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/require"
+
+	"github.com/3leaps/gonimbus/pkg/output"
+	"github.com/3leaps/gonimbus/pkg/probe"
+	"github.com/3leaps/gonimbus/pkg/provider"
+	"github.com/3leaps/gonimbus/pkg/uri"
+)
+
+type patternFixtureEntry struct {
+	relKey string
+	body   []byte
+}
+
+func patternKeyShapeFixture() []patternFixtureEntry {
+	return []patternFixtureEntry{
+		{relKey: "a.dat", body: []byte("tag=ok\n")},
+		{relKey: "x/a.dat", body: []byte("tag=ok\n")},
+		{relKey: ".a.dat", body: []byte("tag=ok\n")},
+		{relKey: ".tmp/a.dat", body: []byte("tag=ok\n")},
+		{relKey: "x/.h/a.dat", body: []byte("tag=ok\n")},
+		{relKey: "a.dat/", body: nil},
+		{relKey: "x/a.dat/", body: nil},
+		{relKey: "x/", body: nil},
+		{relKey: "b.txt", body: []byte("tag=ok\n")},
+		{relKey: "a.datx", body: []byte("tag=ok\n")},
+	}
+}
+
+type patternKeyShapeCase struct {
+	name          string
+	suffix        string
+	includeHidden bool
+	expectedRel   []string
+}
+
+func patternKeyShapeCases() []patternKeyShapeCase {
+	t2 := []string{"a.dat", "x/a.dat"}
+	t3 := append(append([]string(nil), t2...), ".a.dat", ".tmp/a.dat", "x/.h/a.dat")
+	t4 := append(append([]string(nil), t2...), "a.dat/", "x/a.dat/")
+	t5 := append(append([]string(nil), t3...), "a.dat/", "x/a.dat/")
+	t6 := append(append([]string(nil), t4...), "b.txt")
+
+	all := make([]string, 0, len(patternKeyShapeFixture()))
+	for _, entry := range patternKeyShapeFixture() {
+		all = append(all, entry.relKey)
+	}
+
+	return []patternKeyShapeCase{
+		{name: "T1_prefix", suffix: "", includeHidden: false, expectedRel: all},
+		{name: "T2_glob_default", suffix: "**/*.dat", includeHidden: false, expectedRel: t2},
+		{name: "T3_glob_include_hidden", suffix: "**/*.dat", includeHidden: true, expectedRel: t3},
+		{name: "T4_glob_slash_brace_default", suffix: "**/*.dat{,/}", includeHidden: false, expectedRel: t4},
+		{name: "T5_glob_slash_brace_include_hidden", suffix: "**/*.dat{,/}", includeHidden: true, expectedRel: t5},
+		{name: "T6_glob_multi_ext_slash_brace", suffix: "**/*.{dat,txt}{,/}", includeHidden: false, expectedRel: t6},
+	}
+}
+
+// countingMemoryProbeProvider holds an exact key map (including a key and the
+// same name ending in '/') and records every List prefix requested.
+type countingMemoryProbeProvider struct {
+	mu           sync.Mutex
+	objects      map[string][]byte
+	listPrefixes []string
+}
+
+func newCountingMemoryProbeProvider(prefix string, entries []patternFixtureEntry) *countingMemoryProbeProvider {
+	objs := make(map[string][]byte, len(entries))
+	for _, e := range entries {
+		objs[prefix+e.relKey] = append([]byte(nil), e.body...)
+	}
+	return &countingMemoryProbeProvider{objects: objs}
+}
+
+func (p *countingMemoryProbeProvider) List(_ context.Context, opts provider.ListOptions) (*provider.ListResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.listPrefixes = append(p.listPrefixes, opts.Prefix)
+
+	keys := make([]string, 0, len(p.objects))
+	for k := range p.objects {
+		if strings.HasPrefix(k, opts.Prefix) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+
+	out := make([]provider.ObjectSummary, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, provider.ObjectSummary{
+			Key:          k,
+			Size:         int64(len(p.objects[k])),
+			LastModified: time.Unix(1700000000, 0).UTC(),
+		})
+	}
+	return &provider.ListResult{Objects: out}, nil
+}
+
+func (p *countingMemoryProbeProvider) Head(_ context.Context, key string) (*provider.ObjectMeta, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	data, ok := p.objects[key]
+	if !ok {
+		return nil, provider.ErrNotFound
+	}
+	return &provider.ObjectMeta{
+		ObjectSummary: provider.ObjectSummary{
+			Key:          key,
+			Size:         int64(len(data)),
+			LastModified: time.Unix(1700000000, 0).UTC(),
+		},
+	}, nil
+}
+
+func (p *countingMemoryProbeProvider) GetRange(_ context.Context, key string, start, endInclusive int64) (io.ReadCloser, int64, error) {
+	p.mu.Lock()
+	data, ok := p.objects[key]
+	p.mu.Unlock()
+	if !ok {
+		return nil, 0, provider.ErrNotFound
+	}
+	if len(data) == 0 || start >= int64(len(data)) {
+		return io.NopCloser(bytes.NewReader(nil)), 0, nil
+	}
+	if endInclusive >= int64(len(data)) {
+		endInclusive = int64(len(data)) - 1
+	}
+	b := data[start : endInclusive+1]
+	return io.NopCloser(bytes.NewReader(b)), int64(len(b)), nil
+}
+
+func (p *countingMemoryProbeProvider) GetObject(_ context.Context, key string) (io.ReadCloser, int64, error) {
+	p.mu.Lock()
+	data, ok := p.objects[key]
+	p.mu.Unlock()
+	if !ok {
+		return nil, 0, provider.ErrNotFound
+	}
+	return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
+}
+
+func (p *countingMemoryProbeProvider) Close() error { return nil }
+
+func (p *countingMemoryProbeProvider) recordedListPrefixes() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.listPrefixes...)
+}
+
+func writeOptionalTagProbeConfig(t *testing.T) string {
+	t.Helper()
+	cfgPath := filepath.Join(t.TempDir(), "probe.yaml")
+	const cfgYAML = `extract:
+  - name: tag
+    type: regex
+    pattern: 'tag=([a-z]+)'
+    group: 1
+    required: false
+`
+	require.NoError(t, os.WriteFile(cfgPath, []byte(cfgYAML), 0o600))
+	return cfgPath
+}
+
+func runContentProbeCLIForPatternTest(t *testing.T, prov contentProbeProvider, cfgPath, stdinData string, includeHidden bool) (string, error) {
+	t.Helper()
+
+	oldStdin := contentProbeStdin
+	oldConcurrency := contentProbeConcurrency
+	oldBytes := contentProbeBytes
+	oldConfig := contentProbeConfigPath
+	oldEmit := contentProbeEmit
+	oldRewrite := contentProbeRewriteFrom
+	oldIncludeHidden := contentProbeIncludeHidden
+	oldProvider := newContentProbeProvider
+	oldChanged := make(map[string]bool)
+	contentProbeCmd.Flags().VisitAll(func(f *pflag.Flag) {
+		oldChanged[f.Name] = f.Changed
+	})
+	t.Cleanup(func() {
+		contentProbeStdin = oldStdin
+		contentProbeConcurrency = oldConcurrency
+		contentProbeBytes = oldBytes
+		contentProbeConfigPath = oldConfig
+		contentProbeEmit = oldEmit
+		contentProbeRewriteFrom = oldRewrite
+		contentProbeIncludeHidden = oldIncludeHidden
+		newContentProbeProvider = oldProvider
+		contentProbeCmd.Flags().VisitAll(func(f *pflag.Flag) {
+			f.Changed = oldChanged[f.Name]
+		})
+		contentProbeCmd.SetIn(nil)
+		contentProbeCmd.SetOut(nil)
+		contentProbeCmd.SetErr(nil)
+		contentProbeCmd.SetArgs(nil)
+	})
+
+	// Reset flags to defaults before parsing through Cobra so the real flag
+	// definition (--include-hidden, --stdin, --config, --emit) is exercised.
+	contentProbeStdin = false
+	contentProbeConcurrency = 2
+	contentProbeBytes = 4096
+	contentProbeConfigPath = ""
+	contentProbeEmit = "reflow-input"
+	contentProbeRewriteFrom = ""
+	contentProbeIncludeHidden = false
+	newContentProbeProvider = func(context.Context, *uri.ObjectURI, int) (contentProbeProvider, error) {
+		return prov, nil
+	}
+
+	args := []string{
+		"--stdin",
+		"--config", cfgPath,
+		"--emit", "reflow-input",
+		"--bytes", "0",
+		"--concurrency", "2",
+	}
+	if includeHidden {
+		args = append(args, "--include-hidden")
+	}
+
+	require.NoError(t, contentProbeCmd.Flags().Parse(args))
+	contentProbeCmd.SetContext(context.Background())
+	contentProbeCmd.SetIn(strings.NewReader(stdinData))
+	var outBuf bytes.Buffer
+	contentProbeCmd.SetOut(&outBuf)
+	err := runContentProbe(contentProbeCmd, nil)
+	return outBuf.String(), err
+}
+
+func parseProbeSelectedRelKeys(t *testing.T, stdout, prefix string) ([]string, probe.Summary) {
+	t.Helper()
+	return parseProbeSelectedRelKeysWithSanitizer(t, stdout, prefix, nil)
+}
+
+func parseProbeSelectedRelKeysWithSanitizer(t *testing.T, stdout, prefix string, sanitize func(string) string) ([]string, probe.Summary) {
+	t.Helper()
+
+	var (
+		keys       []string
+		summary    probe.Summary
+		hasSummary bool
+	)
+	for _, rawLine := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		var env output.Record
+		require.NoError(t, json.Unmarshal([]byte(line), &env))
+		switch env.Type {
+		case "gonimbus.reflow.input.v1":
+			var rec reflowInputRecord
+			require.NoError(t, json.Unmarshal(env.Data, &rec))
+			require.True(t, strings.HasPrefix(rec.SourceKey, prefix), "selected key must stay under fixture prefix")
+			keys = append(keys, strings.TrimPrefix(rec.SourceKey, prefix))
+		case probe.SummaryRecordType:
+			s, err := probe.ParseSummary(env.Data)
+			require.NoError(t, err)
+			summary = s
+			hasSummary = true
+		case output.TypeError:
+			msg := line
+			if sanitize != nil {
+				msg = sanitize(msg)
+			}
+			t.Fatalf("unexpected error record in probe output: %s", msg)
+		}
+	}
+	require.True(t, hasSummary, "probe output must end with summary record")
+	sort.Strings(keys)
+	return keys, summary
+}
+
+func TestContentProbePatternKeyShapesAndIncludeHidden(t *testing.T) {
+	const prefix = "p/"
+	cfgPath := writeOptionalTagProbeConfig(t)
+	fixture := patternKeyShapeFixture()
+	cases := patternKeyShapeCases()
+
+	var t1Keys, t3Keys []string
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prov := newCountingMemoryProbeProvider(prefix, fixture)
+			inputURI := "s3://test-bucket/" + prefix + tc.suffix + "\n"
+
+			stdout, err := runContentProbeCLIForPatternTest(t, prov, cfgPath, inputURI, tc.includeHidden)
+			require.NoError(t, err)
+
+			gotKeys, summary := parseProbeSelectedRelKeys(t, stdout, prefix)
+			require.Equal(t, 0, summary.ExitCode)
+			require.Zero(t, summary.Errors)
+			require.ElementsMatch(t, tc.expectedRel, gotKeys)
+
+			// Each pattern (and prefix) input lists its derived literal prefix
+			// exactly once and nothing else, with or without --include-hidden.
+			require.Equal(t, []string{prefix}, prov.recordedListPrefixes())
+
+			if tc.name == "T1_prefix" {
+				t1Keys = gotKeys
+			}
+			if tc.name == "T3_glob_include_hidden" {
+				t3Keys = gotKeys
+			}
+		})
+	}
+
+	// Computed equivalence: T3 equals T1 filtered by "text after the last '/'
+	// matches the basename glob under the engine's glob semantics".
+	require.NotEmpty(t, t1Keys)
+	var computedT3 []string
+	for _, k := range t1Keys {
+		afterLastSlash := k
+		if idx := strings.LastIndex(k, "/"); idx >= 0 {
+			afterLastSlash = k[idx+1:]
+		}
+		matched, err := doublestar.Match("*.dat", afterLastSlash)
+		require.NoError(t, err)
+		if matched {
+			computedT3 = append(computedT3, k)
+		}
+	}
+	require.ElementsMatch(t, computedT3, t3Keys)
+}
+
+func TestContentProbeIncludeHiddenNoOpOnNonPatternInputsAndCommandWide(t *testing.T) {
+	const prefix = "p/"
+	cfgPath := writeOptionalTagProbeConfig(t)
+	fixture := patternKeyShapeFixture()
+
+	t.Run("prefix_and_exact_with_include_hidden", func(t *testing.T) {
+		prov := newCountingMemoryProbeProvider(prefix, fixture)
+		stdinData := "s3://test-bucket/" + prefix + "\n" + "s3://test-bucket/" + prefix + ".a.dat\n"
+
+		stdout, err := runContentProbeCLIForPatternTest(t, prov, cfgPath, stdinData, true)
+		require.NoError(t, err)
+
+		gotKeys, summary := parseProbeSelectedRelKeys(t, stdout, prefix)
+		require.Equal(t, 0, summary.ExitCode)
+		require.Zero(t, summary.Errors)
+		// 10 keys from prefix + 1 exact key = 11 emitted records.
+		require.Len(t, gotKeys, len(fixture)+1)
+		require.Equal(t, []string{prefix}, prov.recordedListPrefixes())
+	})
+
+	t.Run("command_wide_multiple_pattern_lines", func(t *testing.T) {
+		// Include a hidden .txt key selected exclusively by the second pattern
+		// so the test proves --include-hidden applies beyond the first pattern.
+		extended := append(append([]patternFixtureEntry(nil), fixture...),
+			patternFixtureEntry{relKey: ".hidden.txt", body: []byte("tag=ok\n")},
+		)
+		prov := newCountingMemoryProbeProvider(prefix, extended)
+		stdinData := "s3://test-bucket/" + prefix + "**/*.dat\n" +
+			"s3://test-bucket/" + prefix + "**/*.txt\n"
+
+		stdout, err := runContentProbeCLIForPatternTest(t, prov, cfgPath, stdinData, true)
+		require.NoError(t, err)
+
+		gotKeys, summary := parseProbeSelectedRelKeys(t, stdout, prefix)
+		require.Equal(t, 0, summary.ExitCode)
+		require.Zero(t, summary.Errors)
+		require.ElementsMatch(t, []string{"a.dat", "x/a.dat", ".a.dat", ".tmp/a.dat", "x/.h/a.dat", "b.txt", ".hidden.txt"}, gotKeys)
+		// One listing per pattern input.
+		require.Equal(t, []string{prefix, prefix}, prov.recordedListPrefixes())
+	})
+}
