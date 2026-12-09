@@ -87,10 +87,14 @@ func TestAggregateListConcurrencyCeiling(t *testing.T) {
 // across lanes. A per-lane limiter would let N lanes each issue the configured
 // rate, multiplying the operator's ceiling rather than honouring it.
 func TestAggregateRequestRateCeiling(t *testing.T) {
-	const rateLimit = 200.0
+	// Keep the token interval (40ms at 25 req/s) well above CI/race scheduling
+	// and SQLite journal overhead so the run-global limiter genuinely binds
+	// (~0.9s window for 24 pages), while a per-lane limiter (6*25 = 150 req/s)
+	// still breaches the ceiling by ~5x.
+	const rateLimit = 25.0
 
 	res, err := Run(context.Background(), RunSpec{
-		Corpus:      Corpus{Prefixes: 12, ObjectsPerPrefix: 400, PageSize: 100},
+		Corpus:      Corpus{Prefixes: 12, ObjectsPerPrefix: 200, PageSize: 100},
 		Lanes:       6,
 		Concurrency: 8,
 		RateLimit:   rateLimit,
