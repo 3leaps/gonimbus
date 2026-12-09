@@ -179,6 +179,21 @@ func writeOptionalTagProbeConfig(t *testing.T) string {
 
 func runContentProbeCLIForPatternTest(t *testing.T, prov contentProbeProvider, cfgPath, stdinData string, includeHidden bool) (string, error) {
 	t.Helper()
+	args := []string{
+		"--stdin",
+		"--config", cfgPath,
+		"--emit", "reflow-input",
+		"--bytes", "0",
+		"--concurrency", "2",
+	}
+	if includeHidden {
+		args = append(args, "--include-hidden")
+	}
+	return runContentProbeCLIForPatternTestWithArgs(t, prov, stdinData, args)
+}
+
+func runContentProbeCLIForPatternTestWithArgs(t *testing.T, prov contentProbeProvider, stdinData string, args []string) (string, error) {
+	t.Helper()
 
 	oldStdin := contentProbeStdin
 	oldConcurrency := contentProbeConcurrency
@@ -213,7 +228,7 @@ func runContentProbeCLIForPatternTest(t *testing.T, prov contentProbeProvider, c
 	// Reset flags to defaults before parsing through Cobra so the real flag
 	// definition (--include-hidden, --stdin, --config, --emit) is exercised.
 	contentProbeStdin = false
-	contentProbeConcurrency = 2
+	contentProbeConcurrency = 16
 	contentProbeBytes = 4096
 	contentProbeConfigPath = ""
 	contentProbeEmit = "reflow-input"
@@ -221,17 +236,6 @@ func runContentProbeCLIForPatternTest(t *testing.T, prov contentProbeProvider, c
 	contentProbeIncludeHidden = false
 	newContentProbeProvider = func(context.Context, *uri.ObjectURI, int) (contentProbeProvider, error) {
 		return prov, nil
-	}
-
-	args := []string{
-		"--stdin",
-		"--config", cfgPath,
-		"--emit", "reflow-input",
-		"--bytes", "0",
-		"--concurrency", "2",
-	}
-	if includeHidden {
-		args = append(args, "--include-hidden")
 	}
 
 	require.NoError(t, contentProbeCmd.Flags().Parse(args))
@@ -379,4 +383,77 @@ func TestContentProbeIncludeHiddenNoOpOnNonPatternInputsAndCommandWide(t *testin
 		// One listing per pattern input.
 		require.Equal(t, []string{prefix, prefix}, prov.recordedListPrefixes())
 	})
+}
+
+func normalizeContentProbeGoldenJSONL(t *testing.T, stdout string) string {
+	t.Helper()
+
+	rawLines := strings.Split(strings.TrimSuffix(stdout, "\n"), "\n")
+	require.NotEmpty(t, rawLines)
+
+	var (
+		sharedJobID string
+		outLines    = make([]string, 0, len(rawLines))
+	)
+	for _, rawLine := range rawLines {
+		var obj map[string]any
+		require.NoError(t, json.Unmarshal([]byte(rawLine), &obj))
+
+		tsVal, ok := obj["ts"].(string)
+		require.True(t, ok, "record must carry string ts")
+		_, err := time.Parse(time.RFC3339Nano, tsVal)
+		require.NoError(t, err, "ts must be valid RFC3339")
+		obj["ts"] = "TS"
+
+		jobID, ok := obj["job_id"].(string)
+		require.True(t, ok && jobID != "", "record must carry non-empty job_id")
+		if sharedJobID == "" {
+			sharedJobID = jobID
+		} else {
+			require.Equal(t, sharedJobID, jobID, "all records must share one job_id")
+		}
+		obj["job_id"] = "JOB_ID"
+
+		if obj["type"] == probe.SummaryRecordType {
+			data, ok := obj["data"].(map[string]any)
+			require.True(t, ok, "summary data must be an object")
+			wallMS, ok := data["wall_ms"].(float64)
+			require.True(t, ok && wallMS >= 0, "summary wall_ms must be non-negative")
+			data["wall_ms"] = 0
+		}
+
+		canonical, err := json.Marshal(obj)
+		require.NoError(t, err)
+		outLines = append(outLines, string(canonical))
+	}
+	return strings.Join(outLines, "\n") + "\n"
+}
+
+// TestContentProbePatternT2DefaultStdoutGolden pins the exact default-path
+// stdout JSONL output for T2 (default --bytes, default --emit, no
+// --include-hidden) over the ten-key fixture with volatile fields (ts, job_id,
+// summary wall_ms) normalized.
+func TestContentProbePatternT2DefaultStdoutGolden(t *testing.T) {
+	const prefix = "p/"
+	cfgPath := writeOptionalTagProbeConfig(t)
+	prov := newCountingMemoryProbeProvider(prefix, patternKeyShapeFixture())
+
+	stdout, err := runContentProbeCLIForPatternTestWithArgs(
+		t,
+		prov,
+		"s3://test-bucket/"+prefix+"**/*.dat\n",
+		[]string{
+			"--stdin",
+			"--config", cfgPath,
+			"--concurrency", "1",
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{prefix}, prov.recordedListPrefixes())
+
+	const golden = `{"data":{"probe":{"bytes_read":7,"extractors":[{"bytes_at_resolution":7,"name":"tag","required":false,"resolved":true,"type":"regex"}],"termination_reason":"all_required_resolved"},"source_key":"p/a.dat","source_last_modified":"2023-11-14T22:13:20Z","source_size_bytes":7,"source_uri":"s3://test-bucket/p/a.dat","vars":{"tag":"ok"}},"job_id":"JOB_ID","provider":"s3","ts":"TS","type":"gonimbus.reflow.input.v1"}` + "\n" +
+		`{"data":{"probe":{"bytes_read":7,"extractors":[{"bytes_at_resolution":7,"name":"tag","required":false,"resolved":true,"type":"regex"}],"termination_reason":"all_required_resolved"},"source_key":"p/x/a.dat","source_last_modified":"2023-11-14T22:13:20Z","source_size_bytes":7,"source_uri":"s3://test-bucket/p/x/a.dat","vars":{"tag":"ok"}},"job_id":"JOB_ID","provider":"s3","ts":"TS","type":"gonimbus.reflow.input.v1"}` + "\n" +
+		`{"advisory":true,"data":{"bytes_read":14,"emitted":{"probe":0,"reflow_input":2},"enumerated":2,"errors":0,"errors_by_code":{},"exit_code":0,"inputs":1,"invalid_inputs":0,"processed":2,"routing":{"normal":2,"quarantine":0},"termination":"completed","wall_ms":0},"job_id":"JOB_ID","provider":"s3","ts":"TS","type":"gonimbus.content.probe.summary.v1"}` + "\n"
+
+	require.Equal(t, golden, normalizeContentProbeGoldenJSONL(t, stdout))
 }
