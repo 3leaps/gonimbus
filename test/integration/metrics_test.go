@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -164,16 +165,37 @@ func TestMetricsEndpoint_Integration(t *testing.T) {
 
 	elapsed := time.Since(start)
 
-	resp, err := client.Get(serverURL + "/metrics")
-	require.NoError(t, err)
-	body, readErr := io.ReadAll(resp.Body)
-	require.NoError(t, resp.Body.Close())
-	require.NoError(t, readErr)
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	// The Prometheus exporter refreshes its text snapshot asynchronously; poll
+	// briefly so loaded runners do not observe a pre-flush empty body. Require
+	// each workload endpoint on actual samples from both required metric
+	// families so scrape-generated /metrics samples or other series cannot
+	// satisfy the check.
+	workloadEndpoints := []string{"/fast", "/slow", "/error", "/health"}
+	var metricsContent string
+	require.Eventually(t, func() bool {
+		resp, err := client.Get(serverURL + "/metrics")
+		if err != nil {
+			return false
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK {
+			return false
+		}
+		metricsContent = string(body)
+		for _, ep := range workloadEndpoints {
+			if !hasMetricSampleForEndpoint(metricsContent, "test_http_requests_total", ep) ||
+				!hasMetricSampleForEndpoint(metricsContent, "test_http_request_duration_ms", ep) {
+				return false
+			}
+		}
+		return true
+	}, 3*time.Second, 25*time.Millisecond, "metrics endpoint should expose HTTP request and duration metrics for workload endpoints")
 
-	metricsContent := string(body)
-	assert.Contains(t, metricsContent, "test_http_requests_total", "Should have HTTP request metrics")
-	assert.Contains(t, metricsContent, "test_http_request_duration_ms", "Should have duration metrics")
+	for _, ep := range workloadEndpoints {
+		assert.True(t, hasMetricSampleForEndpoint(metricsContent, "test_http_requests_total", ep), "Should have HTTP request counter sample for %s", ep)
+		assert.True(t, hasMetricSampleForEndpoint(metricsContent, "test_http_request_duration_ms", ep), "Should have HTTP duration sample for %s", ep)
+	}
 	assert.True(t, elapsed < 5*time.Second, "Load test should complete in reasonable time")
 	t.Logf("Load test completed: %d requests in %v (%.2f req/s)", numRequests, elapsed, float64(numRequests)/elapsed.Seconds())
 }
@@ -201,18 +223,30 @@ func TestMetricsEndpoint_PrometheusFormat(t *testing.T) {
 	require.NoError(t, resp.Body.Close())
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 
-	resp, err = client.Get(serverURL + "/metrics")
-	require.NoError(t, err)
-	contentType := resp.Header.Get("Content-Type")
+	var (
+		contentType    string
+		metricsContent string
+	)
+	require.Eventually(t, func() bool {
+		resp, err := client.Get(serverURL + "/metrics")
+		if err != nil {
+			return false
+		}
+		ct := resp.Header.Get("Content-Type")
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK {
+			return false
+		}
+		contentType = ct
+		metricsContent = string(body)
+		return hasMetricSampleForEndpoint(metricsContent, "test_http_requests_total", "/format-test")
+	}, 3*time.Second, 25*time.Millisecond, "metrics endpoint should expose Prometheus metrics for /format-test")
 	assert.True(t,
 		contentType == "text/plain; version=0.0.4" ||
 			contentType == "text/plain; version=0.0.4; charset=utf-8",
 		"Expected Prometheus content type, got: %s", contentType)
-
-	body, readErr := io.ReadAll(resp.Body)
-	require.NoError(t, resp.Body.Close())
-	require.NoError(t, readErr)
-	metricsContent := string(body)
+	assert.True(t, hasMetricSampleForEndpoint(metricsContent, "test_http_requests_total", "/format-test"), "Should have /format-test request counter sample")
 
 	lines := strings.Split(strings.TrimSpace(metricsContent), "\n")
 	hasValidMetrics := false
@@ -284,4 +318,69 @@ func TestMetricsEndpoint_WithTelemetryDisabled(t *testing.T) {
 // Test with real command execution
 func TestMetrics_CommandIntegration(t *testing.T) {
 	t.Skip("Command integration test skipped - cmd.NewRootCommand not exported")
+}
+
+// hasMetricSampleForEndpoint reports whether body contains a valid non-comment
+// Prometheus sample line for metricFamily (exact family name or histogram
+// _bucket/_sum/_count member) with an exact endpoint="<endpoint>" label and a
+// parseable numeric sample value.
+func hasMetricSampleForEndpoint(body, metricFamily, endpoint string) bool {
+	labelNeedle := `endpoint="` + endpoint + `"`
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		openBrace := strings.IndexByte(line, '{')
+		closeBrace := strings.IndexByte(line, '}')
+		if openBrace <= 0 || closeBrace <= openBrace {
+			continue
+		}
+		name := line[:openBrace]
+		if name != metricFamily &&
+			name != metricFamily+"_bucket" &&
+			name != metricFamily+"_sum" &&
+			name != metricFamily+"_count" {
+			continue
+		}
+		// Require a parseable numeric sample value after the label block.
+		fields := strings.Fields(line[closeBrace+1:])
+		if len(fields) == 0 {
+			continue
+		}
+		if _, err := strconv.ParseFloat(fields[0], 64); err != nil {
+			continue
+		}
+		// Match exact label key=value token inside {...}.
+		for _, pair := range strings.Split(line[openBrace+1:closeBrace], ",") {
+			if strings.TrimSpace(pair) == labelNeedle {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func TestHasMetricSampleForEndpoint(t *testing.T) {
+	// Mixed-series, lookalike-label, unrelated-suffix, and missing-value
+	// negative controls must all be rejected.
+	negativeBody := strings.Join([]string{
+		`# TYPE test_http_requests_total counter`,
+		`test_http_requests_total{endpoint="/metrics",method="GET",status="200"} 1`,
+		`test_http_request_duration_ms_count{endpoint="/metrics",method="GET",status="200"} 1`,
+		`test_http_request_size_bytes{endpoint="/fast",method="GET"} 0`,
+		`test_http_requests_total{previous_endpoint="/fast",method="GET"} 1`,
+		`test_http_requests_total_backup{endpoint="/fast",method="GET"} 1`,
+		`test_http_requests_total{endpoint="/fast",method="GET"}`,
+		`test_http_requests_total{endpoint="/fast",method="GET"} notanumber`,
+	}, "\n")
+	require.False(t, hasMetricSampleForEndpoint(negativeBody, "test_http_requests_total", "/fast"))
+	require.False(t, hasMetricSampleForEndpoint(negativeBody, "test_http_request_duration_ms", "/fast"))
+
+	validBody := strings.Join([]string{
+		`test_http_requests_total{endpoint="/fast",method="GET",status="200"} 12`,
+		`test_http_request_duration_ms_sum{endpoint="/fast",method="GET",status="200"} 4.2`,
+	}, "\n")
+	require.True(t, hasMetricSampleForEndpoint(validBody, "test_http_requests_total", "/fast"))
+	require.True(t, hasMetricSampleForEndpoint(validBody, "test_http_request_duration_ms", "/fast"))
 }
