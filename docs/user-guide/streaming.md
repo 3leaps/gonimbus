@@ -369,6 +369,25 @@ gonimbus content probe --stdin --config probe.yaml --profile my-profile < uris.t
 gonimbus content probe --stdin --config probe.yaml --emit reflow-input < uris.txt
 ```
 
+#### Pattern inputs and `--include-hidden`
+
+Pattern inputs (glob URIs) exclude keys with any dot-prefixed path segment
+(such as `.a.dat` or `.tmp/a.dat`) by default, whereas prefix inputs (trailing
+`/`) and exact object URIs return them.
+
+- Pass `--include-hidden` to include dot-prefixed path segments across all
+  pattern inputs for the run (arguments and `--stdin`). Once hidden keys are
+  included, `*` matches a leading `.` (for example, `*.dat` matches `.a.dat`).
+  The flag has no effect on prefix or exact object inputs.
+- A plain basename glob such as `**/*.dat` does not match keys ending in `/`.
+  Use brace syntax to select both forms in a single listing:
+
+```bash
+# Include hidden segments and keys ending in '/'
+gonimbus content probe 's3://bucket/prefix/**/*.dat{,/}' \
+  --include-hidden --config probe.yaml
+```
+
 #### Probe termination and process result
 
 Handled invocations end with one `gonimbus.content.probe.summary.v1` record,

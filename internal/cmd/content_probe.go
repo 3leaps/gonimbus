@@ -50,6 +50,16 @@ Inputs:
 - Bulk input via --stdin (one input per line)
 - JSONL index objects (type=gonimbus.index.object.v1)
 
+Pattern matching:
+- By default, pattern inputs exclude keys with any dot-prefixed path segment
+  (such as .a.dat or .tmp/a.dat), while prefix and exact inputs return them.
+- Pass --include-hidden to include dot-prefixed segments across all pattern
+  inputs for the run. With --include-hidden set, '*' matches a leading '.'
+  (for example, *.dat matches .a.dat). The flag has no effect on prefix or
+  exact object inputs.
+- A plain basename glob such as **/*.dat does not match keys ending in '/'.
+  Use brace syntax such as **/*.dat{,/} to include keys ending in '/'.
+
 Output is JSONL on stdout.
 Errors are emitted on stdout as gonimbus.error.v1 records.
 
@@ -109,16 +119,17 @@ seed the variable map before content extraction and derived evaluation.
 }
 
 var (
-	contentProbeBytes       int64
-	contentProbeStdin       bool
-	contentProbeConcurrency int
-	contentProbeConfigPath  string
-	contentProbeEmit        string
-	contentProbeRegion      string
-	contentProbeProfile     string
-	contentProbeEndpoint    string
-	contentProbeGCPProject  string
-	contentProbeRewriteFrom string
+	contentProbeBytes         int64
+	contentProbeStdin         bool
+	contentProbeConcurrency   int
+	contentProbeConfigPath    string
+	contentProbeEmit          string
+	contentProbeRegion        string
+	contentProbeProfile       string
+	contentProbeEndpoint      string
+	contentProbeGCPProject    string
+	contentProbeRewriteFrom   string
+	contentProbeIncludeHidden bool
 )
 
 func init() {
@@ -133,6 +144,7 @@ func init() {
 	contentProbeCmd.Flags().StringVar(&contentProbeEndpoint, "endpoint", "", "Custom S3 endpoint")
 	contentProbeCmd.Flags().StringVar(&contentProbeGCPProject, "gcp-project", "", "GCP project hint for GCS")
 	contentProbeCmd.Flags().StringVar(&contentProbeRewriteFrom, "rewrite-from", "", "Rewrite source template used to seed path captures before derived evaluation")
+	contentProbeCmd.Flags().BoolVar(&contentProbeIncludeHidden, "include-hidden", false, "Include hidden keys (dot-prefixed path segments) when matching pattern inputs")
 	_ = contentProbeCmd.MarkFlagRequired("config")
 }
 
@@ -988,7 +1000,10 @@ func enqueueContentProbeInput(
 
 	var matcher *match.Matcher
 	if parsed.IsPattern() {
-		m, err := match.New(match.Config{Includes: []string{parsed.Pattern}})
+		m, err := match.New(match.Config{
+			Includes:      []string{parsed.Pattern},
+			IncludeHidden: contentProbeIncludeHidden,
+		})
 		if err != nil {
 			invalidCount.Add(1)
 			_ = emitContentProbeInputError(context.Background(), w, "", "invalid pattern", err, map[string]any{"uri": line})
