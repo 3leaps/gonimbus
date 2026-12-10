@@ -4,6 +4,27 @@ This file contains release notes for up to the three most recent releases in rev
 
 ---
 
+## [0.6.1] - 2026-12-10
+
+**`content probe --include-hidden` for dot-prefixed glob matches, zero-byte object read fix in `content probe`, and release-script and test stability fixes**
+
+v0.6.1 adds `--include-hidden` on `content probe` for pattern inputs (with documented `{,/}` trailing-slash marker matching), fixes `content probe` reads on zero-byte objects in both `fixed_window` and `until_resolved` modes so S3 and S3-compatible stores no longer fail with HTTP 416 `InvalidRange`, and includes release-script fixes and CI test timing hardening.
+
+- **`content probe --include-hidden`.** Pattern inputs skip dot-prefixed path segments by default; pass `--include-hidden` to include them command-wide across positional arguments and `--stdin` (no-op for prefix and exact-key inputs). Pattern matching also documents and pins `{,/}` brace alternatives for trailing-slash directory-marker keys alongside sibling objects.
+- **Zero-byte object reads in `content probe`.** Objects whose metadata reports `size == 0` are now read via a single unranged, length-limited `GetObject` instead of an unsatisfiable `bytes=0-...` range request in both `fixed_window` and `until_resolved` modes, avoiding HTTP 416 `InvalidRange` errors on S3 and S3-compatible stores while still reading bounded bytes if an object's length was absent from `Head`.
+- **Release-script and test stability fixes.** Release scripts bind drafts to `--target "$anchor_commit"`, accept string or integer `predicate.databaseId` values, and prioritize `GONIMBUS_RELEASE_RUN_*`; `test/integration/metrics_test.go` and `test/indexlanethroughput/sweep_test.go` are hardened against scheduling jitter.
+
+### Upgrade
+
+```bash
+brew install 3leaps/tap/gonimbus
+go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.6.1
+```
+
+See [docs/releases/v0.6.1.md](docs/releases/v0.6.1.md) for the complete release notes.
+
+---
+
 ## [0.6.0] - 2026-12-08
 
 **Streaming `json_path` and `delimited` (CSV/TSV) extractors for `content probe`, closed If-Absent probe cause codes in `transfer reflow`, and PDR-0008/PDR-0010 release tooling conformance**
@@ -44,24 +65,3 @@ go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.5.4
 ```
 
 See [docs/releases/v0.5.4.md](docs/releases/v0.5.4.md) for the complete release notes.
-
----
-
-## [0.5.3] - 2026-12-07
-
-**Linear-time `content probe` `until_resolved` parsing, split multi-byte UTF-8 XML chunk fix, and cooled dependency and tooling pin updates**
-
-v0.5.3 replaces full-buffer re-parsing on every chunk in `content probe` `until_resolved` with incremental linear-time parsing for `xml_xpath` (including `xpath_priority`) and unanchored `regex` patterns with a positive maximum match width up to 64 KiB (other `regex` patterns defer full scans until a usable leading literal prefix appears, or scan the accumulated buffer when none exists), fixes a false `parse_error` when a multi-byte UTF-8 character in XML element text spans a chunk boundary (output is otherwise unchanged for valid inputs), clarifies `content probe` extractor limits and `chunk_bytes` sizing in CLI help and user guides, and refreshes cooled Go dependencies and tooling pins.
-
-- **Linear-time `until_resolved` probing.** `xml_xpath` (including `xpath_priority`) uses a single-pass streaming XML decoder across chunks, and unanchored `regex` patterns with a positive maximum match width up to 64 KiB and no word boundaries scan incrementally in time linear in bytes read. Other `regex` patterns defer full-buffer scans until a usable leading literal prefix appears (when one exists), and patterns without a usable leading literal prefix scan the accumulated buffer on each chunk. Output records are unchanged for valid inputs outside the split-UTF-8 XML fix below.
-- **Split multi-byte UTF-8 in XML element text.** Splitting a multi-byte UTF-8 character across a chunk boundary in XML element text no longer ends an `until_resolved` probe with a false `parse_error`.
-- **Dependencies and tooling.** Refreshes cooled Go module dependencies and updates `goneat` (`v0.6.11`) and CI runner (`goneat-tools-runner-glibc:v0.5.18`) pins.
-
-### Upgrade
-
-```bash
-brew install 3leaps/tap/gonimbus
-go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.5.3
-```
-
-See [docs/releases/v0.5.3.md](docs/releases/v0.5.3.md) for the complete release notes.
