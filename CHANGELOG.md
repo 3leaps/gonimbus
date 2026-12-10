@@ -15,13 +15,23 @@ changes.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-10
+
+**`content probe --include-hidden` for dot-prefixed glob matches, zero-byte object read fix in `content probe`, and release-script and test stability fixes.**
+
+Adds `--include-hidden` on `content probe` for pattern inputs and pins trailing-slash `{,/}` brace matching; fixes `content probe` reads on zero-byte objects in both `fixed_window` and `until_resolved` modes so S3 and S3-compatible stores no longer fail with HTTP 416 `InvalidRange`; and includes release-script target/attestation fixes and CI test timing hardening.
+
+See [`docs/releases/v0.6.1.md`](docs/releases/v0.6.1.md) for the release notes.
+
 ### Added
 
-- `content probe` adds `--include-hidden` to include keys with dot-prefixed path segments when matching pattern inputs (command-wide across arguments and `--stdin`, no-op for prefix and exact inputs).
+- `content probe` adds `--include-hidden` to include keys with dot-prefixed path segments when matching pattern inputs (command-wide across arguments and `--stdin`, no-op for prefix and exact inputs), alongside documented and tested `{,/}` pattern matching for trailing-slash marker keys.
 
 ### Fixed
 
 - `content probe` no longer fails range reads on zero-byte objects (reading zero-size objects via an unranged, length-limited GET in both `fixed_window` and `until_resolved` modes).
+- Release scripts bind draft releases to the verified tag commit (`--target "$anchor_commit"`), accept canonical decimal string or integer `predicate.databaseId` values from `gh release verify`, and prioritize `GONIMBUS_RELEASE_RUN_ID` / `GONIMBUS_RELEASE_RUN_ATTEMPT` over legacy `RELEASE_RUN_*` environment variables.
+- Hardened `test/integration/metrics_test.go` and `test/indexlanethroughput/sweep_test.go` against scheduling jitter on loaded runners.
 
 ## [0.6.0] - 2026-12-08
 
