@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -73,11 +74,13 @@ func patternKeyShapeCases() []patternKeyShapeCase {
 }
 
 // countingMemoryProbeProvider holds an exact key map (including a key and the
-// same name ending in '/') and records every List prefix requested.
+// same name ending in '/') and records every List prefix and read call.
 type countingMemoryProbeProvider struct {
-	mu           sync.Mutex
-	objects      map[string][]byte
-	listPrefixes []string
+	mu             sync.Mutex
+	objects        map[string][]byte
+	listPrefixes   []string
+	rangeCalls     map[string]int
+	getObjectCalls map[string]int
 }
 
 func newCountingMemoryProbeProvider(prefix string, entries []patternFixtureEntry) *countingMemoryProbeProvider {
@@ -85,7 +88,11 @@ func newCountingMemoryProbeProvider(prefix string, entries []patternFixtureEntry
 	for _, e := range entries {
 		objs[prefix+e.relKey] = append([]byte(nil), e.body...)
 	}
-	return &countingMemoryProbeProvider{objects: objs}
+	return &countingMemoryProbeProvider{
+		objects:        objs,
+		rangeCalls:     make(map[string]int),
+		getObjectCalls: make(map[string]int),
+	}
 }
 
 func (p *countingMemoryProbeProvider) List(_ context.Context, opts provider.ListOptions) (*provider.ListResult, error) {
@@ -131,12 +138,13 @@ func (p *countingMemoryProbeProvider) Head(_ context.Context, key string) (*prov
 func (p *countingMemoryProbeProvider) GetRange(_ context.Context, key string, start, endInclusive int64) (io.ReadCloser, int64, error) {
 	p.mu.Lock()
 	data, ok := p.objects[key]
+	p.rangeCalls[key]++
 	p.mu.Unlock()
 	if !ok {
 		return nil, 0, provider.ErrNotFound
 	}
-	if len(data) == 0 || start >= int64(len(data)) {
-		return io.NopCloser(bytes.NewReader(nil)), 0, nil
+	if len(data) == 0 || start < 0 || start >= int64(len(data)) {
+		return nil, 0, errors.New("InvalidRange: The requested range is not satisfiable")
 	}
 	if endInclusive >= int64(len(data)) {
 		endInclusive = int64(len(data)) - 1
@@ -148,6 +156,7 @@ func (p *countingMemoryProbeProvider) GetRange(_ context.Context, key string, st
 func (p *countingMemoryProbeProvider) GetObject(_ context.Context, key string) (io.ReadCloser, int64, error) {
 	p.mu.Lock()
 	data, ok := p.objects[key]
+	p.getObjectCalls[key]++
 	p.mu.Unlock()
 	if !ok {
 		return nil, 0, provider.ErrNotFound
@@ -161,6 +170,18 @@ func (p *countingMemoryProbeProvider) recordedListPrefixes() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return append([]string(nil), p.listPrefixes...)
+}
+
+func (p *countingMemoryProbeProvider) recordedRangeCalls(key string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.rangeCalls[key]
+}
+
+func (p *countingMemoryProbeProvider) recordedGetObjectCalls(key string) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.getObjectCalls[key]
 }
 
 func writeOptionalTagProbeConfig(t *testing.T) string {
@@ -183,7 +204,6 @@ func runContentProbeCLIForPatternTest(t *testing.T, prov contentProbeProvider, c
 		"--stdin",
 		"--config", cfgPath,
 		"--emit", "reflow-input",
-		"--bytes", "0",
 		"--concurrency", "2",
 	}
 	if includeHidden {
@@ -225,15 +245,13 @@ func runContentProbeCLIForPatternTestWithArgs(t *testing.T, prov contentProbePro
 		contentProbeCmd.SetArgs(nil)
 	})
 
-	// Reset flags to defaults before parsing through Cobra so the real flag
-	// definition (--include-hidden, --stdin, --config, --emit) is exercised.
-	contentProbeStdin = false
-	contentProbeConcurrency = 16
-	contentProbeBytes = 4096
-	contentProbeConfigPath = ""
-	contentProbeEmit = "reflow-input"
-	contentProbeRewriteFrom = ""
-	contentProbeIncludeHidden = false
+	// Reset flags to their registered Cobra defaults before parsing so the real
+	// flag definitions (--bytes, --emit, --include-hidden, --stdin, --config)
+	// are exercised without duplicating default literals here.
+	contentProbeCmd.Flags().VisitAll(func(f *pflag.Flag) {
+		require.NoError(t, f.Value.Set(f.DefValue))
+		f.Changed = false
+	})
 	newContentProbeProvider = func(context.Context, *uri.ObjectURI, int) (contentProbeProvider, error) {
 		return prov, nil
 	}

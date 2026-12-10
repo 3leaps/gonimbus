@@ -19,6 +19,10 @@ changes.
 
 - `content probe` adds `--include-hidden` to include keys with dot-prefixed path segments when matching pattern inputs (command-wide across arguments and `--stdin`, no-op for prefix and exact inputs).
 
+### Fixed
+
+- `content probe` no longer fails range reads on zero-byte objects (reading zero-size objects via an unranged, length-limited GET in both `fixed_window` and `until_resolved` modes).
+
 ## [0.6.0] - 2026-12-08
 
 **Streaming `json_path` and `delimited` (CSV/TSV) extractors for `content probe`, closed If-Absent probe cause codes in `transfer reflow`, and PDR-0008/PDR-0010 release tooling conformance.**
