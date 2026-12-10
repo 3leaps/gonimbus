@@ -634,8 +634,44 @@ func runContentProbeUntilResolved(ctx context.Context, prov contentProbeProvider
 
 	// Request 1: read the first logical chunk [0, min(chunkBytes, readLimit)-1]
 	// and drain it to EOF so HTTP/1.1 keep-alive connection reuse stays intact
-	// for the common early-resolving case.
-	if readLimit > 0 {
+	// for the common early-resolving case. When Head reports Size == 0 (either
+	// a genuinely empty object where ranged GET returns 416 InvalidRange, or an
+	// object whose Head omitted Content-Length), read via one unranged,
+	// length-limited GetObject when supported.
+	if getter, ok := prov.(provider.ObjectGetter); readLimit > 0 && meta.Size == 0 && ok {
+		streamBody, _, openErr := getter.GetObject(ctx, key)
+		if openErr != nil {
+			return &contentProbeTaskResult{meta: meta, bytesRead: bytesRead}, openErr
+		}
+		defer func() { _ = streamBody.Close() }()
+		limitedBody := io.LimitReader(streamBody, readLimit)
+		for bytesRead < readLimit {
+			want := chunkBytes
+			if rem := readLimit - bytesRead; rem < want {
+				want = rem
+			}
+			chunkBuf := make([]byte, want)
+			n, eof, readErr := readExactOrEOF(limitedBody, chunkBuf)
+			if readErr != nil {
+				return &contentProbeTaskResult{meta: meta, bytesRead: bytesRead + int64(n)}, readErr
+			}
+			if n == 0 {
+				termination = probe.TerminationStreamExhausted
+				break
+			}
+			doneResult, stop := feedChunk(chunkBuf[:n])
+			if doneResult != nil {
+				return doneResult, nil
+			}
+			if stop {
+				break
+			}
+			if eof {
+				termination = probe.TerminationStreamExhausted
+				break
+			}
+		}
+	} else if readLimit > 0 {
 		firstEnd := chunkBytes - 1
 		if firstEnd >= readLimit {
 			firstEnd = readLimit - 1

@@ -49,6 +49,26 @@ func HeadBytesWithPartial(ctx context.Context, p provider.Provider, key string, 
 		return nil, meta, nil
 	}
 
+	// A reported size of 0 may be a genuinely empty object (where a ranged GET
+	// fails with 416 InvalidRange on S3-compatible stores) or an object whose
+	// Head omitted Content-Length. Use one unranged, length-limited GetObject
+	// when supported so empty objects never send a range request and
+	// absent-length non-empty objects are still read up to n bytes.
+	if meta.Size == 0 {
+		if g, ok := interface{}(p).(provider.ObjectGetter); ok {
+			body, _, err := g.GetObject(ctx, key)
+			if err != nil {
+				return nil, meta, err
+			}
+			defer func() { _ = body.Close() }()
+			b, err := io.ReadAll(io.LimitReader(body, n))
+			if err != nil {
+				return b, meta, err
+			}
+			return b, meta, nil
+		}
+	}
+
 	// If object is smaller, only request what exists.
 	end := n - 1
 	if meta.Size > 0 && meta.Size-1 < end {
