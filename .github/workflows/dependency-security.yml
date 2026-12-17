@@ -14,7 +14,7 @@ jobs:
   dependency-security:
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       options: --user 1001
     defaults:
       run:
@@ -33,7 +33,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16  # v6.5.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
       - name: Verify dependency security gate
         run: |
           set -euo pipefail

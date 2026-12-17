@@ -1,121 +1,162 @@
-version: v1.0.0
+# Note: goneat version for this Go project is defined in Makefile GONEAT_VERSION variable
 scopes:
-  dev:
-    description: Local build, lint, and test prerequisites
-    tools:
-      - go
-      - goneat
-      - git
-      - python3
-      - jq
-      - shasum
-  release:
-    description: Maintainer release and signing prerequisites
-    tools:
-      - go
-      - goneat
-      - decernor
-      - limensafe
-      - minisign
-      - gpg
-      - gpgv
-      - gh
-      - shasum
-      - python3
-      - git
-      - jq
+  bootstrap:
+    description: "Bootstrap tools required before installing other tools (installed first)"
+    tools: ["curl", "mise", "scoop"]
+    replace: true
+  foundation:
+    description: "Core foundation tools for goneat formatting and basic operations"
+    tools: ["ripgrep", "jq", "yamlfmt", "prettier"]
+    replace: true
+  security:
+    description: "Security scanning and vulnerability detection tools"
+    tools: ["gosec", "govulncheck", "gitleaks"]
+  format:
+    description: "Code formatting tools for Go"
+    tools: ["goimports"]
+  lint:
+    description: "Lint support tools (shell, make, GitHub Actions)"
+    tools: ["shfmt", "checkmake", "actionlint"]
+    replace: true
 tools:
-  sfetch:
-    description: Secure Bootstrap Asset Fetcher (trust anchor)
-    required: true
-    install:
-      type: verify
-      command: ["sfetch", "--version"]
-      expect_exit_code: 0
-  go:
-    description: Go toolchain
-    required: true
-    install:
-      type: verify
-      command: ["go", "version"]
-      expect_exit_code: 0
-  goneat:
-    description: Fulmen repo hygiene and assessment CLI
-    required: true
-    install:
-      type: link
-      source: sfetch
-      repo: fulmenhq/goneat
-      tag: v0.6.11
-      bin_name: goneat
-      dest: ~/.local/bin
-  decernor:
-    description: Cryptographic fingerprint anchor verifier
-    required: false
-    install:
-      type: verify
-      command: ["decernor", "version"]
-      expect_exit_code: 0
-  limensafe:
-    description: Public-surface pattern scanner
-    required: false
-    install:
-      type: verify
-      command: ["limensafe", "version"]
-      expect_exit_code: 0
-  minisign:
-    description: Dead simple tool to sign files and verify signatures
-    required: false
-    install:
-      type: verify
-      command: ["minisign", "-v"]
-      expect_exit_code: 0
-  gpg:
-    description: GNU Privacy Guard for OpenPGP release signing
-    required: false
-    install:
-      type: verify
-      command: ["gpg", "--version"]
-      expect_exit_code: 0
-  gpgv:
-    description: OpenPGP signature verification tool
-    required: false
-    install:
-      type: verify
-      command: ["gpgv", "--version"]
-      expect_exit_code: 0
-  gh:
-    description: GitHub CLI for release operations
-    required: false
-    install:
-      type: verify
-      command: ["gh", "--version"]
-      expect_exit_code: 0
-  shasum:
-    description: SHA-256 and SHA-512 checksum utility
-    required: true
-    install:
-      type: verify
-      command: ["shasum", "-v"]
-      expect_exit_code: 0
-  python3:
-    description: Python 3 interpreter for release and surface-hygiene verifiers
-    required: true
-    install:
-      type: verify
-      command: ["python3", "--version"]
-      expect_exit_code: 0
-  git:
-    description: Git version control
-    required: true
-    install:
-      type: verify
-      command: ["git", "--version"]
-      expect_exit_code: 0
+  curl:
+    name: "curl"
+    description: "HTTP client used for fetching remote assets"
+    kind: "system"
+    detect_command: "curl --version"
+    platforms: ["linux", "darwin", "windows"]
+    installer_priority:
+      linux: ["manual"]
+      darwin: ["manual"]
+      windows: ["manual"]
+    install_commands:
+      manual: "echo 'curl should be preinstalled on runners; install via OS package manager if missing.' && exit 1"
+  mise:
+    name: "mise"
+    description: "Polyglot runtime manager for Linux/macOS (Windows uses scoop instead)"
+    kind: "system"
+    detect_command: "mise --version"
+    platforms: ["linux", "darwin"]
+    installer_priority:
+      linux: ["manual"]
+      darwin: ["manual"]
+    install_commands:
+      manual: "echo 'Install mise via a verified OS package manager or signed release artifact.' && exit 1"
+  scoop:
+    name: "scoop"
+    description: "Package manager for Windows (Linux/macOS use mise instead)"
+    kind: "system"
+    detect_command: "scoop --version"
+    platforms: ["windows"]
+    installer_priority:
+      windows: ["manual"]
+    install_commands:
+      manual: "echo 'Install scoop via a verified release artifact before running bootstrap.' && exit 1"
+  ripgrep:
+    name: "ripgrep"
+    description: "Fast text search tool"
+    kind: "system"
+    detect_command: "rg --version"
+    platforms: ["linux", "darwin", "windows"]
+    installer_priority:
+      linux: ["mise", "apt-get"]
+      darwin: ["mise"]
+      windows: ["mise", "scoop", "winget"]
+    install_commands:
+      mise: "mise use -g ripgrep@latest"
+      apt-get: "sudo apt-get update && sudo apt-get install -y ripgrep"
+      scoop: "scoop install ripgrep"
+      winget: "winget install BurntSushi.ripgrep.MSVC"
   jq:
-    description: Command-line JSON processor
-    required: true
-    install:
-      type: verify
-      command: ["jq", "--version"]
-      expect_exit_code: 0
+    name: "jq"
+    description: "JSON processing tool for CI/CD scripts"
+    kind: "system"
+    detect_command: "jq --version"
+    version_scheme: "lexical"
+    minimum_version: "1.6"
+    recommended_version: "1.7"
+    platforms: ["linux", "darwin", "windows"]
+    installer_priority:
+      linux: ["mise", "apt-get"]
+      darwin: ["mise"]
+      windows: ["mise", "scoop", "winget"]
+    install_commands:
+      mise: "mise use -g jq@latest"
+      apt-get: "sudo apt-get update && sudo apt-get install -y jq"
+      scoop: "scoop install jq"
+      winget: "winget install jqlang.jq"
+  yamlfmt:
+    name: "yamlfmt"
+    description: "YAML formatter for configuration files"
+    kind: "go"
+    install_package: "github.com/google/yamlfmt/cmd/yamlfmt@v0.21.0"
+    detect_command: "yamlfmt --version"
+    version_scheme: "semver"
+    minimum_version: "0.10.0"
+    recommended_version: "0.21.0"
+    platforms: ["linux", "darwin", "windows"]
+  prettier:
+    name: "prettier"
+    description: "Code formatter for Markdown and other formats"
+    kind: "system"
+    detect_command: "prettier --version"
+    version_scheme: "semver"
+    minimum_version: "3.0.0"
+    recommended_version: "3.3.0"
+    platforms: ["linux", "darwin", "windows"]
+    installer_priority:
+      linux: ["mise", "bun"]
+      darwin: ["mise", "bun"]
+      windows: ["mise", "bun"]
+    install_commands:
+      mise: "mise use -g prettier@3.9.6"
+      bun: "bun add -g prettier@3.9.6"
+  gosec:
+    name: "gosec"
+    description: "Go security linter that identifies security issues in Go code"
+    kind: "go"
+    install_package: "github.com/securego/gosec/v2/cmd/gosec@latest"
+    detect_command: "gosec --version"
+    platforms: ["linux", "darwin", "windows"]
+  govulncheck:
+    name: "govulncheck"
+    description: "Go vulnerability database checker for Go dependencies"
+    kind: "go"
+    install_package: "golang.org/x/vuln/cmd/govulncheck@latest"
+    detect_command: "govulncheck --version"
+    platforms: ["linux", "darwin", "windows"]
+  gitleaks:
+    name: "gitleaks"
+    description: "Secret scanning tool to prevent committing sensitive information"
+    kind: "go"
+    install_package: "github.com/gitleaks/gitleaks/v8@latest"
+    detect_command: "gitleaks version"
+    platforms: ["linux", "darwin", "windows"]
+  goimports:
+    name: "goimports"
+    description: "Go import formatter and organizer"
+    kind: "go"
+    install_package: "golang.org/x/tools/cmd/goimports@latest"
+    detect_command: "goimports --help"
+    platforms: ["linux", "darwin", "windows"]
+  shfmt:
+    name: "shfmt"
+    description: "Shell formatter used by goneat lint"
+    kind: "go"
+    install_package: "mvdan.cc/sh/v3/cmd/shfmt@v3.13.1"
+    detect_command: "shfmt --version"
+    platforms: ["linux", "darwin", "windows"]
+  checkmake:
+    name: "checkmake"
+    description: "Makefile linter used by goneat lint"
+    kind: "go"
+    install_package: "github.com/checkmake/checkmake/cmd/checkmake@v0.3.2"
+    detect_command: "checkmake --help"
+    platforms: ["linux", "darwin", "windows"]
+  actionlint:
+    name: "actionlint"
+    description: "GitHub Actions workflow linter used by goneat lint"
+    kind: "go"
+    install_package: "github.com/rhysd/actionlint/cmd/actionlint@v1.7.12"
+    detect_command: "actionlint -version"
+    platforms: ["linux", "darwin", "windows"]
