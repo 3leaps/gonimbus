@@ -586,20 +586,24 @@ func (r *durableReader) walkFiltered(ctx context.Context, filter *rowFilter, par
 			continue
 		}
 		entered := false
-		walk := func(visit func(indexsubstrate.CurrentObjectRow) error) error {
+		prefix := ""
+		if filter != nil {
+			prefix = filter.prefix
+		}
+		walk := func(visit func(indexsubstrate.CurrentObjectRow) error) (indexsubstrate.SegmentWalkStats, error) {
 			if r.acquiredRoot == nil {
-				return indexsubstrate.WalkSegmentFileVerified(r.snap.SegmentDir, segment, visit)
+				return indexsubstrate.WalkSegmentFilePrefixVerified(ctx, r.snap.SegmentDir, segment, prefix, visit)
 			}
 			file, err := r.acquiredRoot.openRegular(path.Join(r.snap.SegmentDir, segment.Path))
 			if err != nil {
-				return err
+				return indexsubstrate.SegmentWalkStats{}, err
 			}
 			defer func() { _ = file.Close() }()
-			return indexsubstrate.WalkSegmentFileHandleVerified(file, segment, visit)
+			return indexsubstrate.WalkSegmentFileHandlePrefixVerified(ctx, file, segment, prefix, visit)
 		}
-		if err := walk(func(row indexsubstrate.CurrentObjectRow) error {
+		walkStats, err := walk(func(row indexsubstrate.CurrentObjectRow) error {
 			if !entered {
-				// WalkSegmentFileVerified hashes the same file descriptor before
+				// WalkSegmentFilePrefixVerified hashes the same file descriptor before
 				// invoking the first row callback.
 				stats.SegmentsWalked++
 				stats.SegmentsVerified++
@@ -618,12 +622,17 @@ func (r *durableReader) walkFiltered(ctx context.Context, filter *rowFilter, par
 			}
 			stats.Matched++
 			return visit(result)
-		}); err != nil {
+		})
+		stats.RowsPrefixPruned += walkStats.RowsPrefixPruned
+		if err != nil {
+			return stats, err
+		}
+		if err := ctx.Err(); err != nil {
 			return stats, err
 		}
 		if !entered {
-			// Empty segments still completed same-open digest verification and
-			// a successful row walk.
+			// Empty segments (or segments whose rows were all prefix-pruned) still
+			// completed same-open digest verification and a successful row walk.
 			stats.SegmentsWalked++
 			stats.SegmentsVerified++
 		}

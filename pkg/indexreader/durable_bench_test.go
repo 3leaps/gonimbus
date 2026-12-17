@@ -99,8 +99,11 @@ func buildSyntheticDurableBenchEnv(b *testing.B, numA, numB, numC, numFiles int)
 	if err != nil {
 		b.Fatalf("write segment set: %v", err)
 	}
-	if len(manifest.Segments) != 1 {
+	if total <= 100_000 && len(manifest.Segments) != 1 {
 		b.Fatalf("expected 1 segment for %d rows, got %d", total, len(manifest.Segments))
+	}
+	if len(manifest.Segments) == 0 {
+		b.Fatalf("expected at least 1 segment for %d rows", total)
 	}
 
 	manifestPath := filepath.Join(runDir, "manifest.json")
@@ -220,6 +223,43 @@ func BenchmarkDurableQuery_81k(b *testing.B) {
 			b.StopTimer()
 			b.ReportMetric(float64(lastStats.Examined), "examined/op")
 			b.ReportMetric(float64(lastStats.Matched), "matched/op")
+			b.ReportMetric(float64(lastStats.RowsPrefixPruned), "pruned/op")
 		})
 	}
+}
+
+func BenchmarkDurableQuery_500k_PrefixMatch1Pct(b *testing.B) {
+	if testing.Short() {
+		b.Skip("skipping 500k benchmark in short mode")
+	}
+	ctx := context.Background()
+	// 50 * 2 * 50 * 100 = 500,000 rows in a single segment (1 row group).
+	env, _ := buildSyntheticDurableBenchEnv(b, 50, 2, 50, 100)
+	reader, err := ResolveIndexReader(ctx, env.opts, ResolveTarget{IndexSetID: env.indexSetID})
+	if err != nil {
+		b.Fatalf("resolve reader: %v", err)
+	}
+	defer func() { _ = reader.Close() }()
+
+	params := indexstore.QueryParams{
+		IndexSetID: env.indexSetID,
+		Pattern:    "part-25/sub-1/**",
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	var lastStats indexstore.QueryStats
+	for i := 0; i < b.N; i++ {
+		results, stats, err := reader.QueryObjects(ctx, params)
+		if err != nil {
+			b.Fatalf("QueryObjects: %v", err)
+		}
+		if len(results) != 5000 {
+			b.Fatalf("matched=%d want=5000", len(results))
+		}
+		lastStats = stats
+	}
+	b.StopTimer()
+	b.ReportMetric(float64(lastStats.Examined), "examined/op")
+	b.ReportMetric(float64(lastStats.Matched), "matched/op")
+	b.ReportMetric(float64(lastStats.RowsPrefixPruned), "pruned/op")
 }
