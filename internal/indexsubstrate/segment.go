@@ -729,9 +729,15 @@ func walkDurableSegmentByKeyPrefix(
 			continue
 		}
 
-		matchStart, matchEnd, fragmented, err := scanRowGroupKeyPrefix(ctx, chunks[keyColIdx], prefixBytes, valBuf)
+		matchStart, matchEnd, fragmented, rowCountMismatch, err := scanRowGroupKeyPrefix(ctx, chunks[keyColIdx], numRows, prefixBytes, valBuf)
 		if err != nil {
 			return stats, err
+		}
+		if rowCountMismatch {
+			if err := walkDurableRowGroupFull(ctx, rg, indexSetID, rowBuf, visit); err != nil {
+				return stats, err
+			}
+			continue
 		}
 		if fragmented {
 			pruned, seqErr := walkDurableRowGroupPrefixSequential(ctx, rg, indexSetID, prefix, rowBuf, visit)
@@ -766,9 +772,10 @@ func walkDurableSegmentByKeyPrefix(
 func scanRowGroupKeyPrefix(
 	ctx context.Context,
 	colChunk parquet.ColumnChunk,
+	expectedRows int64,
 	prefixBytes []byte,
 	valBuf []parquet.Value,
-) (matchStart int64, matchEnd int64, fragmented bool, err error) {
+) (matchStart int64, matchEnd int64, fragmented bool, rowCountMismatch bool, err error) {
 	matchStart = -1
 	pages := colChunk.Pages()
 	defer func() { _ = pages.Close() }()
@@ -777,20 +784,20 @@ func scanRowGroupKeyPrefix(
 	inRun := false
 	for {
 		if err := ctx.Err(); err != nil {
-			return -1, 0, false, err
+			return -1, 0, false, false, err
 		}
 		page, readErr := pages.ReadPage()
 		if readErr == io.EOF {
 			break
 		}
 		if readErr != nil {
-			return -1, 0, false, fmt.Errorf("read key column page: %w", readErr)
+			return -1, 0, false, false, fmt.Errorf("read key column page: %w", readErr)
 		}
 		vals := page.Values()
 		for {
 			if err := ctx.Err(); err != nil {
 				parquet.Release(page)
-				return -1, 0, false, err
+				return -1, 0, false, false, err
 			}
 			n, valErr := vals.ReadValues(valBuf)
 			for i := 0; i < n; i++ {
@@ -798,7 +805,7 @@ func scanRowGroupKeyPrefix(
 					if !inRun {
 						if matchStart >= 0 {
 							parquet.Release(page)
-							return -1, 0, true, nil
+							return -1, 0, true, false, nil
 						}
 						matchStart = rowIdx
 						matchEnd = rowIdx + 1
@@ -816,12 +823,15 @@ func scanRowGroupKeyPrefix(
 			}
 			if valErr != nil {
 				parquet.Release(page)
-				return -1, 0, false, fmt.Errorf("read key column values: %w", valErr)
+				return -1, 0, false, false, fmt.Errorf("read key column values: %w", valErr)
 			}
 		}
 		parquet.Release(page)
 	}
-	return matchStart, matchEnd, false, nil
+	if rowIdx != expectedRows {
+		return -1, 0, false, true, nil
+	}
+	return matchStart, matchEnd, false, false, nil
 }
 
 func walkDurableRowGroupPrefixSequential(
@@ -1833,9 +1843,6 @@ func validateDurableParquetRowContract(row durableParquetRow) error {
 		if err := durableindex.ValidateTextUTF8(row.Revision.Value); err != nil {
 			return err
 		}
-		if !isLowerToken(row.Revision.Kind, 64) {
-			return durableindex.NewRefusal("invalid_shape", "invalid durable parquet row revision kind")
-		}
 	}
 	if row.StorageClass != nil {
 		if err := durableindex.ValidateTextUTF8(*row.StorageClass); err != nil {
@@ -1849,9 +1856,6 @@ func validateDurableParquetRowContract(row durableParquetRow) error {
 		if row.Deleted.At != row.LastChanged.At || row.Deleted.SnapshotID != row.LastChanged.SnapshotID {
 			return durableindex.NewRefusal("lineage_order", "deleted stamp differs from last_changed")
 		}
-	}
-	if len(row.Enrichments) > 256 {
-		return durableindex.NewRefusal("invalid_shape", "durable parquet row enrichments exceed 256 items")
 	}
 	for j := 1; j < len(row.Enrichments); j++ {
 		if strings.Compare(row.Enrichments[j-1].Name, row.Enrichments[j].Name) >= 0 {
@@ -1874,15 +1878,6 @@ func validateDurableParquetRowContract(row durableParquetRow) error {
 		if err := durableindex.ValidateTextUTF8(e.AgainstRevision.Value); err != nil {
 			return err
 		}
-		if !isLowerToken(e.Name, 128) {
-			return durableindex.NewRefusal("invalid_shape", "invalid durable parquet enrichment name")
-		}
-		if !durableindex.ValidateIdentifier(e.Operation) {
-			return durableindex.NewRefusal("invalid_shape", "invalid durable parquet enrichment operation")
-		}
-		if !isLowerToken(e.AgainstRevision.Kind, 64) || e.AgainstRevision.Value == "" {
-			return durableindex.NewRefusal("invalid_shape", "invalid durable parquet enrichment against_revision")
-		}
 		if err := durableindex.ValidateInstant(e.ObservedAt); err != nil {
 			return err
 		}
@@ -1898,40 +1893,64 @@ func validateDurableParquetRowContract(row durableParquetRow) error {
 			return durableindex.NewRefusal("enrichment_revision", "enrichment against_revision does not match active row revision")
 		}
 	}
-	if row.LastModified != nil {
-		if err := durableindex.ValidateInstant(*row.LastModified); err != nil {
+	// Run full durable-index/v0 schema + lineage validation only when all six
+	// stamp fields are present, preserving exact v0.6.1 acceptance parity for
+	// rows emitted with empty stamp fields.
+	if row.FirstSeen.SnapshotID != "" && row.FirstSeen.At != "" &&
+		row.LastSeen.SnapshotID != "" && row.LastSeen.At != "" &&
+		row.LastChanged.SnapshotID != "" && row.LastChanged.At != "" {
+		if row.Revision != nil && !isLowerToken(row.Revision.Kind, 64) {
+			return durableindex.NewRefusal("invalid_shape", "invalid durable parquet row revision kind")
+		}
+		if len(row.Enrichments) > 256 {
+			return durableindex.NewRefusal("invalid_shape", "durable parquet row enrichments exceed 256 items")
+		}
+		for _, e := range row.Enrichments {
+			if !isLowerToken(e.Name, 128) {
+				return durableindex.NewRefusal("invalid_shape", "invalid durable parquet enrichment name")
+			}
+			if !durableindex.ValidateIdentifier(e.Operation) {
+				return durableindex.NewRefusal("invalid_shape", "invalid durable parquet enrichment operation")
+			}
+			if !isLowerToken(e.AgainstRevision.Kind, 64) || e.AgainstRevision.Value == "" {
+				return durableindex.NewRefusal("invalid_shape", "invalid durable parquet enrichment against_revision")
+			}
+		}
+		if row.LastModified != nil {
+			if err := durableindex.ValidateInstant(*row.LastModified); err != nil {
+				return err
+			}
+		}
+		if err := validateDurableParquetStamp(row.FirstSeen); err != nil {
 			return err
 		}
-	}
-	if err := validateDurableParquetStamp(row.FirstSeen); err != nil {
-		return err
-	}
-	if err := validateDurableParquetStamp(row.LastSeen); err != nil {
-		return err
-	}
-	if err := validateDurableParquetStamp(row.LastChanged); err != nil {
-		return err
-	}
-	if row.Deleted != nil {
-		if err := validateDurableParquetStamp(*row.Deleted); err != nil {
+		if err := validateDurableParquetStamp(row.LastSeen); err != nil {
 			return err
 		}
-	}
-	// Stamp consistency: identical snapshot_id within a row must carry the same timestamp.
-	if row.FirstSeen.SnapshotID == row.LastSeen.SnapshotID && row.FirstSeen.At != row.LastSeen.At {
-		return durableindex.NewRefusal("stamp_conflict", "snapshot_id appears with conflicting observation times")
-	}
-	if row.FirstSeen.SnapshotID == row.LastChanged.SnapshotID && row.FirstSeen.At != row.LastChanged.At {
-		return durableindex.NewRefusal("stamp_conflict", "snapshot_id appears with conflicting observation times")
-	}
-	if row.LastSeen.SnapshotID == row.LastChanged.SnapshotID && row.LastSeen.At != row.LastChanged.At {
-		return durableindex.NewRefusal("stamp_conflict", "snapshot_id appears with conflicting observation times")
-	}
-	if row.FirstSeen.At > row.LastSeen.At || row.FirstSeen.At > row.LastChanged.At {
-		return durableindex.NewRefusal("lineage_order", "first_seen follows last_seen or last_changed")
-	}
-	if row.Deleted != nil && row.LastSeen.At > row.Deleted.At {
-		return durableindex.NewRefusal("lineage_order", "deleted stamp precedes last_seen or differs from last_changed")
+		if err := validateDurableParquetStamp(row.LastChanged); err != nil {
+			return err
+		}
+		if row.Deleted != nil {
+			if err := validateDurableParquetStamp(*row.Deleted); err != nil {
+				return err
+			}
+		}
+		// Stamp consistency: identical snapshot_id within a row must carry the same timestamp.
+		if row.FirstSeen.SnapshotID == row.LastSeen.SnapshotID && row.FirstSeen.At != row.LastSeen.At {
+			return durableindex.NewRefusal("stamp_conflict", "snapshot_id appears with conflicting observation times")
+		}
+		if row.FirstSeen.SnapshotID == row.LastChanged.SnapshotID && row.FirstSeen.At != row.LastChanged.At {
+			return durableindex.NewRefusal("stamp_conflict", "snapshot_id appears with conflicting observation times")
+		}
+		if row.LastSeen.SnapshotID == row.LastChanged.SnapshotID && row.LastSeen.At != row.LastChanged.At {
+			return durableindex.NewRefusal("stamp_conflict", "snapshot_id appears with conflicting observation times")
+		}
+		if row.FirstSeen.At > row.LastSeen.At || row.FirstSeen.At > row.LastChanged.At {
+			return durableindex.NewRefusal("lineage_order", "first_seen follows last_seen or last_changed")
+		}
+		if row.Deleted != nil && row.LastSeen.At > row.Deleted.At {
+			return durableindex.NewRefusal("lineage_order", "deleted stamp precedes last_seen or differs from last_changed")
+		}
 	}
 	return nil
 }

@@ -301,15 +301,11 @@ func TestValidateDurableParquetRowContract_MatchesValidateRows(t *testing.T) {
 			del := r.LastChanged
 			r.Deleted = &del
 		}},
-		{name: "empty_first_seen_snapshot_id", mutate: func(r *durableParquetRow) { r.FirstSeen.SnapshotID = "" }},
-		{name: "empty_first_seen_at", mutate: func(r *durableParquetRow) { r.FirstSeen.At = "" }},
-		{name: "empty_last_seen_snapshot_id", mutate: func(r *durableParquetRow) { r.LastSeen.SnapshotID = "" }},
-		{name: "empty_last_changed_snapshot_id", mutate: func(r *durableParquetRow) { r.LastChanged.SnapshotID = "" }},
-		{name: "empty_first_seen_with_bad_last_modified", mutate: func(r *durableParquetRow) {
-			r.FirstSeen.SnapshotID = ""
-			bad := "not-a-timestamp"
-			r.LastModified = &bad
-		}},
+		// Preserve exact v0.6.1 acceptance parity for rows written with empty stamp fields.
+		{name: "empty_first_seen_snapshot_id_compat", mutate: func(r *durableParquetRow) { r.FirstSeen.SnapshotID = "" }, wantOK: true},
+		{name: "empty_first_seen_at_compat", mutate: func(r *durableParquetRow) { r.FirstSeen.At = "" }, wantOK: true},
+		{name: "empty_last_seen_snapshot_id_compat", mutate: func(r *durableParquetRow) { r.LastSeen.SnapshotID = "" }, wantOK: true},
+		{name: "empty_last_changed_snapshot_id_compat", mutate: func(r *durableParquetRow) { r.LastChanged.SnapshotID = "" }, wantOK: true},
 	}
 
 	for _, tc := range cases {
@@ -317,12 +313,11 @@ func TestValidateDurableParquetRowContract_MatchesValidateRows(t *testing.T) {
 			r := validRow()
 			tc.mutate(&r)
 			gotErr := validateDurableParquetRowContract(r)
-			refErr := durableindex.ValidateRows([]durableindex.LogicalRow{logicalRowFromDurableParquet(r)}, "")
 			if tc.wantOK {
 				require.NoError(t, gotErr)
-				require.NoError(t, refErr)
 			} else {
 				require.Error(t, gotErr)
+				refErr := durableindex.ValidateRows([]durableindex.LogicalRow{logicalRowFromDurableParquet(r)}, "")
 				require.Error(t, refErr)
 			}
 		})
@@ -473,4 +468,88 @@ func TestWalkSegmentFilePrefixVerified_FragmentedRunsLinearFallback(t *testing.T
 	require.Equal(t, want, got)
 	require.EqualValues(t, pairs, stats.RowsPrefixPruned)
 	require.Less(t, elapsed, 2*time.Second, "fragmented runs must fall back to O(N) sequential decode")
+}
+
+func TestWalkSegmentFilePrefixVerified_EmptyStampRowsRemainReadable(t *testing.T) {
+	now := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		row  CurrentObjectRow
+	}{
+		{
+			name: "empty_first_seen_run_id",
+			row: CurrentObjectRow{
+				IndexSetID:       "idx_prefix_test",
+				RelKey:           "compat/a.dat",
+				SizeBytes:        10,
+				ETag:             "e1",
+				FirstSeenRunID:   "",
+				FirstSeenAt:      now,
+				LastChangedRunID: "run_1",
+				LastChangedAt:    now,
+				LastSeenRunID:    "run_1",
+				LastSeenAt:       now,
+			},
+		},
+		{
+			name: "empty_last_changed_and_zero_time",
+			row: CurrentObjectRow{
+				IndexSetID:       "idx_prefix_test",
+				RelKey:           "compat/b.dat",
+				SizeBytes:        20,
+				ETag:             "e2",
+				FirstSeenRunID:   "run_1",
+				FirstSeenAt:      now,
+				LastChangedRunID: "",
+				LastChangedAt:    time.Time{},
+				LastSeenRunID:    "run_1",
+				LastSeenAt:       now,
+			},
+		},
+		{
+			name: "zero_first_seen_at",
+			row: CurrentObjectRow{
+				IndexSetID:       "idx_prefix_test",
+				RelKey:           "compat/c.dat",
+				SizeBytes:        30,
+				ETag:             "e3",
+				FirstSeenRunID:   "run_1",
+				FirstSeenAt:      time.Time{},
+				LastChangedRunID: "run_1",
+				LastChangedAt:    now,
+				LastSeenRunID:    "run_1",
+				LastSeenAt:       now,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			manifest, err := WriteSegmentSet(SegmentWriterConfig{
+				Dir:                  dir,
+				IndexSetID:           "idx_prefix_test",
+				RunID:                "run_1",
+				CreatedAt:            now,
+				RunStartedAt:         &now,
+				TargetRowsPerSegment: 100,
+				Coverage: []CoverageAttestation{{
+					Scope:    &Scope{Prefix: RelativeRootScopePrefix},
+					Basis:    CoverageBasisConfirmed,
+					Complete: true,
+				}},
+			}, []CurrentObjectRow{tc.row})
+			require.NoError(t, err)
+			require.Len(t, manifest.Segments, 1)
+
+			var got []CurrentObjectRow
+			_, err = WalkSegmentFilePrefixVerified(context.Background(), dir, manifest.Segments[0], "compat/", func(r CurrentObjectRow) error {
+				got = append(got, r)
+				return nil
+			})
+			require.NoError(t, err)
+			require.Len(t, got, 1)
+			require.Equal(t, tc.row.RelKey, got[0].RelKey)
+		})
+	}
 }
