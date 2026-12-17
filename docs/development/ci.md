@@ -7,10 +7,10 @@ This document explains the CI/CD setup for this repository.
 This repository uses the **goneat-tools-runner container** for CI jobs. Specifically the **glibc variant** at the current fulmen-toolbox release:
 
 ```
-ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
+ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
 ```
 
-That image ships **goneat v0.6.11** (fulmen-toolbox v0.5.18); the local/bootstrap pin is **goneat v0.6.11** (`Makefile` `GONEAT_VERSION` / sfetch).
+That image ships **goneat v0.6.12** (fulmen-toolbox v0.5.20); the local/bootstrap pin is **goneat v0.6.12** (`Makefile` `GONEAT_VERSION` / sfetch).
 
 See [Image variant](#image-variant-musl-default-vs--glibc) below for why gonimbus uses `-glibc` rather than the default musl image.
 
@@ -45,7 +45,7 @@ This template uses `options: --user 1001` for `goneat-tools-runner` container jo
 
 ```yaml
 container:
-  image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
+  image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
   options: --user 1001
 ```
 
@@ -65,7 +65,7 @@ The workaround is small but mandatory for every job that runs Go:
 jobs:
   build-test:
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       options: --user 1001
     env:
       GOPATH: ${{ github.workspace }}/../_go
@@ -75,7 +75,7 @@ jobs:
         run: mkdir -p "$GOPATH/bin" "$GOPATH/pkg"
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
 ```
 
 The same workspace-relative-`GOPATH` + `Prepare Go directories` pattern is used
@@ -85,11 +85,11 @@ Jobs that do not invoke `actions/setup-go` (e.g. our `format-check` job, which o
 
 ### Pin Go to an exact patch release
 
-CI and release workflows pin `actions/setup-go` to `1.26.11` rather than the
+CI and release workflows pin `actions/setup-go` to `1.26.12` rather than the
 floating `1.26.x` selector. Vulnerability scans report standard-library CVEs
 against the Go toolchain used to build or scan the repo, so release builds and
 SBOM/vulnerability reports need a fixed patched toolchain for attributable
-results. Local scans should use Go `1.26.11` or newer on the 1.26 lane.
+results. Local scans should use Go `1.26.12` or newer on the 1.26 lane.
 
 ### Bash shell required for `run:` steps
 
@@ -126,7 +126,7 @@ Pick one per workflow file; both are correct. The job-level default is preferred
 
 ### `CGO_ENABLED=0` for release cross-compiles
 
-This repository's `.github/workflows/release.yml` builds on plain `ubuntu-24.04` with `actions/setup-go` (`1.26.11`) and `CGO_ENABLED=0`.
+This repository's `.github/workflows/release.yml` builds on plain `ubuntu-24.04` with `actions/setup-go` (`1.26.12`) and `CGO_ENABLED=0`.
 
 For downstream workflows that run release cross-compiles inside the `-glibc` container image, note that the image sets `CGO_ENABLED=1` image-wide. That image-wide pin cascades into cross-compile targets in `make release-build` — a step like `GOOS=darwin GOARCH=amd64 go build` inherits `CGO_ENABLED=1` and asks for `clang` (cgo's default C compiler for the darwin target). The image does not ship clang, and the non-root runner user cannot `apt-get install` it. The workflow fails with:
 
@@ -142,7 +142,7 @@ In downstream container-based release jobs, pin `CGO_ENABLED=0` at the job's `en
 jobs:
   release:
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       options: --user 1001
     env:
       GOPATH: ${{ github.workspace }}/../_go
@@ -174,7 +174,7 @@ Add `set -euo pipefail` at the top of every multi-line `run` script. This catche
 2. **build-test**: Builds and tests the application using container tools + goneat
 3. **cloud-integration**: Runs cloud integration tests against moto (S3 emulation)
 
-Note: `actions/setup-go` installs Go inside the container job, and `golangci-lint-action` pins `golangci-lint v2.15.0` (overriding the `v2.14.0` bundled in `goneat-tools-runner-glibc:v0.5.18`).
+Note: `actions/setup-go` installs Go inside the container job, and `golangci-lint-action` pins `golangci-lint v2.15.0`.
 
 ### CGO Parity Tests
 
@@ -319,7 +319,7 @@ For local development, you have two options:
 
    ```bash
    docker run --rm -v "$(pwd)":/work -w /work --entrypoint "" \
-     ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18 yamlfmt -lint .
+     ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20 yamlfmt -lint .
    ```
 
 2. **Install tools locally via sfetch + goneat**:
@@ -333,7 +333,7 @@ For local development, you have two options:
    sfetch --self-verify
 
    # Install goneat via sfetch
-   sfetch --repo fulmenhq/goneat --tag v0.6.11 --dest-dir "$HOME/.local/bin"
+   sfetch --repo fulmenhq/goneat --tag v0.6.12 --dest-dir "$HOME/.local/bin"
 
    # Install foundation tools via goneat
    goneat doctor tools --scope foundation --install --install-package-managers --yes

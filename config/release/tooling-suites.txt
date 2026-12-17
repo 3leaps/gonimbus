@@ -5,6 +5,7 @@ host-path-check
 jq-portability
 release-assets
 release-ci-artifact-draft
+release-clean
 release-decernor
 release-find-run
 release-gh

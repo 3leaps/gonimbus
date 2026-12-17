@@ -128,7 +128,7 @@ The tag workflow is read-only. It verifies the signed tag, builds, and uploads
 `release-artifacts-v<version>` as a workflow artifact. It does not create the
 GitHub Release. A green tag workflow is not release authorization.
 
-- [ ] Download the CI artifacts for the verified tag and cross-check the recorded ceremony anchor (`GONIMBUS_RELEASE_ANCHOR_FILE`).
+- [ ] Clean prior local staging state (`make release-clean` clears `dist/release`, `dist/published`, and their `.anchor` sidecars while refusing to delete an active prepublish lock; when starting a new release after a prior published release, pass `GONIMBUS_RELEASE_CLEAN_LOCK=1` with `GONIMBUS_RELEASE_TAG=v<version>` to clear the prior tag's lock and archive `dist/release.prepublish.json` under `dist/prepublish-archive/`), then download the CI artifacts for the verified tag and cross-check the recorded ceremony anchor (`GONIMBUS_RELEASE_ANCHOR_FILE`).
       Name the exact Release workflow run and its successful, latest attempt
       (`make release-find-run` or `gh run list --workflow release.yml`); staging
       binds to that run's single

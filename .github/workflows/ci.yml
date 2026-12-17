@@ -1,6 +1,6 @@
 # yamllint disable rule:document-start
 # yamllint disable rule:truthy
-# CI workflow — container jobs use goneat-tools-runner-glibc v0.5.18, digest-pinned (see docs/development/ci.md).
+# CI workflow — container jobs use goneat-tools-runner-glibc v0.5.20, digest-pinned (see docs/development/ci.md).
 name: CI
 on:
   push:
@@ -14,7 +14,7 @@ jobs:
   format-check:
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       # goneat-tools-runner is a full CI runner image.
       # Use UID 1001 to match GitHub-hosted runner workspace ownership.
       options: --user 1001
@@ -51,7 +51,7 @@ jobs:
     needs: [format-check]
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       # goneat-tools-runner is a full CI runner image.
       # Use UID 1001 to match GitHub-hosted runner workspace ownership.
       options: --user 1001
@@ -78,7 +78,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16  # v6.5.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
       - name: Verify runner + Go toolchain
         run: |
           set -euo pipefail
@@ -108,7 +108,7 @@ jobs:
           set -euo pipefail
           make contract-fixture-integrity
       - name: Install golangci-lint (v2)
-        # Runner v0.5.18 ships golangci-lint v2.14.0; CI deliberately pins v2.15.0.
+        # CI deliberately pins golangci-lint v2.15.0.
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a  # v9.3.0
         with:
           version: v2.15.0
@@ -219,7 +219,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16  # v6.5.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
       - name: Verify native runner architecture
         shell: pwsh
         run: |
@@ -271,7 +271,7 @@ jobs:
     needs: [build-test]
     runs-on: ubuntu-24.04
     container:
-      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.18@sha256:4a57e05202758862f712c33f15648890660c991ce35e3404bff1c9820af70ac3
+      image: ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20@sha256:aec9a443b7d32880a437523e447e3d65efa18d23d8479889cecae73288901ef2
       options: --user 1001
     # Force bash for run: steps; see format-check job for rationale.
     defaults:
@@ -299,7 +299,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16  # v6.5.0
         with:
-          go-version: "1.26.11"
+          go-version: "1.26.12"
       - name: Build binary
         run: |
           set -euo pipefail
