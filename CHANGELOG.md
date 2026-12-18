@@ -15,6 +15,32 @@ changes.
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-18
+
+**Within-segment key-prefix pruning and direct row validation for durable `index query`, `QueryStats` pruning/fallback counters, fail-closed row-contract conformance tests, state-aware `make release-clean`, and Go 1.26.12 / cooled dependency updates.**
+
+Accelerates prefix-filtered `index query` over durable Parquet segments by ~50–80× and unfiltered full scans by ~10× on existing `v0.6.1` index layouts with no index rebuild required; adds `RowsPrefixPruned` and `RowsPrefixFallback` to Go `indexstore.QueryStats` while keeping CLI object output and receipt schemas unchanged; documents two caller-visible validation semantics updates; hardens row-contract conformance tests against upstream `durable-index/v0` schema rejects and deterministic mutations; makes `make release-clean` state-aware for `dist/release.prepublish.lock`; and updates the Go toolchain to `1.26.12`, `goneat` to `v0.6.12`, the CI runner to `v0.5.20`, and cooled Go modules.
+
+See [`docs/releases/v0.6.2.md`](docs/releases/v0.6.2.md) for the release notes.
+
+### Added
+
+- Durable segment prefix queries now decode only the `key` column of each row group first and seek directly to the matching row range before full-row decode, falling back to a single linear sequential filtered scan if a disordered row group has fragmented matching runs (without relying on Parquet footer/page min/max statistics or assuming global key order). Existing durable index sets benefit immediately with no rebuild required.
+- `indexstore.QueryStats` (Go API) adds `RowsPrefixPruned` (rows skipped before validation and evaluation) and `RowsPrefixFallback` (rows decoded via full row-group fallback scans when range seeking cannot be used; do not sum with `RowsPrefixPruned`). CLI object output and receipt schemas (`index-query-receipt.{v1,v2}`) remain unchanged; receipt `results.examined` reflects the reduced examined row count when rows are prefix-pruned.
+- Added fail-closed differential tests covering upstream `durable-index/v0` `rejects/schema/reject-index-row--*.json` (`empty-revision`, `negative-size`, with an explicit allowlist only for Parquet-unrepresentable JSON-only fixtures), `rejects/semantic/`, 2,000 fixed-seed mutated rows per test run, multi-page `SeekToRow` parity, and fuzzing against the JSON Schema oracle.
+- Made `make release-clean` state-aware via `scripts/release-clean.sh` and `scripts/release-clean.test.sh`: protects the active tag's `dist/release.prepublish.lock` and requires `GONIMBUS_RELEASE_CLEAN_LOCK=1` with `GONIMBUS_RELEASE_TAG=<new-tag>` to clear a prior release's lock (archiving prior-release records), with SOP documentation in `RELEASE_CHECKLIST.md`.
+
+### Changed
+
+- Replaced per-row JSON-marshal + JSON-schema validation in the durable segment reader with direct Go `durable-index/v0` contract validation, speeding up unfiltered full scans by ~10× (whole-file SHA-256 digest verification remains unchanged before any row is exposed, <10ms on an 81k-row segment).
+- **Caller-visible validation semantics:** Rows skipped by key-column prefix pruning remain covered by whole-file SHA-256 digest verification and Parquet physical validation, but no longer undergo per-row logical contract validation (only rows matching the queried prefix are logically validated). A segment with a malformed row outside the queried prefix now returns results for that prefix where `v0.6.1` refused the entire query.
+- **Caller-visible refusal reason:** Malformed instant text in `last_modified` or a lineage stamp now reports refusal reason `invalid_instant` directly where `v0.6.1` reported `invalid_shape`.
+
+### Dependencies
+
+- Updated Go toolchain minimum to `1.26.12`, `goneat` to `v0.6.12` (aligning `.goneat/tools.yaml` to the `v0.6.12` schema without remote installers or cooling bypasses), and CI runner image to digest-pinned `ghcr.io/fulmenhq/goneat-tools-runner-glibc:v0.5.20`.
+- Refreshed cooled Go module dependencies (`golang.org/x/net v0.65.0`, `golang.org/x/sys v0.51.0`, `golang.org/x/crypto v0.61.0`, `golang.org/x/text v0.45.0`, `modernc.org/sqlite v1.64.0`, clearing `GO-2026-7051` and `GO-2026-7052`).
+
 ## [0.6.1] - 2026-12-10
 
 **`content probe --include-hidden` for dot-prefixed glob matches, zero-byte object read fix in `content probe`, and release-script and test stability fixes.**
