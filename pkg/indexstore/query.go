@@ -159,6 +159,9 @@ type QueryStats struct {
 	Examined int64
 	// Matched is the number of examined rows that satisfied all filters.
 	Matched int64
+	// RowsPrefixPruned is the number of rows within verified durable segments
+	// skipped by key-column prefix pruning before full-row decode and evaluation.
+	RowsPrefixPruned int64
 	// SegmentsWalked is the number of durable segments whose row stream was
 	// entered. SQLite readers leave segment counters at zero.
 	SegmentsWalked int

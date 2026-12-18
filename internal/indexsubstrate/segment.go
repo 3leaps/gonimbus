@@ -1,6 +1,8 @@
 package indexsubstrate
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -479,7 +481,8 @@ func WalkSegmentFile(path string, visit func(CurrentObjectRow) error) error {
 		_ = file.Close()
 		_ = root.Close()
 	}()
-	return walkSegmentFile(file, visit)
+	_, err = walkSegmentFile(context.Background(), file, "", visit)
+	return err
 }
 
 // afterSegmentDigestVerifiedForTest is an optional test hook invoked after the
@@ -602,14 +605,26 @@ func openParquetSegmentFile(r io.ReaderAt, size int64) (pf *parquet.File, isDura
 	return rawPF, false, nil
 }
 
-func walkSegmentFile(file *os.File, visit func(CurrentObjectRow) error) (err error) {
+// SegmentWalkStats reports additive row-pruning statistics from walking a
+// verified durable segment file.
+type SegmentWalkStats struct {
+	RowsPrefixPruned int64
+}
+
+func walkSegmentFile(ctx context.Context, file *os.File, prefix string, visit func(CurrentObjectRow) error) (stats SegmentWalkStats, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
 	info, err := file.Stat()
 	if err != nil {
-		return fmt.Errorf("stat segment: %w", err)
+		return stats, fmt.Errorf("stat segment: %w", err)
 	}
 	pf, isDurable, err := openParquetSegmentFile(file, info.Size())
 	if err != nil {
-		return err
+		return stats, err
 	}
 	defer func() {
 		if rec := recover(); rec != nil {
@@ -618,48 +633,303 @@ func walkSegmentFile(file *os.File, visit func(CurrentObjectRow) error) (err err
 	}()
 	if isDurable {
 		indexSetID, _ := pf.Lookup("gonimbus.index_set_id")
+		if prefix != "" {
+			if keyCol, ok := pf.Schema().Lookup("key"); ok {
+				return walkDurableSegmentByKeyPrefix(ctx, pf, keyCol.ColumnIndex, indexSetID, prefix, visit)
+			}
+		}
 		reader := parquet.NewGenericReader[durableParquetRow](pf)
 		defer func() { _ = reader.Close() }()
-		rows := make([]durableParquetRow, 64)
+		rows := make([]durableParquetRow, 256)
 		for {
-			n, err := reader.Read(rows)
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			n, readErr := reader.Read(rows)
 			for _, row := range rows[:n] {
 				current, convErr := currentRowFromDurableParquet(row, indexSetID)
 				if convErr != nil {
-					return convErr
+					return stats, convErr
 				}
-				if err := visit(current); err != nil {
-					return err
+				if visitErr := visit(current); visitErr != nil {
+					return stats, visitErr
 				}
 			}
-			if err == io.EOF {
+			if readErr == io.EOF {
 				break
 			}
-			if err != nil {
-				return fmt.Errorf("read segment: %w", err)
+			if readErr != nil {
+				return stats, fmt.Errorf("read segment: %w", readErr)
 			}
 		}
-		return nil
+		return stats, nil
 	}
 	reader := parquet.NewGenericReader[segmentParquetRow](pf)
 	defer func() { _ = reader.Close() }()
-	rows := make([]segmentParquetRow, 64)
+	rows := make([]segmentParquetRow, 256)
 	for {
-		n, err := reader.Read(rows)
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		n, readErr := reader.Read(rows)
 		for _, row := range rows[:n] {
 			current, convErr := currentRowFromSegmentParquet(row)
 			if convErr != nil {
-				return convErr
+				return stats, convErr
 			}
-			if err := visit(current); err != nil {
-				return err
+			if visitErr := visit(current); visitErr != nil {
+				return stats, visitErr
 			}
 		}
-		if err == io.EOF {
+		if readErr == io.EOF {
 			break
 		}
+		if readErr != nil {
+			return stats, fmt.Errorf("read segment: %w", readErr)
+		}
+	}
+	return stats, nil
+}
+
+// walkDurableSegmentByKeyPrefix decodes only the key column of every row group
+// to locate matching rows, then decodes full rows only for matching ranges.
+// When a row group contains a single contiguous matching run (the normal case
+// for sorted segments), it seeks once and decodes only that run. When a
+// disordered row group contains fragmented matching runs, it falls back to a
+// single O(N) sequential filtered walk to avoid quadratic re-decoding. It
+// never relies on Parquet footer/page min/max statistics or assumes global key
+// ordering.
+func walkDurableSegmentByKeyPrefix(
+	ctx context.Context,
+	pf *parquet.File,
+	keyColIdx int,
+	indexSetID string,
+	prefix string,
+	visit func(CurrentObjectRow) error,
+) (SegmentWalkStats, error) {
+	var stats SegmentWalkStats
+	prefixBytes := []byte(prefix)
+	rowGroups := pf.RowGroups()
+	valBuf := make([]parquet.Value, 1024)
+	rowBuf := make([]durableParquetRow, 256)
+
+	for _, rg := range rowGroups {
+		if err := ctx.Err(); err != nil {
+			return stats, err
+		}
+		numRows := rg.NumRows()
+		if numRows <= 0 {
+			continue
+		}
+		chunks := rg.ColumnChunks()
+		if keyColIdx < 0 || keyColIdx >= len(chunks) {
+			if err := walkDurableRowGroupFull(ctx, rg, indexSetID, rowBuf, visit); err != nil {
+				return stats, err
+			}
+			continue
+		}
+
+		matchStart, matchEnd, fragmented, rowCountMismatch, err := scanRowGroupKeyPrefix(ctx, chunks[keyColIdx], numRows, prefixBytes, valBuf)
 		if err != nil {
-			return fmt.Errorf("read segment: %w", err)
+			return stats, err
+		}
+		if rowCountMismatch {
+			if err := walkDurableRowGroupFull(ctx, rg, indexSetID, rowBuf, visit); err != nil {
+				return stats, err
+			}
+			continue
+		}
+		if fragmented {
+			pruned, seqErr := walkDurableRowGroupPrefixSequential(ctx, rg, indexSetID, prefix, rowBuf, visit)
+			stats.RowsPrefixPruned += pruned
+			if seqErr != nil {
+				return stats, seqErr
+			}
+			continue
+		}
+		if matchStart < 0 {
+			stats.RowsPrefixPruned += numRows
+			continue
+		}
+
+		stats.RowsPrefixPruned += matchStart
+		if err := walkDurableRowGroupRange(ctx, rg, indexSetID, matchStart, matchEnd, rowBuf, visit); err != nil {
+			return stats, err
+		}
+		stats.RowsPrefixPruned += numRows - matchEnd
+	}
+	if err := ctx.Err(); err != nil {
+		return stats, err
+	}
+	return stats, nil
+}
+
+// scanRowGroupKeyPrefix reads the key column of a row group without assuming
+// sort order. If zero or one contiguous matching run exists, it returns
+// [matchStart, matchEnd) with fragmented=false. If a second disconnected
+// matching run is encountered, it stops immediately and returns fragmented=true
+// so the caller can perform a single linear sequential filtered walk.
+func scanRowGroupKeyPrefix(
+	ctx context.Context,
+	colChunk parquet.ColumnChunk,
+	expectedRows int64,
+	prefixBytes []byte,
+	valBuf []parquet.Value,
+) (matchStart int64, matchEnd int64, fragmented bool, rowCountMismatch bool, err error) {
+	matchStart = -1
+	pages := colChunk.Pages()
+	defer func() { _ = pages.Close() }()
+
+	var rowIdx int64
+	inRun := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return -1, 0, false, false, err
+		}
+		page, readErr := pages.ReadPage()
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return -1, 0, false, false, fmt.Errorf("read key column page: %w", readErr)
+		}
+		vals := page.Values()
+		for {
+			if err := ctx.Err(); err != nil {
+				parquet.Release(page)
+				return -1, 0, false, false, err
+			}
+			n, valErr := vals.ReadValues(valBuf)
+			for i := 0; i < n; i++ {
+				if bytes.HasPrefix(valBuf[i].ByteArray(), prefixBytes) {
+					if !inRun {
+						if matchStart >= 0 {
+							parquet.Release(page)
+							return -1, 0, true, false, nil
+						}
+						matchStart = rowIdx
+						matchEnd = rowIdx + 1
+						inRun = true
+					} else {
+						matchEnd = rowIdx + 1
+					}
+				} else {
+					inRun = false
+				}
+				rowIdx++
+			}
+			if valErr == io.EOF {
+				break
+			}
+			if valErr != nil {
+				parquet.Release(page)
+				return -1, 0, false, false, fmt.Errorf("read key column values: %w", valErr)
+			}
+		}
+		parquet.Release(page)
+	}
+	if rowIdx != expectedRows {
+		return -1, 0, false, true, nil
+	}
+	return matchStart, matchEnd, false, false, nil
+}
+
+func walkDurableRowGroupPrefixSequential(
+	ctx context.Context,
+	rg parquet.RowGroup,
+	indexSetID string,
+	prefix string,
+	rowBuf []durableParquetRow,
+	visit func(CurrentObjectRow) error,
+) (int64, error) {
+	reader := parquet.NewGenericRowGroupReader[durableParquetRow](rg)
+	defer func() { _ = reader.Close() }()
+	var pruned int64
+	for {
+		if err := ctx.Err(); err != nil {
+			return pruned, err
+		}
+		n, readErr := reader.Read(rowBuf)
+		for i := 0; i < n; i++ {
+			if !strings.HasPrefix(rowBuf[i].Key, prefix) {
+				pruned++
+				continue
+			}
+			current, convErr := currentRowFromDurableParquet(rowBuf[i], indexSetID)
+			if convErr != nil {
+				return pruned, convErr
+			}
+			if visitErr := visit(current); visitErr != nil {
+				return pruned, visitErr
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return pruned, fmt.Errorf("read segment: %w", readErr)
+		}
+	}
+	return pruned, nil
+}
+
+func walkDurableRowGroupFull(
+	ctx context.Context,
+	rg parquet.RowGroup,
+	indexSetID string,
+	rowBuf []durableParquetRow,
+	visit func(CurrentObjectRow) error,
+) error {
+	return walkDurableRowGroupRange(ctx, rg, indexSetID, 0, rg.NumRows(), rowBuf, visit)
+}
+
+func walkDurableRowGroupRange(
+	ctx context.Context,
+	rg parquet.RowGroup,
+	indexSetID string,
+	startRow int64,
+	endRow int64,
+	rowBuf []durableParquetRow,
+	visit func(CurrentObjectRow) error,
+) error {
+	if endRow <= startRow {
+		return nil
+	}
+	reader := parquet.NewGenericRowGroupReader[durableParquetRow](rg)
+	defer func() { _ = reader.Close() }()
+	if startRow > 0 {
+		if err := reader.SeekToRow(startRow); err != nil {
+			return fmt.Errorf("seek segment row %d: %w", startRow, err)
+		}
+	}
+	remaining := endRow - startRow
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		want := len(rowBuf)
+		if int64(want) > remaining {
+			want = int(remaining)
+		}
+		n, readErr := reader.Read(rowBuf[:want])
+		for i := 0; i < n; i++ {
+			current, convErr := currentRowFromDurableParquet(rowBuf[i], indexSetID)
+			if convErr != nil {
+				return convErr
+			}
+			if visitErr := visit(current); visitErr != nil {
+				return visitErr
+			}
+		}
+		remaining -= int64(n)
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return fmt.Errorf("read segment: %w", readErr)
+		}
+		if n == 0 {
+			break
 		}
 	}
 	return nil
@@ -677,55 +947,79 @@ func ReadSegmentFileVerified(dir string, descriptor SegmentDescriptor) ([]Curren
 }
 
 func WalkSegmentFileVerified(dir string, descriptor SegmentDescriptor, visit func(CurrentObjectRow) error) error {
+	_, err := WalkSegmentFilePrefixVerified(context.Background(), dir, descriptor, "", visit)
+	return err
+}
+
+// WalkSegmentFilePrefixVerified verifies the whole segment file digest on the
+// same open file descriptor before walking rows matching prefix (or all rows
+// when prefix is empty).
+func WalkSegmentFilePrefixVerified(ctx context.Context, dir string, descriptor SegmentDescriptor, prefix string, visit func(CurrentObjectRow) error) (SegmentWalkStats, error) {
 	path, err := safeSegmentPath(dir, descriptor.Path)
 	if err != nil {
-		return err
+		return SegmentWalkStats{}, err
 	}
 	if descriptor.Digest.Algorithm != "sha256" {
-		return fmt.Errorf("unsupported segment digest algorithm %q", descriptor.Digest.Algorithm)
+		return SegmentWalkStats{}, fmt.Errorf("unsupported segment digest algorithm %q", descriptor.Digest.Algorithm)
 	}
 	if strings.TrimSpace(descriptor.Digest.Hex) == "" {
-		return fmt.Errorf("segment digest is required")
+		return SegmentWalkStats{}, fmt.Errorf("segment digest is required")
 	}
 	// Same-open trust: open once under os.Root, digest that FD, seek, parse the
 	// same FD. Never hash then re-open the pathname (TOCTOU).
 	file, root, err := openSegmentFile(path)
 	if err != nil {
-		return err
+		return SegmentWalkStats{}, err
 	}
 	defer func() {
 		_ = file.Close()
 		_ = root.Close()
 	}()
-	return WalkSegmentFileHandleVerified(file, descriptor, visit)
+	return WalkSegmentFileHandlePrefixVerified(ctx, file, descriptor, prefix, visit)
 }
 
 // WalkSegmentFileHandleVerified verifies and walks a segment through the exact
 // already-bound file handle supplied by a retained filesystem capability.
 func WalkSegmentFileHandleVerified(file *os.File, descriptor SegmentDescriptor, visit func(CurrentObjectRow) error) error {
+	_, err := WalkSegmentFileHandlePrefixVerified(context.Background(), file, descriptor, "", visit)
+	return err
+}
+
+// WalkSegmentFileHandlePrefixVerified verifies the whole-file digest on file
+// before walking rows matching prefix (or all rows when prefix is empty).
+func WalkSegmentFileHandlePrefixVerified(ctx context.Context, file *os.File, descriptor SegmentDescriptor, prefix string, visit func(CurrentObjectRow) error) (SegmentWalkStats, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return SegmentWalkStats{}, err
+	}
 	if file == nil {
-		return fmt.Errorf("segment file handle is required")
+		return SegmentWalkStats{}, fmt.Errorf("segment file handle is required")
 	}
 	if descriptor.Digest.Algorithm != "sha256" {
-		return fmt.Errorf("unsupported segment digest algorithm %q", descriptor.Digest.Algorithm)
+		return SegmentWalkStats{}, fmt.Errorf("unsupported segment digest algorithm %q", descriptor.Digest.Algorithm)
 	}
 	if strings.TrimSpace(descriptor.Digest.Hex) == "" {
-		return fmt.Errorf("segment digest is required")
+		return SegmentWalkStats{}, fmt.Errorf("segment digest is required")
 	}
 	got, err := sha256HexFileHandle(file)
 	if err != nil {
-		return err
+		return SegmentWalkStats{}, err
 	}
 	if got != descriptor.Digest.Hex {
-		return fmt.Errorf("segment digest mismatch for %s", descriptor.Path)
+		return SegmentWalkStats{}, fmt.Errorf("segment digest mismatch for %s", descriptor.Path)
 	}
 	if afterSegmentDigestVerifiedForTest != nil {
 		afterSegmentDigestVerifiedForTest(file.Name())
 	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("seek segment after digest verify: %w", err)
+	if err := ctx.Err(); err != nil {
+		return SegmentWalkStats{}, err
 	}
-	return walkSegmentFile(file, visit)
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return SegmentWalkStats{}, fmt.Errorf("seek segment after digest verify: %w", err)
+	}
+	return walkSegmentFile(ctx, file, prefix, visit)
 }
 
 func sha256HexFileHandle(file *os.File) (string, error) {
@@ -1501,6 +1795,31 @@ func logicalRowFromDurableParquet(row durableParquetRow) durableindex.LogicalRow
 	}
 }
 
+func isLowerToken(s string, maxLen int) bool {
+	if len(s) == 0 || len(s) > maxLen {
+		return false
+	}
+	c0 := s[0]
+	if c0 < 'a' || c0 > 'z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validateDurableParquetStamp(st durableParquetStamp) error {
+	if !durableindex.ValidateIdentifier(st.SnapshotID) {
+		return durableindex.NewRefusal("invalid_shape", "invalid durable parquet stamp snapshot_id")
+	}
+	return durableindex.ValidateInstant(st.At)
+}
+
 func validateDurableParquetRowContract(row durableParquetRow) error {
 	if row.Namespace == "" || !durableindex.ValidateIdentifier(row.Namespace) {
 		return durableindex.NewRefusal("invalid_shape", "invalid durable parquet row namespace")
@@ -1574,11 +1893,63 @@ func validateDurableParquetRowContract(row durableParquetRow) error {
 			return durableindex.NewRefusal("enrichment_revision", "enrichment against_revision does not match active row revision")
 		}
 	}
+	// Run full durable-index/v0 schema + lineage validation only when all six
+	// stamp fields are present, preserving exact v0.6.1 acceptance parity for
+	// rows emitted with empty stamp fields.
 	if row.FirstSeen.SnapshotID != "" && row.FirstSeen.At != "" &&
 		row.LastSeen.SnapshotID != "" && row.LastSeen.At != "" &&
 		row.LastChanged.SnapshotID != "" && row.LastChanged.At != "" {
-		if err := durableindex.ValidateRows([]durableindex.LogicalRow{logicalRowFromDurableParquet(row)}, ""); err != nil {
+		if row.Revision != nil && !isLowerToken(row.Revision.Kind, 64) {
+			return durableindex.NewRefusal("invalid_shape", "invalid durable parquet row revision kind")
+		}
+		if len(row.Enrichments) > 256 {
+			return durableindex.NewRefusal("invalid_shape", "durable parquet row enrichments exceed 256 items")
+		}
+		for _, e := range row.Enrichments {
+			if !isLowerToken(e.Name, 128) {
+				return durableindex.NewRefusal("invalid_shape", "invalid durable parquet enrichment name")
+			}
+			if !durableindex.ValidateIdentifier(e.Operation) {
+				return durableindex.NewRefusal("invalid_shape", "invalid durable parquet enrichment operation")
+			}
+			if !isLowerToken(e.AgainstRevision.Kind, 64) || e.AgainstRevision.Value == "" {
+				return durableindex.NewRefusal("invalid_shape", "invalid durable parquet enrichment against_revision")
+			}
+		}
+		if row.LastModified != nil {
+			if err := durableindex.ValidateInstant(*row.LastModified); err != nil {
+				return err
+			}
+		}
+		if err := validateDurableParquetStamp(row.FirstSeen); err != nil {
 			return err
+		}
+		if err := validateDurableParquetStamp(row.LastSeen); err != nil {
+			return err
+		}
+		if err := validateDurableParquetStamp(row.LastChanged); err != nil {
+			return err
+		}
+		if row.Deleted != nil {
+			if err := validateDurableParquetStamp(*row.Deleted); err != nil {
+				return err
+			}
+		}
+		// Stamp consistency: identical snapshot_id within a row must carry the same timestamp.
+		if row.FirstSeen.SnapshotID == row.LastSeen.SnapshotID && row.FirstSeen.At != row.LastSeen.At {
+			return durableindex.NewRefusal("stamp_conflict", "snapshot_id appears with conflicting observation times")
+		}
+		if row.FirstSeen.SnapshotID == row.LastChanged.SnapshotID && row.FirstSeen.At != row.LastChanged.At {
+			return durableindex.NewRefusal("stamp_conflict", "snapshot_id appears with conflicting observation times")
+		}
+		if row.LastSeen.SnapshotID == row.LastChanged.SnapshotID && row.LastSeen.At != row.LastChanged.At {
+			return durableindex.NewRefusal("stamp_conflict", "snapshot_id appears with conflicting observation times")
+		}
+		if row.FirstSeen.At > row.LastSeen.At || row.FirstSeen.At > row.LastChanged.At {
+			return durableindex.NewRefusal("lineage_order", "first_seen follows last_seen or last_changed")
+		}
+		if row.Deleted != nil && row.LastSeen.At > row.Deleted.At {
+			return durableindex.NewRefusal("lineage_order", "deleted stamp precedes last_seen or differs from last_changed")
 		}
 	}
 	return nil
