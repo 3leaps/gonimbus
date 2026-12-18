@@ -608,7 +608,8 @@ func openParquetSegmentFile(r io.ReaderAt, size int64) (pf *parquet.File, isDura
 // SegmentWalkStats reports additive row-pruning statistics from walking a
 // verified durable segment file.
 type SegmentWalkStats struct {
-	RowsPrefixPruned int64
+	RowsPrefixPruned   int64
+	RowsPrefixFallback int64
 }
 
 func walkSegmentFile(ctx context.Context, file *os.File, prefix string, visit func(CurrentObjectRow) error) (stats SegmentWalkStats, err error) {
@@ -646,6 +647,9 @@ func walkSegmentFile(ctx context.Context, file *os.File, prefix string, visit fu
 				return stats, err
 			}
 			n, readErr := reader.Read(rows)
+			if prefix != "" {
+				stats.RowsPrefixFallback += int64(n)
+			}
 			for _, row := range rows[:n] {
 				current, convErr := currentRowFromDurableParquet(row, indexSetID)
 				if convErr != nil {
@@ -723,7 +727,9 @@ func walkDurableSegmentByKeyPrefix(
 		}
 		chunks := rg.ColumnChunks()
 		if keyColIdx < 0 || keyColIdx >= len(chunks) {
-			if err := walkDurableRowGroupFull(ctx, rg, indexSetID, rowBuf, visit); err != nil {
+			decoded, err := walkDurableRowGroupFull(ctx, rg, indexSetID, rowBuf, visit)
+			stats.RowsPrefixFallback += decoded
+			if err != nil {
 				return stats, err
 			}
 			continue
@@ -734,14 +740,17 @@ func walkDurableSegmentByKeyPrefix(
 			return stats, err
 		}
 		if rowCountMismatch {
-			if err := walkDurableRowGroupFull(ctx, rg, indexSetID, rowBuf, visit); err != nil {
+			decoded, err := walkDurableRowGroupFull(ctx, rg, indexSetID, rowBuf, visit)
+			stats.RowsPrefixFallback += decoded
+			if err != nil {
 				return stats, err
 			}
 			continue
 		}
 		if fragmented {
-			pruned, seqErr := walkDurableRowGroupPrefixSequential(ctx, rg, indexSetID, prefix, rowBuf, visit)
+			pruned, decoded, seqErr := walkDurableRowGroupPrefixSequential(ctx, rg, indexSetID, prefix, rowBuf, visit)
 			stats.RowsPrefixPruned += pruned
+			stats.RowsPrefixFallback += decoded
 			if seqErr != nil {
 				return stats, seqErr
 			}
@@ -753,7 +762,7 @@ func walkDurableSegmentByKeyPrefix(
 		}
 
 		stats.RowsPrefixPruned += matchStart
-		if err := walkDurableRowGroupRange(ctx, rg, indexSetID, matchStart, matchEnd, rowBuf, visit); err != nil {
+		if _, err := walkDurableRowGroupRange(ctx, rg, indexSetID, matchStart, matchEnd, rowBuf, visit); err != nil {
 			return stats, err
 		}
 		stats.RowsPrefixPruned += numRows - matchEnd
@@ -841,15 +850,17 @@ func walkDurableRowGroupPrefixSequential(
 	prefix string,
 	rowBuf []durableParquetRow,
 	visit func(CurrentObjectRow) error,
-) (int64, error) {
+) (int64, int64, error) {
 	reader := parquet.NewGenericRowGroupReader[durableParquetRow](rg)
 	defer func() { _ = reader.Close() }()
 	var pruned int64
+	var decoded int64
 	for {
 		if err := ctx.Err(); err != nil {
-			return pruned, err
+			return pruned, decoded, err
 		}
 		n, readErr := reader.Read(rowBuf)
+		decoded += int64(n)
 		for i := 0; i < n; i++ {
 			if !strings.HasPrefix(rowBuf[i].Key, prefix) {
 				pruned++
@@ -857,20 +868,20 @@ func walkDurableRowGroupPrefixSequential(
 			}
 			current, convErr := currentRowFromDurableParquet(rowBuf[i], indexSetID)
 			if convErr != nil {
-				return pruned, convErr
+				return pruned, decoded, convErr
 			}
 			if visitErr := visit(current); visitErr != nil {
-				return pruned, visitErr
+				return pruned, decoded, visitErr
 			}
 		}
 		if readErr == io.EOF {
 			break
 		}
 		if readErr != nil {
-			return pruned, fmt.Errorf("read segment: %w", readErr)
+			return pruned, decoded, fmt.Errorf("read segment: %w", readErr)
 		}
 	}
-	return pruned, nil
+	return pruned, decoded, nil
 }
 
 func walkDurableRowGroupFull(
@@ -879,7 +890,7 @@ func walkDurableRowGroupFull(
 	indexSetID string,
 	rowBuf []durableParquetRow,
 	visit func(CurrentObjectRow) error,
-) error {
+) (int64, error) {
 	return walkDurableRowGroupRange(ctx, rg, indexSetID, 0, rg.NumRows(), rowBuf, visit)
 }
 
@@ -891,34 +902,36 @@ func walkDurableRowGroupRange(
 	endRow int64,
 	rowBuf []durableParquetRow,
 	visit func(CurrentObjectRow) error,
-) error {
+) (int64, error) {
 	if endRow <= startRow {
-		return nil
+		return 0, nil
 	}
 	reader := parquet.NewGenericRowGroupReader[durableParquetRow](rg)
 	defer func() { _ = reader.Close() }()
 	if startRow > 0 {
 		if err := reader.SeekToRow(startRow); err != nil {
-			return fmt.Errorf("seek segment row %d: %w", startRow, err)
+			return 0, fmt.Errorf("seek segment row %d: %w", startRow, err)
 		}
 	}
+	var decoded int64
 	remaining := endRow - startRow
 	for remaining > 0 {
 		if err := ctx.Err(); err != nil {
-			return err
+			return decoded, err
 		}
 		want := len(rowBuf)
 		if int64(want) > remaining {
 			want = int(remaining)
 		}
 		n, readErr := reader.Read(rowBuf[:want])
+		decoded += int64(n)
 		for i := 0; i < n; i++ {
 			current, convErr := currentRowFromDurableParquet(rowBuf[i], indexSetID)
 			if convErr != nil {
-				return convErr
+				return decoded, convErr
 			}
 			if visitErr := visit(current); visitErr != nil {
-				return visitErr
+				return decoded, visitErr
 			}
 		}
 		remaining -= int64(n)
@@ -926,13 +939,13 @@ func walkDurableRowGroupRange(
 			break
 		}
 		if readErr != nil {
-			return fmt.Errorf("read segment: %w", readErr)
+			return decoded, fmt.Errorf("read segment: %w", readErr)
 		}
 		if n == 0 {
 			break
 		}
 	}
-	return nil
+	return decoded, nil
 }
 
 func ReadSegmentFileVerified(dir string, descriptor SegmentDescriptor) ([]CurrentObjectRow, error) {

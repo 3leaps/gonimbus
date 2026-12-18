@@ -224,6 +224,7 @@ func BenchmarkDurableQuery_81k(b *testing.B) {
 			b.ReportMetric(float64(lastStats.Examined), "examined/op")
 			b.ReportMetric(float64(lastStats.Matched), "matched/op")
 			b.ReportMetric(float64(lastStats.RowsPrefixPruned), "pruned/op")
+			b.ReportMetric(float64(lastStats.RowsPrefixFallback), "fallback/op")
 		})
 	}
 }
@@ -262,4 +263,5 @@ func BenchmarkDurableQuery_500k_PrefixMatch1Pct(b *testing.B) {
 	b.ReportMetric(float64(lastStats.Examined), "examined/op")
 	b.ReportMetric(float64(lastStats.Matched), "matched/op")
 	b.ReportMetric(float64(lastStats.RowsPrefixPruned), "pruned/op")
+	b.ReportMetric(float64(lastStats.RowsPrefixFallback), "fallback/op")
 }
