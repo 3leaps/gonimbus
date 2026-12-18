@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -244,6 +245,186 @@ func TestValidateDurableParquetRowContract_UpstreamFixturesDifferential(t *testi
 	require.NoError(t, err)
 	require.Greater(t, testedRows, 20, "expected upstream reject fixtures to supply logical rows")
 	require.Greater(t, refusedRows, 5, "expected upstream reject fixtures to exercise row-level refusals")
+
+	// 3. Walk every upstream schema-level index-row reject fixture. Fixtures
+	//    that can be represented in Parquet's typed schema must be refused by
+	//    both validators with matching refusal codes. JSON-only fixtures that
+	//    cannot be represented in durableParquetRow are explicitly allowlisted
+	//    below so any newly added upstream row reject fails this test until
+	//    covered or explicitly classified.
+	jsonOnlySchemaRejects := map[string]string{
+		"reject-index-row--extra-property.json":   "JSON-only: Parquet durable schema has fixed columns; unknown JSON properties cannot exist in durableParquetRow",
+		"reject-index-row--null-enrichments.json": "JSON-only: JSON null vs empty array for enrichments is not distinguishable in Parquet repeated groups",
+	}
+	seenAllowlisted := make(map[string]bool, len(jsonOnlySchemaRejects))
+	schemaRejectsDir := filepath.Join(baseDir, "rejects", "schema")
+	schemaEntries, err := os.ReadDir(schemaRejectsDir)
+	require.NoError(t, err)
+	testedSchemaRejects := 0
+	for _, entry := range schemaEntries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), "reject-index-row--") || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		if _, jsonOnly := jsonOnlySchemaRejects[entry.Name()]; jsonOnly {
+			seenAllowlisted[entry.Name()] = true
+			continue
+		}
+		raw, readErr := os.ReadFile(filepath.Join(schemaRejectsDir, entry.Name()))
+		require.NoError(t, readErr)
+		var lr durableindex.LogicalRow
+		require.NoError(t, json.Unmarshal(raw, &lr), "schema reject %s must unmarshal into LogicalRow (or be explicitly classified if JSON-only)", entry.Name())
+		pq := durableParquetFromLogicalRow(lr)
+		rel := filepath.Join("rejects", "schema", entry.Name())
+		assertValidatorParity(t, rel, pq)
+		require.Error(t, validateDurableParquetRowContract(pq), "schema reject %s must be refused", rel)
+		testedSchemaRejects++
+	}
+	for name := range jsonOnlySchemaRejects {
+		require.True(t, seenAllowlisted[name], "allowlisted JSON-only schema reject %s no longer exists upstream", name)
+	}
+	require.GreaterOrEqual(t, testedSchemaRejects, 2, "expected representable schema-level row rejects (e.g. empty-revision, negative-size) to be tested")
+}
+
+func TestValidateDurableParquetRowContract_DeterministicMutationParity(t *testing.T) {
+	rng := rand.New(rand.NewPCG(0x676f6e696d627573, 0x76302e362e32))
+	validT1 := "2026-06-01T00:00:00.000000000Z"
+	validT2 := "2026-06-02T00:00:00.000000000Z"
+	validT3 := "2026-06-03T00:00:00.000000000Z"
+
+	namespaces := []string{"objects", "ns-1", "BAD_NS", "", "a/b", strings.Repeat("a", 130)}
+	keys := []string{"alpha/file.dat", "caf\u00e9/item", "", string([]byte{0xff, 0xfe}), strings.Repeat("k", 4097)}
+	revKinds := []string{"opaque-etag", "version-id", "UPPER", "", "bad space", strings.Repeat("r", 65)}
+	revVals := []string{"etag-1", "", string([]byte{0xff}), strings.Repeat("v", 4097)}
+	sizes := []int64{0, 1, 42, -1, durableindex.MaxExactInteger, durableindex.MaxExactInteger + 1}
+	instants := []string{validT1, validT2, validT3, "", "2026-06-01T00:00:00Z", "2026-02-30T00:00:00.000000000Z", "not-a-time"}
+	snapIDs := []string{"run_1", "run_2", "run_3", "", "bad/id", strings.Repeat("s", 130)}
+	storageClasses := []string{"STANDARD", "", string([]byte{0xff}), strings.Repeat("c", 4097)}
+	enrNames := []string{"content_type", "archive_status", "BadName", "", strings.Repeat("n", 129)}
+	enrOps := []string{"head_object", "stat", "", "bad op"}
+
+	pick := func(xs []string) string { return xs[rng.IntN(len(xs))] }
+
+	accepted := 0
+	refused := 0
+	const iterations = 2000
+	for i := 0; i < iterations; i++ {
+		// Start from a valid base row so both valid and single/multi-field
+		// invalid mutations are well-represented.
+		row := durableParquetRow{
+			Namespace:   "objects",
+			Key:         "alpha/file.dat",
+			Revision:    &durableParquetRevision{Kind: "opaque-etag", Value: "etag-1"},
+			SizeBytes:   42,
+			FirstSeen:   durableParquetStamp{SnapshotID: "run_1", At: validT1},
+			LastSeen:    durableParquetStamp{SnapshotID: "run_2", At: validT2},
+			LastChanged: durableParquetStamp{SnapshotID: "run_2", At: validT2},
+		}
+		mutations := rng.IntN(4) // 0..3 random field mutations
+		for m := 0; m < mutations; m++ {
+			switch rng.IntN(10) {
+			case 0:
+				row.Namespace = pick(namespaces)
+			case 1:
+				row.Key = pick(keys)
+			case 2:
+				row.SizeBytes = sizes[rng.IntN(len(sizes))]
+			case 3:
+				if rng.IntN(4) == 0 {
+					row.Revision = nil
+				} else {
+					row.Revision = &durableParquetRevision{Kind: pick(revKinds), Value: pick(revVals)}
+				}
+			case 4:
+				if rng.IntN(3) == 0 {
+					row.LastModified = nil
+				} else {
+					lm := pick(instants)
+					row.LastModified = &lm
+				}
+			case 5:
+				if rng.IntN(3) == 0 {
+					row.StorageClass = nil
+				} else {
+					sc := pick(storageClasses)
+					row.StorageClass = &sc
+				}
+			case 6:
+				row.FirstSeen = durableParquetStamp{SnapshotID: pick(snapIDs), At: pick(instants)}
+			case 7:
+				row.LastSeen = durableParquetStamp{SnapshotID: pick(snapIDs), At: pick(instants)}
+				row.LastChanged = durableParquetStamp{SnapshotID: pick(snapIDs), At: pick(instants)}
+			case 8:
+				if rng.IntN(2) == 0 {
+					row.Deleted = nil
+				} else if rng.IntN(2) == 0 {
+					del := row.LastChanged
+					row.Deleted = &del
+				} else {
+					row.Deleted = &durableParquetStamp{SnapshotID: pick(snapIDs), At: pick(instants)}
+				}
+			case 9:
+				nEnr := rng.IntN(3)
+				row.Enrichments = make([]durableParquetEnrichment, 0, nEnr)
+				for j := 0; j < nEnr; j++ {
+					var val *string
+					switch rng.IntN(4) {
+					case 0:
+						v := "application/octet-stream"
+						val = &v
+					case 1:
+						v := string([]byte{0xff})
+						val = &v
+					case 2:
+						v := strings.Repeat("x", durableindex.MaxEnrichmentBytes+1)
+						val = &v
+					}
+					against := durableParquetRevision{Kind: pick(revKinds), Value: pick(revVals)}
+					if row.Revision != nil && rng.IntN(2) == 0 {
+						against = *row.Revision
+					}
+					row.Enrichments = append(row.Enrichments, durableParquetEnrichment{
+						Name:            pick(enrNames),
+						Value:           val,
+						Operation:       pick(enrOps),
+						ObservedAt:      pick(instants),
+						AgainstRevision: against,
+					})
+				}
+			}
+		}
+		assertValidatorParity(t, fmt.Sprintf("mutation[%d]", i), row)
+		if validateDurableParquetRowContract(row) == nil {
+			accepted++
+		} else {
+			refused++
+		}
+	}
+
+	// Dedicated boundary case: >256 enrichments must be refused by both validators.
+	tooMany := make([]durableParquetEnrichment, 257)
+	for i := range tooMany {
+		v := "ok"
+		tooMany[i] = durableParquetEnrichment{
+			Name:            fmt.Sprintf("attr_%03d", i),
+			Value:           &v,
+			Operation:       "head_object",
+			ObservedAt:      validT2,
+			AgainstRevision: durableParquetRevision{Kind: "opaque-etag", Value: "etag-1"},
+		}
+	}
+	assertValidatorParity(t, "boundary/enrichments_gt_256", durableParquetRow{
+		Namespace:   "objects",
+		Key:         "alpha/file.dat",
+		Revision:    &durableParquetRevision{Kind: "opaque-etag", Value: "etag-1"},
+		SizeBytes:   42,
+		FirstSeen:   durableParquetStamp{SnapshotID: "run_1", At: validT1},
+		LastSeen:    durableParquetStamp{SnapshotID: "run_2", At: validT2},
+		LastChanged: durableParquetStamp{SnapshotID: "run_2", At: validT2},
+		Enrichments: tooMany,
+	})
+
+	require.Greater(t, accepted, 100, "expected mutation corpus to exercise valid rows")
+	require.Greater(t, refused, 500, "expected mutation corpus to exercise refused rows")
 }
 
 func FuzzValidateDurableParquetRowContract(f *testing.F) {
