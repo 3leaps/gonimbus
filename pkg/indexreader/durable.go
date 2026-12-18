@@ -624,6 +624,7 @@ func (r *durableReader) walkFiltered(ctx context.Context, filter *rowFilter, par
 			return visit(result)
 		})
 		stats.RowsPrefixPruned += walkStats.RowsPrefixPruned
+		stats.RowsPrefixFallback += walkStats.RowsPrefixFallback
 		if err != nil {
 			return stats, err
 		}

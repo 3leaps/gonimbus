@@ -160,8 +160,19 @@ type QueryStats struct {
 	// Matched is the number of examined rows that satisfied all filters.
 	Matched int64
 	// RowsPrefixPruned is the number of rows within verified durable segments
-	// skipped by key-column prefix pruning before full-row decode and evaluation.
+	// skipped by prefix pruning before row validation and filter evaluation
+	// (and before full-row decode on the normal range-seek path). In a
+	// fragmented fallback row group, non-matching rows are counted in both
+	// RowsPrefixPruned and RowsPrefixFallback, so the two counters must not be
+	// summed.
 	RowsPrefixPruned int64
+	// RowsPrefixFallback is the number of rows within verified durable segments
+	// decoded so far (in read batches on early stop) via a full row-group
+	// fallback scan when a prefix query could not use key-column range seeking
+	// (for example, fragmented matching runs in a disordered row group or a
+	// key-column row-count mismatch). Zero when range-seek pruning succeeded or
+	// no prefix was active. Do not sum with RowsPrefixPruned.
+	RowsPrefixFallback int64
 	// SegmentsWalked is the number of durable segments whose row stream was
 	// entered. SQLite readers leave segment counters at zero.
 	SegmentsWalked int

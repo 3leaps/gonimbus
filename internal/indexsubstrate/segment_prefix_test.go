@@ -162,6 +162,7 @@ func TestWalkSegmentFilePrefixVerified_MatchesFullWalkAcrossCorpus(t *testing.T)
 			} else {
 				require.Equal(t, int64(len(fullRows)-len(want)), stats.RowsPrefixPruned)
 			}
+			require.Zero(t, stats.RowsPrefixFallback)
 		})
 	}
 }
@@ -387,6 +388,7 @@ func TestWalkSegmentFilePrefixVerified_DisorderedKeysStillReturnAllMatches(t *te
 		prefix       string
 		want         []string
 		wantPruned   int64
+		wantFallback int64
 	}{
 		{
 			name:         "within_group_late_match",
@@ -395,6 +397,7 @@ func TestWalkSegmentFilePrefixVerified_DisorderedKeysStillReturnAllMatches(t *te
 			prefix:       "b/",
 			want:         []string{"b/1"},
 			wantPruned:   2,
+			wantFallback: 0,
 		},
 		{
 			name:         "within_group_split_runs",
@@ -403,6 +406,7 @@ func TestWalkSegmentFilePrefixVerified_DisorderedKeysStillReturnAllMatches(t *te
 			prefix:       "b/",
 			want:         []string{"b/1", "b/2"},
 			wantPruned:   2,
+			wantFallback: 4,
 		},
 		{
 			name:         "cross_group_disorder",
@@ -411,6 +415,7 @@ func TestWalkSegmentFilePrefixVerified_DisorderedKeysStillReturnAllMatches(t *te
 			prefix:       "b/",
 			want:         []string{"b/1"},
 			wantPruned:   2,
+			wantFallback: 0,
 		},
 	}
 	for _, tc := range cases {
@@ -424,6 +429,7 @@ func TestWalkSegmentFilePrefixVerified_DisorderedKeysStillReturnAllMatches(t *te
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 			require.Equal(t, tc.wantPruned, stats.RowsPrefixPruned)
+			require.Equal(t, tc.wantFallback, stats.RowsPrefixFallback)
 		})
 	}
 }
@@ -467,6 +473,7 @@ func TestWalkSegmentFilePrefixVerified_FragmentedRunsLinearFallback(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	require.EqualValues(t, pairs, stats.RowsPrefixPruned)
+	require.EqualValues(t, pairs*2, stats.RowsPrefixFallback)
 	require.Less(t, elapsed, 2*time.Second, "fragmented runs must fall back to O(N) sequential decode")
 }
 
@@ -552,4 +559,30 @@ func TestWalkSegmentFilePrefixVerified_EmptyStampRowsRemainReadable(t *testing.T
 			require.Equal(t, tc.row.RelKey, got[0].RelKey)
 		})
 	}
+}
+
+func TestWalkDurableSegmentByKeyPrefix_OutOfRangeKeyColFallsBack(t *testing.T) {
+	dir := t.TempDir()
+	corpus := makePrefixCorpusRows()
+	_, segPath := buildMultiRowGroupTestSegment(t, dir, 5, corpus)
+
+	file, err := os.Open(segPath)
+	require.NoError(t, err)
+	defer func() { _ = file.Close() }()
+	info, err := file.Stat()
+	require.NoError(t, err)
+	pf, isDurable, err := openParquetSegmentFile(file, info.Size())
+	require.NoError(t, err)
+	require.True(t, isDurable)
+
+	indexSetID, _ := pf.Lookup("gonimbus.index_set_id")
+	var got []CurrentObjectRow
+	stats, err := walkDurableSegmentByKeyPrefix(context.Background(), pf, -1, indexSetID, "bravo/", func(row CurrentObjectRow) error {
+		got = append(got, row)
+		return nil
+	})
+	require.NoError(t, err)
+	require.Len(t, got, len(corpus))
+	require.Zero(t, stats.RowsPrefixPruned)
+	require.EqualValues(t, len(corpus), stats.RowsPrefixFallback)
 }
