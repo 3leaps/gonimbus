@@ -128,7 +128,7 @@ func TestWalkSegmentFilePrefixVerified_MatchesFullWalkAcrossCorpus(t *testing.T)
 	require.Len(t, fullRows, len(corpus))
 
 	prefixes := []string{
-		"",                 // empty prefix
+		"",                  // empty prefix
 		"part-a/001.txt",    // exact match to first key / segment lower bound
 		"part-a/",           // proper prefix of lower bound
 		"part-b/",           // spans row-group 0 -> row-group 1 boundary
