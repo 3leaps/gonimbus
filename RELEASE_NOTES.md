@@ -4,6 +4,28 @@ This file contains release notes for up to the three most recent releases in rev
 
 ---
 
+## [0.6.2] - 2026-12-18
+
+**Within-segment key-prefix pruning and direct row validation for durable `index query`, `QueryStats` pruning/fallback counters, state-aware `make release-clean`, and Go 1.26.12 / cooled dependency updates**
+
+v0.6.2 accelerates prefix-filtered `index query` over durable Parquet segments by ~50–80× and unfiltered full scans by ~10× on existing `v0.6.1` index layouts with no index rebuild required; adds `RowsPrefixPruned` and `RowsPrefixFallback` to Go `indexstore.QueryStats` while keeping CLI object output and receipt schemas unchanged; documents two caller-visible validation semantics updates; hardens row-contract conformance tests; makes `make release-clean` state-aware for `dist/release.prepublish.lock`; and updates the Go toolchain to `1.26.12`, `goneat` to `v0.6.12`, the CI runner to `v0.5.20`, and cooled Go modules.
+
+- **Within-segment prefix pruning & direct row validation.** Durable segment prefix queries decode only the `key` column of each row group first and seek directly to the matching row range before full-row decode (falling back to a single linear sequential scan on disordered row groups with fragmented matching runs, without relying on Parquet footer/page min/max statistics). Direct Go contract validation replaces per-row JSON-marshal + JSON-schema validation. On Apple M2 Max (`go1.26.12`), 1% prefix matches drop from ~3.85s to ~46–76ms on an 81k-row single-segment index (~87–94ms on a 500k-row index split across 4 segments walking one 134,217-row segment), and unfiltered full scans drop from ~3.67s to ~320–348ms. Existing durable index sets need no rebuild; whole-file SHA-256 digest verification remains unchanged (<10ms on an 81k-row segment).
+- **Caller-visible validation notes.** Rows skipped by prefix pruning remain whole-file SHA-256 digest verified and Parquet-physically validated, but no longer undergo per-row logical contract validation (only rows matching the queried prefix are logically validated). Malformed instant text in `last_modified` or a lineage stamp now reports refusal reason `invalid_instant` directly where `v0.6.1` reported `invalid_shape`.
+- **Additive `QueryStats` counters & conformance tests.** Go `indexstore.QueryStats` adds `RowsPrefixPruned` and `RowsPrefixFallback` (do not sum); CLI object output and receipt schemas (`index-query-receipt.{v1,v2}`) are unchanged, while receipt `results.examined` reflects the reduced examined row count after prefix pruning. Added fail-closed upstream `rejects/schema/reject-index-row--*.json` coverage and a 2,000-case deterministic mutated-row differential test against the `durable-index/v0` JSON Schema oracle on every test run.
+- **Toolchain, dependencies & release tooling.** Updated Go to `1.26.12`, `goneat` to `v0.6.12`, CI runner to digest-pinned `v0.5.20`, and cooled Go modules (`golang.org/x/net v0.65.0`, `x/sys v0.51.0`, `x/crypto v0.61.0`, `x/text v0.45.0`, `modernc.org/sqlite v1.64.0`, clearing `GO-2026-7051` and `GO-2026-7052`). Made `make release-clean` state-aware for `dist/release.prepublish.lock`: protects the active tag's lock and requires `GONIMBUS_RELEASE_CLEAN_LOCK=1` with `GONIMBUS_RELEASE_TAG=<new-tag>` to clear a prior release's lock (archiving prior-release records).
+
+### Upgrade
+
+```bash
+brew install 3leaps/tap/gonimbus
+go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.6.2
+```
+
+See [docs/releases/v0.6.2.md](docs/releases/v0.6.2.md) for the complete release notes.
+
+---
+
 ## [0.6.1] - 2026-12-10
 
 **`content probe --include-hidden` for dot-prefixed glob matches, zero-byte object read fix in `content probe`, and release-script and test stability fixes**
@@ -44,24 +66,3 @@ go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.6.0
 ```
 
 See [docs/releases/v0.6.0.md](docs/releases/v0.6.0.md) for the complete release notes.
-
----
-
-## [0.5.4] - 2026-12-07
-
-**Two-request bounded transport for `content probe` `until_resolved` (output-neutral) and throughput test stability fix**
-
-v0.5.4 decouples `content probe` `until_resolved` transport range requests from logical `chunk_bytes` resolution steps (at most two range requests per object, excluding bounded retries on transient mid-stream read errors) with no output change, and hardens `TestLaneCapDoesNotReduceListBudgetUtilization` against scheduling jitter on loaded runners.
-
-- **Two-request bounded `until_resolved` transport.** Request 1 reads `[0, min(chunk_bytes, read_limit)-1]` drained to EOF so HTTP keep-alive connection reuse stays intact for early-resolving objects. When required extractors remain unresolved, Request 2 opens one bounded range `[bytes_read, read_limit-1]` wrapped in `io.LimitReader`, stepped in exact `chunk_bytes` logical chunks with bounded offset-preserving retries on transient mid-stream read errors. Output records are unchanged.
-- **Connection-setup and transfer trade.** Objects resolving during the second read close their body early (giving up the connection) and can transfer additional buffered bytes past `bytes_read` (bounded by `max_bytes`, subject to retries and server `Range` compliance). On high-latency TLS paths, chunk-2 resolutions can be slower than `v0.5.3`, chunk-3 resolutions are roughly break-even, and chunk-4 onward through unresolved objects are faster. Size `chunk_bytes` so typical objects resolve in the first chunk.
-- **Test stability.** Hardened `TestLaneCapDoesNotReduceListBudgetUtilization` (`test/indexlanethroughput/sweep_test.go`) against scheduling jitter on loaded runners.
-
-### Upgrade
-
-```bash
-brew install 3leaps/tap/gonimbus
-go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.5.4
-```
-
-See [docs/releases/v0.5.4.md](docs/releases/v0.5.4.md) for the complete release notes.
