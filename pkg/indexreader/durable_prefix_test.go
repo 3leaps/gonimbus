@@ -20,14 +20,14 @@ func TestDurableQuery_WithinSegmentPrefixPruningStatsAndByteIdenticalOutput(t *t
 	ctx := context.Background()
 	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	rows := []indexsubstrate.CurrentObjectRow{
-		durableRow("alpha/01.json", 10, "e1", base),
-		durableRow("alpha/02.json", 20, "e2", base.Add(time.Minute)),
-		durableRow("bravo/01.json", 30, "e3", base.Add(2*time.Minute)),
-		durableRow("bravo/02.json", 40, "e4", base.Add(3*time.Minute)),
-		durableRow("bravo/tomb.json", 50, "e5", base.Add(4*time.Minute)),
-		durableRow("charlie/caf\u00e9/a.json", 60, "e6", base.Add(5*time.Minute)),
-		durableRow("charlie/caf\u00ea/b.json", 70, "e7", base.Add(6*time.Minute)),
-		durableRow("omega/99.json", 80, "e8", base.Add(7*time.Minute)),
+		durableRow("part-a/01.json", 10, "e1", base),
+		durableRow("part-a/02.json", 20, "e2", base.Add(time.Minute)),
+		durableRow("part-b/01.json", 30, "e3", base.Add(2*time.Minute)),
+		durableRow("part-b/02.json", 40, "e4", base.Add(3*time.Minute)),
+		durableRow("part-b/tomb.json", 50, "e5", base.Add(4*time.Minute)),
+		durableRow("part-c/caf\u00e9/a.json", 60, "e6", base.Add(5*time.Minute)),
+		durableRow("part-c/caf\u00ea/b.json", 70, "e7", base.Add(6*time.Minute)),
+		durableRow("part-z/99.json", 80, "e8", base.Add(7*time.Minute)),
 	}
 	del := base.Add(4 * time.Minute)
 	rows[4].DeletedAt = &del
@@ -42,13 +42,13 @@ func TestDurableQuery_WithinSegmentPrefixPruningStatsAndByteIdenticalOutput(t *t
 	// still verified once.
 	got, stats, err := reader.QueryObjects(ctx, indexstore.QueryParams{
 		IndexSetID: env.indexSetID,
-		Pattern:    "bravo/**",
+		Pattern:    "part-b/**",
 	})
 	require.NoError(t, err)
 	require.Len(t, got, 2)
-	require.Equal(t, "bravo/01.json", got[0].RelKey)
-	require.Equal(t, "bravo/02.json", got[1].RelKey)
-	require.EqualValues(t, 3, stats.Examined) // 2 active + 1 tombstone under bravo/
+	require.Equal(t, "part-b/01.json", got[0].RelKey)
+	require.Equal(t, "part-b/02.json", got[1].RelKey)
+	require.EqualValues(t, 3, stats.Examined) // 2 active + 1 tombstone under part-b/
 	require.EqualValues(t, 2, stats.Matched)
 	require.EqualValues(t, 5, stats.RowsPrefixPruned)
 	require.Zero(t, stats.RowsPrefixFallback)
@@ -59,7 +59,7 @@ func TestDurableQuery_WithinSegmentPrefixPruningStatsAndByteIdenticalOutput(t *t
 	// Confirm byte-identical JSON serialization against an unfiltered query filtered in-memory.
 	all, _, err := reader.QueryObjects(ctx, indexstore.QueryParams{
 		IndexSetID: env.indexSetID,
-		Pattern:    "**/bravo/**",
+		Pattern:    "**/part-b/**",
 	})
 	require.NoError(t, err)
 	gotJSON, err := json.Marshal(got)
@@ -71,11 +71,11 @@ func TestDurableQuery_WithinSegmentPrefixPruningStatsAndByteIdenticalOutput(t *t
 	// 2. Multi-byte UTF-8 prefix differing only above ASCII.
 	utf8Res, utf8Stats, err := reader.QueryObjects(ctx, indexstore.QueryParams{
 		IndexSetID: env.indexSetID,
-		Pattern:    "charlie/caf\u00ea/**",
+		Pattern:    "part-c/caf\u00ea/**",
 	})
 	require.NoError(t, err)
 	require.Len(t, utf8Res, 1)
-	require.Equal(t, "charlie/caf\u00ea/b.json", utf8Res[0].RelKey)
+	require.Equal(t, "part-c/caf\u00ea/b.json", utf8Res[0].RelKey)
 	require.EqualValues(t, 1, utf8Stats.Examined)
 	require.EqualValues(t, 7, utf8Stats.RowsPrefixPruned)
 	require.Zero(t, utf8Stats.RowsPrefixFallback)
@@ -84,7 +84,7 @@ func TestDurableQuery_WithinSegmentPrefixPruningStatsAndByteIdenticalOutput(t *t
 	// 3. In-range non-matching prefix: 0 examined, all 8 rows pruned, segment still verified.
 	emptyRes, emptyStats, err := reader.QueryObjects(ctx, indexstore.QueryParams{
 		IndexSetID: env.indexSetID,
-		Pattern:    "bravo-missing/**",
+		Pattern:    "part-b-missing/**",
 	})
 	require.NoError(t, err)
 	require.Empty(t, emptyRes)
@@ -97,12 +97,12 @@ func TestDurableQuery_WithinSegmentPrefixPruningStatsAndByteIdenticalOutput(t *t
 	// 4. Limit stops early during prefix query and returns exact first match.
 	limRes, limStats, err := reader.QueryObjects(ctx, indexstore.QueryParams{
 		IndexSetID: env.indexSetID,
-		Pattern:    "bravo/**",
+		Pattern:    "part-b/**",
 		Limit:      1,
 	})
 	require.NoError(t, err)
 	require.Len(t, limRes, 1)
-	require.Equal(t, "bravo/01.json", limRes[0].RelKey)
+	require.Equal(t, "part-b/01.json", limRes[0].RelKey)
 	require.EqualValues(t, 1, limStats.Matched)
 	require.Zero(t, limStats.RowsPrefixFallback)
 	require.Equal(t, 1, limStats.SegmentsVerified)
@@ -112,10 +112,10 @@ func TestDurableQuery_PrefixFallbackCounterPropagates(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
 	rows := []indexsubstrate.CurrentObjectRow{
-		durableRow("alpha/01.json", 10, "e1", base),
-		durableRow("bravo/01.json", 20, "e2", base.Add(time.Minute)),
-		durableRow("bravo/02.json", 30, "e3", base.Add(2*time.Minute)),
-		durableRow("charlie/01.json", 40, "e4", base.Add(3*time.Minute)),
+		durableRow("part-a/01.json", 10, "e1", base),
+		durableRow("part-b/01.json", 20, "e2", base.Add(time.Minute)),
+		durableRow("part-b/02.json", 30, "e3", base.Add(2*time.Minute)),
+		durableRow("part-c/01.json", 40, "e4", base.Add(3*time.Minute)),
 	}
 	env := setupDurableTestEnv(t, rows)
 
@@ -135,7 +135,7 @@ func TestDurableQuery_PrefixFallbackCounterPropagates(t *testing.T) {
 	pf, err := parquet.OpenFile(origFile, origInfo.Size())
 	require.NoError(t, err)
 
-	// Read raw parquet rows in sorted order: [alpha/01, bravo/01, bravo/02, charlie/01].
+	// Read raw parquet rows in sorted order: [part-a/01, part-b/01, part-b/02, part-c/01].
 	rawReader := parquet.NewReader(pf)
 	rawRows := make([]parquet.Row, 4)
 	n, err := rawReader.ReadRows(rawRows)
@@ -154,8 +154,8 @@ func TestDurableQuery_PrefixFallbackCounterPropagates(t *testing.T) {
 	}
 	require.NoError(t, origFile.Close())
 
-	// Rewrite the segment in fragmented order: [alpha/01, bravo/01, charlie/01, bravo/02]
-	// so querying "bravo/**" triggers the sequential row-group fallback.
+	// Rewrite the segment in fragmented order: [part-a/01, part-b/01, part-c/01, part-b/02]
+	// so querying "part-b/**" triggers the sequential row-group fallback.
 	reordered := []parquet.Row{cloned[0], cloned[1], cloned[3], cloned[2]}
 	outFile, err := os.Create(segPath)
 	require.NoError(t, err)
@@ -192,12 +192,12 @@ func TestDurableQuery_PrefixFallbackCounterPropagates(t *testing.T) {
 
 	got, stats, err := reader.QueryObjects(ctx, indexstore.QueryParams{
 		IndexSetID: env.indexSetID,
-		Pattern:    "bravo/**",
+		Pattern:    "part-b/**",
 	})
 	require.NoError(t, err)
 	require.Len(t, got, 2)
-	require.Equal(t, "bravo/01.json", got[0].RelKey)
-	require.Equal(t, "bravo/02.json", got[1].RelKey)
+	require.Equal(t, "part-b/01.json", got[0].RelKey)
+	require.Equal(t, "part-b/02.json", got[1].RelKey)
 	require.EqualValues(t, 2, stats.Examined)
 	require.EqualValues(t, 2, stats.Matched)
 	require.EqualValues(t, 2, stats.RowsPrefixPruned)
@@ -207,12 +207,12 @@ func TestDurableQuery_PrefixFallbackCounterPropagates(t *testing.T) {
 	// decoded fallback row count.
 	limGot, limStats, err := reader.QueryObjects(ctx, indexstore.QueryParams{
 		IndexSetID: env.indexSetID,
-		Pattern:    "bravo/**",
+		Pattern:    "part-b/**",
 		Limit:      1,
 	})
 	require.NoError(t, err)
 	require.Len(t, limGot, 1)
-	require.Equal(t, "bravo/01.json", limGot[0].RelKey)
+	require.Equal(t, "part-b/01.json", limGot[0].RelKey)
 	require.EqualValues(t, 1, limStats.Matched)
 	require.EqualValues(t, 4, limStats.RowsPrefixFallback)
 

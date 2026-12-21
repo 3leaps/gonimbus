@@ -67,20 +67,20 @@ func makePrefixCorpusRows() []CurrentObjectRow {
 	ct := "application/octet-stream"
 	as := "ARCHIVE"
 	keys := []string{
-		"alpha/001.txt",
-		"alpha/002.txt",
-		"alpha/003.txt",
-		"bravo/01/a.dat",
-		"bravo/01/b.dat",
-		"bravo/02/a.dat", // crosses row-group boundary when maxRowsPerRG=5
-		"bravo/02/b.dat",
-		"bravo/02/c.dat",
-		"charlie/tombstone.dat",
-		"delta/caf\u00e9/a.txt", // UTF-8 C3 A9
-		"delta/caf\u00ea/b.txt", // UTF-8 C3 AA (differs only above ASCII)
-		"delta/caf\u00ea/c.txt", // UTF-8 C3 AA
-		"delta/caf\u00eb/d.txt", // UTF-8 C3 AB
-		"omega/last.txt",
+		"part-a/001.txt",
+		"part-a/002.txt",
+		"part-a/003.txt",
+		"part-b/01/a.dat",
+		"part-b/01/b.dat",
+		"part-b/02/a.dat", // crosses row-group boundary when maxRowsPerRG=5
+		"part-b/02/b.dat",
+		"part-b/02/c.dat",
+		"part-c/tombstone.dat",
+		"part-d/caf\u00e9/a.txt", // UTF-8 C3 A9
+		"part-d/caf\u00ea/b.txt", // UTF-8 C3 AA (differs only above ASCII)
+		"part-d/caf\u00ea/c.txt", // UTF-8 C3 AA
+		"part-d/caf\u00eb/d.txt", // UTF-8 C3 AB
+		"part-z/last.txt",
 	}
 	rows := make([]CurrentObjectRow, 0, len(keys))
 	for i, k := range keys {
@@ -116,8 +116,8 @@ func makePrefixCorpusRows() []CurrentObjectRow {
 func TestWalkSegmentFilePrefixVerified_MatchesFullWalkAcrossCorpus(t *testing.T) {
 	dir := t.TempDir()
 	corpus := makePrefixCorpusRows()
-	// 5 rows per row group across 14 rows => 3 row groups (5, 5, 4), so "bravo/"
-	// and "delta/caf" both span row-group boundaries.
+	// 5 rows per row group across 14 rows => 3 row groups (5, 5, 4), so "part-b/"
+	// and "part-d/caf" both span row-group boundaries.
 	desc, _ := buildMultiRowGroupTestSegment(t, dir, 5, corpus)
 
 	var fullRows []CurrentObjectRow
@@ -129,17 +129,17 @@ func TestWalkSegmentFilePrefixVerified_MatchesFullWalkAcrossCorpus(t *testing.T)
 
 	prefixes := []string{
 		"",                 // empty prefix
-		"alpha/001.txt",    // exact match to first key / segment lower bound
-		"alpha/",           // proper prefix of lower bound
-		"bravo/",           // spans row-group 0 -> row-group 1 boundary
-		"bravo/02/a.dat",   // exact match to row-group 1 lower bound
-		"charlie/",         // tombstone row
-		"delta/caf\u00ea/", // multi-byte UTF-8 differing only above ASCII
-		"delta/caf",        // spans row-group 1 -> row-group 2 boundary
-		"omega/last.txt",   // exact match to last key / segment upper bound
-		"000-before/",      // before first key
-		"bravo/99/",        // in-range gap with no matches
-		"zzz-after/",       // past last key
+		"part-a/001.txt",    // exact match to first key / segment lower bound
+		"part-a/",           // proper prefix of lower bound
+		"part-b/",           // spans row-group 0 -> row-group 1 boundary
+		"part-b/02/a.dat",   // exact match to row-group 1 lower bound
+		"part-c/",           // tombstone row
+		"part-d/caf\u00ea/", // multi-byte UTF-8 differing only above ASCII
+		"part-d/caf",        // spans row-group 1 -> row-group 2 boundary
+		"part-z/last.txt",   // exact match to last key / segment upper bound
+		"000-before/",       // before first key
+		"part-b/99/",        // in-range gap with no matches
+		"zzz-after/",        // past last key
 	}
 
 	for _, prefix := range prefixes {
@@ -179,10 +179,10 @@ func TestWalkSegmentFilePrefixVerified_TamperedRowGroupStatsStillReturnsHiddenRo
 	require.NoError(t, err)
 
 	// Decode the Parquet FileMetaData footer, tamper with every row group's
-	// key column min/max statistics to claim only "alpha/001.txt".."alpha/002.txt"
-	// (hiding "bravo/" and "delta/caf\u00ea/"), re-encode the footer, and update
+	// key column min/max statistics to claim only "part-a/001.txt".."part-a/002.txt"
+	// (hiding "part-b/" and "part-d/caf\u00ea/"), re-encode the footer, and update
 	// the manifest descriptor's SHA-256 so the segment is digest-valid.
-	tampered := tamperKeyColumnRowGroupStats(t, raw, "alpha/001.txt", "alpha/002.txt")
+	tampered := tamperKeyColumnRowGroupStats(t, raw, "part-a/001.txt", "part-a/002.txt")
 	sum := sha256.Sum256(tampered)
 	tamperedDesc := desc
 	tamperedDesc.Path = "seg_tampered_stats.parquet"
@@ -200,23 +200,23 @@ func TestWalkSegmentFilePrefixVerified_TamperedRowGroupStatsStillReturnsHiddenRo
 	require.True(t, ok)
 	for _, rg := range pf.Metadata().RowGroups {
 		st := rg.Columns[keyCol.ColumnIndex].MetaData.Statistics
-		require.Equal(t, []byte("alpha/001.txt"), st.MinValue)
-		require.Equal(t, []byte("alpha/002.txt"), st.MaxValue)
+		require.Equal(t, []byte("part-a/001.txt"), st.MinValue)
+		require.Equal(t, []byte("part-a/002.txt"), st.MaxValue)
 	}
 
-	// Query for "bravo/" (hidden by tampered stats!) must still return all 5 rows in order.
+	// Query for "part-b/" (hidden by tampered stats!) must still return all 5 rows in order.
 	var got []string
-	_, err = WalkSegmentFilePrefixVerified(context.Background(), dir, tamperedDesc, "bravo/", func(row CurrentObjectRow) error {
+	_, err = WalkSegmentFilePrefixVerified(context.Background(), dir, tamperedDesc, "part-b/", func(row CurrentObjectRow) error {
 		got = append(got, row.RelKey)
 		return nil
 	})
 	require.NoError(t, err)
 	require.Equal(t, []string{
-		"bravo/01/a.dat",
-		"bravo/01/b.dat",
-		"bravo/02/a.dat",
-		"bravo/02/b.dat",
-		"bravo/02/c.dat",
+		"part-b/01/a.dat",
+		"part-b/01/b.dat",
+		"part-b/02/a.dat",
+		"part-b/02/b.dat",
+		"part-b/02/c.dat",
 	}, got)
 }
 
@@ -445,7 +445,7 @@ func TestWalkSegmentFilePrefixVerified_ContextCanceledAfterDigestReturnsError(t 
 	defer func() { afterSegmentDigestVerifiedForTest = prevHook }()
 
 	// In-range non-matching prefix must still surface context.Canceled instead of nil.
-	_, err := WalkSegmentFilePrefixVerified(ctx, dir, desc, "bravo/99/", func(CurrentObjectRow) error {
+	_, err := WalkSegmentFilePrefixVerified(ctx, dir, desc, "part-b/99/", func(CurrentObjectRow) error {
 		return nil
 	})
 	require.ErrorIs(t, err, context.Canceled)
@@ -577,7 +577,7 @@ func TestWalkDurableSegmentByKeyPrefix_OutOfRangeKeyColFallsBack(t *testing.T) {
 
 	indexSetID, _ := pf.Lookup("gonimbus.index_set_id")
 	var got []CurrentObjectRow
-	stats, err := walkDurableSegmentByKeyPrefix(context.Background(), pf, -1, indexSetID, "bravo/", func(row CurrentObjectRow) error {
+	stats, err := walkDurableSegmentByKeyPrefix(context.Background(), pf, -1, indexSetID, "part-b/", func(row CurrentObjectRow) error {
 		got = append(got, row)
 		return nil
 	})
