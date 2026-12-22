@@ -557,6 +557,9 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	if err := emitIfAbsentFallbackWarning(ctx, w, collCfg, destSpec, ifAbsentCapability); err != nil {
 		return exitError(foundry.ExitFileWriteError, "Failed to write IfAbsent fallback warning", err)
 	}
+	if err := emitIfAbsentProbeCleanupWarning(ctx, w, collCfg, destSpec, ifAbsentCapability); err != nil {
+		return exitError(foundry.ExitFileWriteError, "Failed to write IfAbsent probe cleanup warning", err)
+	}
 
 	concurrencyLimiter.ResetOccupancyWindow()
 	_ = w.WriteAny(ctx, reflowpkg.RunRecordType, reflowpkg.RunRecord{

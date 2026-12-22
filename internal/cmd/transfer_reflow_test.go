@@ -1468,7 +1468,7 @@ func TestTransferReflowCommand_IfAbsentFallbackInconclusiveProbeFailsClosed(t *t
 	src := newReflowMemoryProvider()
 	src.putFixture("source/file.xml", "new payload", "src-etag", time.Time{})
 	dst := newReflowMemoryProvider()
-	dst.failDelete = true
+	dst.probePutErr = provider.ErrProviderUnavailable
 	dst.putFixture("data/source/file.xml", "old payload", "old-etag", time.Time{})
 
 	stdout, _, err := runTransferReflowWithProviderFactory(t, src, dst, reflowInputLine("source/file.xml", "src-etag", int64(len("new payload")), "", ""),
@@ -4889,10 +4889,12 @@ type reflowMemoryProvider struct {
 	conditionalPutCalls []string
 	conditionalPreconds []provider.PutPrecondition
 	ifAbsentErr         error
+	probePutErr         error
 	ignoreIfAbsent      bool
 	mutateBeforeIfMatch bool
 	failSidecars        bool
 	failDelete          bool
+	deleteErr           error
 	// throttleHeadsRemaining, when > 0, makes the next N Head calls return
 	// provider.ErrThrottled (decrementing each time) before serving normally.
 	// Used to drive adaptive-concurrency backoff deterministically without a real
@@ -5219,6 +5221,9 @@ func (p *reflowMemoryProvider) DeleteObject(_ context.Context, key string) error
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.deleteCalls = append(p.deleteCalls, key)
+	if p.deleteErr != nil {
+		return p.deleteErr
+	}
 	if p.failDelete {
 		return errors.New("delete failed")
 	}
@@ -5242,6 +5247,9 @@ func (p *reflowMemoryProvider) PutObjectConditional(_ context.Context, key strin
 	defer p.mu.Unlock()
 	p.conditionalPutCalls = append(p.conditionalPutCalls, key)
 	p.conditionalPreconds = append(p.conditionalPreconds, precond)
+	if p.probePutErr != nil && strings.Contains(key, ".gonimbus-preflight/") {
+		return provider.PutResult{}, &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Key: key, Err: p.probePutErr}
+	}
 	if precond.IfAbsent {
 		if _, ok := p.objects[key]; ok && !p.ignoreIfAbsent {
 			err := p.ifAbsentErr

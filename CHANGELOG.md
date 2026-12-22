@@ -15,6 +15,10 @@ changes.
 
 ## [Unreleased]
 
+### Changed
+
+- **If-Absent probe cleanup isolation (`transfer reflow`):** `preflight.ProbeIfAbsentSemantics` now preserves proven `honored` and `not_honored` outcomes independently of cleanup `DeleteObject` failures, and reports cleanup status separately (`CleanupStatus`, relative `CleanupKey`, `CleanupErr`). Credentials that cannot delete now take the conditional write path on stores that honor `If-None-Match: *` instead of degrading to HEAD-then-PUT fallback with `REFLOW_IFABSENT_FALLBACK_ACTIVE`, and emit a separate `REFLOW_IFABSENT_PROBE_CLEANUP_FAILED` warning carrying the leftover key relative to `<dest>/.gonimbus-preflight/` plus closed classifier fields (`probe_cleanup_error_code`, `probe_cleanup_error_reason`). Runs whose probe cleanup succeeds remain byte-identical; providers without `ObjectDeleter` remain distinct (`inconclusive` with `CleanupStatus: "unsupported"` before creating any probe object).
+
 ## [0.6.2] - 2026-12-18
 
 **Within-segment key-prefix pruning and direct row validation for durable `index query`, `QueryStats` pruning/fallback counters, fail-closed row-contract conformance tests, state-aware `make release-clean`, and Go 1.26.12 / cooled dependency updates.**

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -14,34 +15,65 @@ import (
 )
 
 type probeTestProvider struct {
-	putErr         error
-	ignoreIfAbsent bool
-	created        map[string]bool
+	putErr             error
+	deleteErr          error
+	ignoreIfAbsent     bool
+	created            map[string]bool
+	objects            map[string][]byte
+	headCalls          []string
+	unconditionalPuts  []string
+	conditionalPuts    []string
+	conditionalPrecond []provider.PutPrecondition
 }
 
 func newProbeTestProvider() *probeTestProvider {
-	return &probeTestProvider{created: map[string]bool{}}
+	return &probeTestProvider{
+		created: map[string]bool{},
+		objects: map[string][]byte{},
+	}
 }
 
 func (p *probeTestProvider) List(context.Context, provider.ListOptions) (*provider.ListResult, error) {
 	return &provider.ListResult{}, nil
 }
 
-func (p *probeTestProvider) Head(context.Context, string) (*provider.ObjectMeta, error) {
+func (p *probeTestProvider) Head(_ context.Context, key string) (*provider.ObjectMeta, error) {
+	p.headCalls = append(p.headCalls, key)
 	return nil, &provider.ProviderError{Op: "Head", Provider: provider.ProviderS3, Err: provider.ErrNotFound}
 }
 
 func (p *probeTestProvider) Close() error { return nil }
 
 func (p *probeTestProvider) DeleteObject(_ context.Context, key string) error {
+	if p.deleteErr != nil {
+		return p.deleteErr
+	}
 	delete(p.created, key)
+	delete(p.objects, key)
 	return nil
 }
 
-func (p *probeTestProvider) PutObjectConditional(_ context.Context, key string, _ io.Reader, _ int64, precond provider.PutPrecondition) (provider.PutResult, error) {
+func (p *probeTestProvider) PutObject(_ context.Context, key string, r io.Reader, _ int64) error {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	p.unconditionalPuts = append(p.unconditionalPuts, key)
+	p.created[key] = true
+	p.objects[key] = data
+	return nil
+}
+
+func (p *probeTestProvider) PutObjectConditional(_ context.Context, key string, r io.Reader, _ int64, precond provider.PutPrecondition) (provider.PutResult, error) {
 	if p.putErr != nil {
 		return provider.PutResult{}, p.putErr
 	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return provider.PutResult{}, err
+	}
+	p.conditionalPuts = append(p.conditionalPuts, key)
+	p.conditionalPrecond = append(p.conditionalPrecond, precond)
 	if precond.IfAbsent && p.created[key] && !p.ignoreIfAbsent {
 		return provider.PutResult{}, &provider.ProviderError{
 			Op:       "PutObjectConditional",
@@ -51,6 +83,7 @@ func (p *probeTestProvider) PutObjectConditional(_ context.Context, key string, 
 		}
 	}
 	p.created[key] = true
+	p.objects[key] = data
 	return provider.PutResult{ETag: "probe-etag"}, nil
 }
 
@@ -306,4 +339,98 @@ func TestRunnerEmitsProbeCauseCodeOnWarningAndSummary(t *testing.T) {
 	require.Len(t, sink.summaries, 1)
 	require.Equal(t, ErrCodeCredentialsRefreshDisabled, sink.summaries[0].ProbeErrorCode)
 	require.Equal(t, "token_refresh_needed", sink.summaries[0].ProbeErrorReason)
+}
+
+func TestRunnerDeleteDeniedUsesConditionalPutAndEmitsCleanupWarning(t *testing.T) {
+	const (
+		syntheticBucket   = "synthetic-private-bucket"
+		syntheticEndpoint = "https://synthetic-endpoint.example.invalid"
+	)
+	dst := newProbeTestProvider()
+	dst.deleteErr = &provider.ProviderError{
+		Op:       "DeleteObject",
+		Provider: provider.ProviderS3,
+		Bucket:   syntheticBucket,
+		Key:      "data/.gonimbus-preflight/ifabsent-leaked",
+		Err:      errors.Join(provider.ErrAccessDenied, errors.New("denied at "+syntheticEndpoint)),
+	}
+
+	src := newCopyMemoryProvider()
+	src.putFixture("a/file.txt", "hello", "etag-1")
+
+	sink := &collectSink{}
+	cfg := dryRunConfig(sink)
+	cfg.Destination.Provider = dst
+	cfg.DryRun = false
+	runner, err := NewRunner(cfg)
+	require.NoError(t, err)
+
+	inputLine := `{"type":"gonimbus.reflow.input.v1","data":{"source_uri":"s3://source-bucket/a/file.txt","source_key":"a/file.txt","dest_rel_key":"a/file.txt","source_size_bytes":5}}`
+	sum, err := runner.Run(context.Background(), copySource(src, inputLine))
+	require.NoError(t, err)
+
+	// Conditional path active; zero unconditional PUTs and zero HEAD fallback calls.
+	require.Empty(t, dst.unconditionalPuts, "expected zero unconditional PUTs")
+	require.Empty(t, dst.headCalls, "expected zero HEAD fallback calls on honored destination")
+	require.Equal(t, []byte("hello"), dst.objects["data/a/file.txt"])
+	require.Equal(t, string(preflight.IfAbsentProbeHonored), sum.DestIfAbsentProbeStatus)
+	require.NotNil(t, sum.DestIfAbsentHonored)
+	require.True(t, *sum.DestIfAbsentHonored)
+	require.False(t, sum.FallbackActive)
+	require.Zero(t, sum.IfAbsentFallbackObjects)
+	require.Empty(t, sum.ProbeErrorCode)
+	require.Empty(t, sum.ProbeErrorReason)
+
+	// Only cleanup warning emitted; no fallback warning.
+	require.Len(t, sink.warnings, 1)
+	warn := sink.warnings[0]
+	require.Equal(t, IfAbsentProbeCleanupFailedWarningCode, warn.Code)
+	require.Empty(t, warn.Key, "warning Key must not expose absolute destination key")
+	require.Equal(t, string(preflight.IfAbsentProbeHonored), warn.Details["dest_ifabsent_probe_status"])
+	require.Equal(t, string(preflight.IfAbsentProbeCleanupFailed), warn.Details["probe_cleanup_status"])
+	require.Equal(t, ErrCodeAccessDenied, warn.Details["probe_cleanup_error_code"])
+	require.Equal(t, "access_denied", warn.Details["probe_cleanup_error_reason"])
+	cleanupKey, ok := warn.Details["probe_cleanup_key"].(string)
+	require.True(t, ok)
+	require.True(t, strings.HasPrefix(cleanupKey, "ifabsent-"), "cleanup key must be relative: %q", cleanupKey)
+	require.NotContains(t, cleanupKey, "/")
+
+	rawWarn, err := json.Marshal(warn)
+	require.NoError(t, err)
+	require.NotContains(t, string(rawWarn), syntheticBucket)
+	require.NotContains(t, string(rawWarn), syntheticEndpoint)
+	require.NotContains(t, string(rawWarn), "data/.gonimbus-preflight/")
+}
+
+func TestRunnerNotHonoredAndDeleteDeniedEmitsBothWarnings(t *testing.T) {
+	dst := newProbeTestProvider()
+	dst.ignoreIfAbsent = true
+	dst.deleteErr = &provider.ProviderError{
+		Op:       "DeleteObject",
+		Provider: provider.ProviderS3,
+		Err:      provider.ErrAccessDenied,
+	}
+
+	src := newCopyMemoryProvider()
+	src.putFixture("a/file.txt", "hello", "etag-1")
+
+	sink := &collectSink{}
+	cfg := dryRunConfig(sink)
+	cfg.Destination.Provider = dst
+	cfg.DryRun = false
+	runner, err := NewRunner(cfg)
+	require.NoError(t, err)
+
+	inputLine := `{"type":"gonimbus.reflow.input.v1","data":{"source_uri":"s3://source-bucket/a/file.txt","source_key":"a/file.txt","dest_rel_key":"a/file.txt","source_size_bytes":5}}`
+	sum, err := runner.Run(context.Background(), copySource(src, inputLine))
+	require.NoError(t, err)
+
+	require.Equal(t, string(preflight.IfAbsentProbeNotHonored), sum.DestIfAbsentProbeStatus)
+	require.NotNil(t, sum.DestIfAbsentHonored)
+	require.False(t, *sum.DestIfAbsentHonored)
+	require.True(t, sum.FallbackActive)
+	require.Len(t, sink.warnings, 2)
+	require.Equal(t, ifAbsentFallbackWarningCode, sink.warnings[0].Code)
+	require.Equal(t, IfAbsentProbeCleanupFailedWarningCode, sink.warnings[1].Code)
+	require.Equal(t, string(preflight.IfAbsentProbeNotHonored), sink.warnings[1].Details["dest_ifabsent_probe_status"])
 }

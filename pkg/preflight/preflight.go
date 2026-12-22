@@ -36,10 +36,25 @@ const (
 	IfAbsentProbeInconclusive IfAbsentProbeStatus = "inconclusive"
 )
 
+type IfAbsentProbeCleanupStatus string
+
+const (
+	IfAbsentProbeCleanupNotAttempted IfAbsentProbeCleanupStatus = "not_attempted"
+	IfAbsentProbeCleanupSucceeded    IfAbsentProbeCleanupStatus = "succeeded"
+	IfAbsentProbeCleanupFailed       IfAbsentProbeCleanupStatus = "failed"
+	IfAbsentProbeCleanupUnsupported  IfAbsentProbeCleanupStatus = "unsupported"
+)
+
 type IfAbsentSemanticsResult struct {
-	Status   IfAbsentProbeStatus
-	ProbeKey string
-	Err      error
+	Status        IfAbsentProbeStatus
+	ProbeKey      string
+	Err           error
+	CleanupStatus IfAbsentProbeCleanupStatus
+	// CleanupKey is the leftover probe key relative to the probe prefix
+	// (for example "ifabsent-<uuid>"), set only when CleanupStatus is
+	// IfAbsentProbeCleanupFailed.
+	CleanupKey string
+	CleanupErr error
 }
 
 func (r IfAbsentSemanticsResult) Honored() *bool {
@@ -115,17 +130,23 @@ func Crawl(ctx context.Context, prov provider.Provider, prefixes []string, spec 
 
 func ProbeIfAbsentSemantics(ctx context.Context, prov provider.Provider, spec Spec) (result IfAbsentSemanticsResult) {
 	probePrefix := normalizedProbePrefix(spec.ProbePrefix)
-	key := probePrefix + "ifabsent-" + uuid.NewString()
-	result = IfAbsentSemanticsResult{Status: IfAbsentProbeInconclusive, ProbeKey: key}
-
-	deleter, ok := prov.(provider.ObjectDeleter)
-	if !ok {
-		result.Err = fmt.Errorf("provider does not support delete-object probe cleanup")
-		return
+	relativeKey := "ifabsent-" + uuid.NewString()
+	key := probePrefix + relativeKey
+	result = IfAbsentSemanticsResult{
+		Status:        IfAbsentProbeInconclusive,
+		ProbeKey:      key,
+		CleanupStatus: IfAbsentProbeCleanupNotAttempted,
 	}
+
 	putter, ok := prov.(provider.ConditionalPutter)
 	if !ok {
 		result.Err = fmt.Errorf("provider does not support conditional put-object probes")
+		return
+	}
+	deleter, ok := prov.(provider.ObjectDeleter)
+	if !ok {
+		result.CleanupStatus = IfAbsentProbeCleanupUnsupported
+		result.Err = fmt.Errorf("provider does not support delete-object probe cleanup")
 		return
 	}
 
@@ -135,9 +156,12 @@ func ProbeIfAbsentSemantics(ctx context.Context, prov provider.Provider, spec Sp
 			return
 		}
 		if err := deleter.DeleteObject(ctx, key); err != nil {
-			result.Status = IfAbsentProbeInconclusive
-			result.Err = err
+			result.CleanupStatus = IfAbsentProbeCleanupFailed
+			result.CleanupKey = relativeKey
+			result.CleanupErr = err
+			return
 		}
+		result.CleanupStatus = IfAbsentProbeCleanupSucceeded
 	}()
 
 	if _, err := putter.PutObjectConditional(ctx, key, strings.NewReader(""), 0, provider.PutPrecondition{IfAbsent: true}); err != nil {

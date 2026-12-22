@@ -829,6 +829,11 @@ func (r *Runner) prepareRun(ctx context.Context) (runPlan, error) {
 			return runPlan{}, err
 		}
 	}
+	if w := probeCleanupWarning(r.cfg.Destination.ProviderID, r.cfg.Collision.Mode, capability); w != nil {
+		if err := r.emitWarning(ctx, *w); err != nil {
+			return runPlan{}, err
+		}
+	}
 
 	return runPlan{
 		layout:     layout,
