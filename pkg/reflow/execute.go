@@ -15,6 +15,7 @@ import (
 	"github.com/3leaps/gonimbus/pkg/match"
 	"github.com/3leaps/gonimbus/pkg/opcheckpoint"
 	"github.com/3leaps/gonimbus/pkg/partition"
+	"github.com/3leaps/gonimbus/pkg/preflight"
 	"github.com/3leaps/gonimbus/pkg/producer"
 	"github.com/3leaps/gonimbus/pkg/provider"
 	"github.com/3leaps/gonimbus/pkg/transfer"
@@ -733,6 +734,27 @@ func listedObjectInput(parsed *uri.ObjectURI, obj provider.ObjectSummary) reflow
 // URI and provider) are NOT here: they stay with their source, in that source's
 // established order relative to these gates.
 func (r *Runner) validateRunGates() error {
+	if r.cfg.RequireCreateOnly {
+		if err := RequireCreateOnlyCollisionMode(r.cfg.Collision.Mode); err != nil {
+			return fmt.Errorf("reflow: %w", err)
+		}
+		if r.cfg.Destination.ProviderID == string(provider.ProviderFile) {
+			return &CreateOnlyUnverifiedError{
+				Root:     "destination",
+				Provider: r.cfg.Destination.ProviderID,
+				Code:     ErrCodeCreateOnlyUnverified,
+				Reason:   "create_only_unsupported",
+			}
+		}
+		if r.cfg.Provenance.Enabled() && r.cfg.Provenance.isFileMirror() {
+			return &CreateOnlyUnverifiedError{
+				Root:     "sidecar",
+				Provider: string(provider.ProviderFile),
+				Code:     ErrCodeCreateOnlyUnverified,
+				Reason:   "create_only_unsupported",
+			}
+		}
+	}
 	if !r.cfg.DryRun && !recordStreamCopyCollisionModeSupported(r.cfg.Collision.Mode) {
 		return ErrNotImplemented
 	}
@@ -803,7 +825,101 @@ func (r *Runner) prepareRun(ctx context.Context) (runPlan, error) {
 	}
 
 	var capability IfAbsentCapability
-	if r.cfg.DryRun {
+	if r.cfg.RequireCreateOnly {
+		if isObjectStoreProviderID(layout.ProviderID) && !IsCanonicalObjectStoreKeyPrefix(layout.Prefix) {
+			return runPlan{}, &CreateOnlyUnverifiedError{
+				Root:     "destination",
+				Provider: layout.ProviderID,
+				Code:     ErrCodeCreateOnlyUnverified,
+				Reason:   "create_only_noncanonical_prefix",
+			}
+		}
+		if r.cfg.Provenance.Enabled() && r.cfg.Provenance.Placement.Mode == ProvenancePlacementMirror && r.cfg.Provenance.Placement.SidecarRoot != nil {
+			sidecarRoot := r.cfg.Provenance.Placement.SidecarRoot
+			if isObjectStoreProvenanceProvider(sidecarRoot.Provider) && !IsCanonicalObjectStoreKeyPrefix(sidecarRoot.Prefix) {
+				return runPlan{}, &CreateOnlyUnverifiedError{
+					Root:     "sidecar",
+					Provider: sidecarRoot.Provider,
+					Code:     ErrCodeCreateOnlyUnverified,
+					Reason:   "create_only_noncanonical_prefix",
+				}
+			}
+		}
+		if r.cfg.DryRun {
+			capability = dryRunIfAbsentCapability(r.cfg.Destination.ProviderID, r.cfg.Collision.Mode)
+			capability.FallbackActive = false
+			capability.CreateOnlyRequested = true
+			capability.CreateOnlyVerified = BoolPtr(false)
+		} else {
+			if r.cfg.ReadOnly {
+				return runPlan{}, &CreateOnlyUnverifiedError{
+					Root:     "destination",
+					Provider: layout.ProviderID,
+					Code:     ErrCodeCreateOnlyUnverified,
+					Reason:   ProbeErrorReasonMutationDisabled,
+				}
+			}
+			destProbePrefix := reflowProbePrefix(layout)
+			var (
+				sidecarRoot        *ProvenanceSidecarRoot
+				sidecarDst         provider.Provider
+				sidecarProbePrefix string
+				distinctSidecar    bool
+			)
+			if r.cfg.Provenance.Enabled() && r.cfg.Provenance.Placement.Mode == ProvenancePlacementMirror && r.cfg.Provenance.Placement.SidecarRoot != nil {
+				sidecarRoot = r.cfg.Provenance.Placement.SidecarRoot
+				sidecarDst = r.cfg.Provenance.sidecarProvider(r.cfg.Destination.Provider)
+				sidecarProbePrefix = ProbePrefixForKeyPrefix(sidecarRoot.Prefix)
+				distinctSidecar = r.cfg.Provenance.isFileMirror() || sidecarProbePrefix != destProbePrefix
+			}
+			needSidecarReadOnDst := r.cfg.Provenance.Enabled() && !distinctSidecar
+			if err := RequireCreateOnlyCapability(r.cfg.Destination.Provider, needSidecarReadOnDst); err != nil {
+				return runPlan{}, &CreateOnlyUnverifiedError{
+					Root:     "destination",
+					Provider: layout.ProviderID,
+					Code:     ErrCodeCreateOnlyUnverified,
+					Reason:   "create_only_unsupported",
+					Err:      err,
+				}
+			}
+			destCap, destRawErr := ProbeIfAbsentForRoot(ctx, r.cfg.Destination.Provider, destProbePrefix)
+			if w := probeCleanupWarning(layout.ProviderID, r.cfg.Collision.Mode, destCap); w != nil {
+				if err := r.emitWarning(ctx, *w); err != nil {
+					return runPlan{}, err
+				}
+			}
+			if destCap.ProbeStatus != preflight.IfAbsentProbeHonored {
+				return runPlan{}, BuildCreateOnlyRefusalError("destination", layout.ProviderID, destCap, destRawErr)
+			}
+			// Probe any distinct sidecar root/prefix before workers start (even in
+			// the same bucket, since prefixes can carry different bucket policies).
+			if distinctSidecar {
+				if err := RequireCreateOnlyCapability(sidecarDst, true); err != nil {
+					return runPlan{}, &CreateOnlyUnverifiedError{
+						Root:     "sidecar",
+						Provider: sidecarRoot.Provider,
+						Code:     ErrCodeCreateOnlyUnverified,
+						Reason:   "create_only_unsupported",
+						Err:      err,
+					}
+				}
+				sidecarCap, sidecarRawErr := ProbeIfAbsentForRoot(ctx, sidecarDst, sidecarProbePrefix)
+				if w := probeCleanupWarning(sidecarRoot.Provider, r.cfg.Collision.Mode, sidecarCap); w != nil {
+					w.Details["root"] = "sidecar"
+					if err := r.emitWarning(ctx, *w); err != nil {
+						return runPlan{}, err
+					}
+				}
+				if sidecarCap.ProbeStatus != preflight.IfAbsentProbeHonored {
+					return runPlan{}, BuildCreateOnlyRefusalError("sidecar", sidecarRoot.Provider, sidecarCap, sidecarRawErr)
+				}
+			}
+			destCap.CreateOnlyRequested = true
+			destCap.CreateOnlyVerified = BoolPtr(true)
+			destCap.FallbackActive = false
+			capability = destCap
+		}
+	} else if r.cfg.DryRun {
 		capability = dryRunIfAbsentCapability(r.cfg.Destination.ProviderID, r.cfg.Collision.Mode)
 	} else {
 		capability = liveIfAbsentCapability(ctx, r.cfg.Destination.Provider, layout, r.cfg.Collision.Mode, r.cfg.ReadOnly)
@@ -815,23 +931,27 @@ func (r *Runner) prepareRun(ctx context.Context) (runPlan, error) {
 	// Event order is irrelevant: an EventSink consumer is event-based, and the
 	// parity harness normalizes by sorting.
 	if err := r.emitRun(ctx, RunRecord{
-		DestURI:          layout.BaseURI,
-		DryRun:           r.cfg.DryRun,
-		Parallel:         r.cfg.Concurrency.RequestedCeiling,
-		ExecutionPath:    ExecutionPathEngine,
-		ConcurrencyStats: runConcurrency,
-		Provenance:       r.cfg.Provenance.RunConfig(),
+		DestURI:             layout.BaseURI,
+		DryRun:              r.cfg.DryRun,
+		Parallel:            r.cfg.Concurrency.RequestedCeiling,
+		ExecutionPath:       ExecutionPathEngine,
+		ConcurrencyStats:    runConcurrency,
+		CreateOnlyRequested: capability.CreateOnlyRequested,
+		CreateOnlyVerified:  capability.CreateOnlyVerified,
+		Provenance:          r.cfg.Provenance.RunConfig(),
 	}); err != nil {
 		return runPlan{}, err
 	}
-	if w := fallbackWarning(r.cfg.Destination.ProviderID, r.cfg.Collision.Mode, capability); w != nil {
-		if err := r.emitWarning(ctx, *w); err != nil {
-			return runPlan{}, err
+	if !r.cfg.RequireCreateOnly {
+		if w := fallbackWarning(r.cfg.Destination.ProviderID, r.cfg.Collision.Mode, capability); w != nil {
+			if err := r.emitWarning(ctx, *w); err != nil {
+				return runPlan{}, err
+			}
 		}
-	}
-	if w := probeCleanupWarning(r.cfg.Destination.ProviderID, r.cfg.Collision.Mode, capability); w != nil {
-		if err := r.emitWarning(ctx, *w); err != nil {
-			return runPlan{}, err
+		if w := probeCleanupWarning(r.cfg.Destination.ProviderID, r.cfg.Collision.Mode, capability); w != nil {
+			if err := r.emitWarning(ctx, *w); err != nil {
+				return runPlan{}, err
+			}
 		}
 	}
 
@@ -1076,6 +1196,9 @@ type MissingConditionalCapabilityError struct {
 }
 
 func (e *MissingConditionalCapabilityError) Error() string {
+	if e.Mode == "require-create-only" {
+		return fmt.Sprintf("destination provider %s, required by --require-create-only", e.reason)
+	}
 	return fmt.Sprintf("destination provider %s, required by --on-collision=%s", e.reason, e.Mode)
 }
 
@@ -1106,6 +1229,82 @@ func (e *MissingConditionalCapabilityError) Error() string {
 // discovering completion is unavailable. Both the library
 // (validateCollisionCapability) and the command adapter (ensureCollisionCapability)
 // call this so the two surfaces refuse identically.
+// RequireCreateOnlyCollisionMode enforces the collision modes compatible with
+// --require-create-only / Config.RequireCreateOnly. Only non-replacing modes
+// (skip-if-duplicate and fail) are accepted; overwrite,
+// overwrite-if-source-newer (If-Match replacement), and quarantine
+// (unconditional quarantine writes) are refused up front.
+func RequireCreateOnlyCollisionMode(mode string) error {
+	switch mode {
+	case CollisionSkipIfDuplicate, CollisionFail:
+		return nil
+	case CollisionOverwrite, CollisionOverwriteIfSourceNewer, CollisionQuarantine:
+		return fmt.Errorf("--require-create-only cannot be combined with --on-collision=%s (only skip-if-duplicate and fail are allowed)", mode)
+	default:
+		return fmt.Errorf("--require-create-only requires --on-collision=skip-if-duplicate or --on-collision=fail")
+	}
+}
+
+// RequireCreateOnlyCapability validates, from a destination or sidecar
+// provider's capability declaration and callable interfaces, that it can honor
+// create-only (If-Absent) publication before any live probe or user-key write:
+//   - declared IfAbsent capability backed by a callable ConditionalPutter;
+//   - when the provider supports multipart uploads (implements
+//     MultipartUploader), declared ConditionalMultipartCompletion backed by a
+//     callable ConditionalMultipartCompleter;
+//   - when sidecar conflict comparison is needed, a callable ObjectGetter.
+func RequireCreateOnlyCapability(dst provider.Provider, needSidecarRead bool) error {
+	reporter, ok := dst.(provider.ConditionalCapabilityReporter)
+	if !ok {
+		return &MissingConditionalCapabilityError{
+			Mode:              "require-create-only",
+			MissingCapability: "ConditionalPutter.IfAbsent",
+			reason:            "does not declare conditional-write capabilities (If-Absent)",
+		}
+	}
+	caps := reporter.ConditionalWriteCapabilities()
+	if !caps.IfAbsent {
+		return &MissingConditionalCapabilityError{
+			Mode:              "require-create-only",
+			MissingCapability: "ConditionalPutter.IfAbsent",
+			reason:            "does not declare If-Absent write precondition support",
+		}
+	}
+	if _, ok := dst.(provider.ConditionalPutter); !ok {
+		return &MissingConditionalCapabilityError{
+			Mode:              "require-create-only",
+			MissingCapability: "ConditionalPutter.IfAbsent",
+			reason:            "declares If-Absent support but does not implement ConditionalPutter",
+		}
+	}
+	if _, isMultipart := dst.(provider.MultipartUploader); isMultipart {
+		if !caps.ConditionalMultipartCompletion {
+			return &MissingConditionalCapabilityError{
+				Mode:              "require-create-only",
+				MissingCapability: "ConditionalMultipartCompleter.IfAbsent",
+				reason:            "supports multipart uploads but does not declare conditional multipart completion (If-Absent) for large objects",
+			}
+		}
+		if _, ok := dst.(provider.ConditionalMultipartCompleter); !ok {
+			return &MissingConditionalCapabilityError{
+				Mode:              "require-create-only",
+				MissingCapability: "ConditionalMultipartCompleter.IfAbsent",
+				reason:            "declares conditional multipart completion but does not implement ConditionalMultipartCompleter",
+			}
+		}
+	}
+	if needSidecarRead {
+		if _, ok := dst.(provider.ObjectGetter); !ok {
+			return &MissingConditionalCapabilityError{
+				Mode:              "require-create-only",
+				MissingCapability: "ObjectGetter",
+				reason:            "does not implement ObjectGetter required to compare existing provenance sidecars on conflict",
+			}
+		}
+	}
+	return nil
+}
+
 func RequireSourceNewerCapability(dst provider.Provider) error {
 	reporter, ok := dst.(provider.ConditionalCapabilityReporter)
 	if !ok {
@@ -1543,13 +1742,13 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 	// completing.
 	var provenanceRef *ProvenanceRef
 	if r.cfg.Provenance.Enabled() {
-		ref, sidecarFatal, emitErr := r.writeItemProvenanceSidecar(ctx, copyInput, layout, limiter, destRel, destKey, destURI, status, reason, collision, putResult, bytes)
+		ref, sidecarFailReason, emitErr := r.writeItemProvenanceSidecar(ctx, copyInput, layout, limiter, destRel, destKey, destURI, status, reason, collision, putResult, bytes)
 		if emitErr != nil {
 			return emitErr
 		}
 		provenanceRef = ref
-		if sidecarFatal {
-			return r.finalizeProvenanceFailed(ctx, stats, in.withSourceMeta(sourceETag, sourceSize), destURI, destKey, bytes, collision, provenanceRef)
+		if sidecarFailReason != "" {
+			return r.finalizeProvenanceFailed(ctx, stats, in.withSourceMeta(sourceETag, sourceSize), destURI, destKey, bytes, collision, provenanceRef, sidecarFailReason)
 		}
 	}
 
@@ -1686,6 +1885,15 @@ func (r *Runner) copyWithCollision(ctx context.Context, src provider.Provider, l
 	}
 
 	if capability.FallbackActive {
+		if r.cfg.RequireCreateOnly {
+			release()
+			return 0, provider.PutResult{}, nil, "", "", &CreateOnlyUnverifiedError{
+				Root:     "destination",
+				Provider: layout.ProviderID,
+				Code:     ErrCodeCreateOnlyUnverified,
+				Reason:   "create_only_unverified",
+			}
+		}
 		stats.recordFallbackObject()
 		dstMeta, headErr := limitedHead(ctx, limiter, stages, dst, destKey)
 		switch {

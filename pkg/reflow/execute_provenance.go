@@ -18,8 +18,9 @@ const provenanceMode = "transfer_reflow"
 // delivery errors propagate: a warn/error that cannot be delivered must not
 // let the item reach a success terminal.
 type engineProvenanceEmitter struct {
-	r   *Runner
-	key string
+	r                 *Runner
+	key               string
+	requireCreateOnly bool
 }
 
 func (e engineProvenanceEmitter) EmitProvenanceWarning(ctx context.Context, w Warning) error {
@@ -27,8 +28,15 @@ func (e engineProvenanceEmitter) EmitProvenanceWarning(ctx context.Context, w Wa
 }
 
 func (e engineProvenanceEmitter) EmitProvenanceError(ctx context.Context, key, message string, cause error, details map[string]any) error {
+	code := ErrCodeInternal
+	if e.requireCreateOnly && cause != nil {
+		code = reflowErrCode(cause)
+		if code == ErrCodeInternal && (provider.IsAlreadyExists(cause) || provider.IsPreconditionFailed(cause)) {
+			code = ErrCodeAlreadyExists
+		}
+	}
 	return e.r.emitError(ctx, ErrorEvent{
-		Code:    ErrCodeInternal,
+		Code:    code,
 		Key:     e.key,
 		Message: FormatErrorMessage(message, cause),
 		Details: details,
@@ -67,6 +75,40 @@ func engineProvenancePut(limiter *ConcurrencyLimiter, sidecarDst provider.Provid
 	}
 }
 
+func engineProvenanceConditionalPut(limiter *ConcurrencyLimiter, sidecarDst provider.Provider) ProvenancePutFunc {
+	putter, ok := sidecarDst.(provider.ConditionalPutter)
+	if !ok {
+		return nil
+	}
+	return func(ctx context.Context, key string, body io.Reader, size int64) error {
+		release, err := limiter.Acquire(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
+		_, err = putter.PutObjectConditional(ctx, key, body, size, provider.PutPrecondition{IfAbsent: true})
+		limiter.ObserveProviderResult(err)
+		return err
+	}
+}
+
+func engineProvenanceGet(limiter *ConcurrencyLimiter, sidecarDst provider.Provider) ProvenanceGetFunc {
+	getter, ok := sidecarDst.(provider.ObjectGetter)
+	if !ok {
+		return nil
+	}
+	return func(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+		release, err := limiter.Acquire(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		defer release()
+		rc, size, err := getter.GetObject(ctx, key)
+		limiter.ObserveProviderResult(err)
+		return rc, size, err
+	}
+}
+
 func limitedProvenancePut(ctx context.Context, limiter *ConcurrencyLimiter, putter provider.ObjectPutter, key string, body io.Reader, size int64) error {
 	release, err := limiter.Acquire(ctx)
 	if err != nil {
@@ -85,10 +127,10 @@ func limitedProvenancePut(ctx context.Context, limiter *ConcurrencyLimiter, putt
 // result and copied byte count; a duplicate skip from the observed collision
 // metadata) so the sidecar destination block is byte-identical across paths.
 // Returns (nil, false, nil) for an ineligible terminal.
-func (r *Runner) writeItemProvenanceSidecar(ctx context.Context, in reflowInput, layout DestLayout, limiter *ConcurrencyLimiter, destRel, destKey, destURI, status, reason string, collision *CollisionInfo, putResult provider.PutResult, bytes int64) (*ProvenanceRef, bool, error) {
+func (r *Runner) writeItemProvenanceSidecar(ctx context.Context, in reflowInput, layout DestLayout, limiter *ConcurrencyLimiter, destRel, destKey, destURI, status, reason string, collision *CollisionInfo, putResult provider.PutResult, bytes int64) (*ProvenanceRef, string, error) {
 	action, eligible := provenanceActionForTerminal(status, reason)
 	if !eligible {
-		return nil, false, nil
+		return nil, "", nil
 	}
 	plan := r.cfg.Provenance
 	sidecarKey := plan.sidecarKeyFor(destRel, destKey)
@@ -120,23 +162,42 @@ func (r *Runner) writeItemProvenanceSidecar(ctx context.Context, in reflowInput,
 		}
 	}
 
-	return WriteProvenanceSidecar(ctx, engineProvenancePut(limiter, sidecarDst), plan.RunID, plan.ToolVersion, ProvenanceNow(), provenanceMode, plan.OnWriteError, sidecarKey, sidecarURI, destURI, sidecarInput, engineProvenanceEmitter{r: r, key: in.SourceKey})
+	if r.cfg.RequireCreateOnly {
+		return WriteProvenanceSidecarCreateOnly(ctx, engineProvenanceConditionalPut(limiter, sidecarDst), engineProvenanceGet(limiter, sidecarDst), plan.RunID, plan.ToolVersion, ProvenanceNow(), provenanceMode, plan.OnWriteError, sidecarKey, sidecarURI, destURI, sidecarInput, engineProvenanceEmitter{r: r, key: in.SourceKey, requireCreateOnly: true})
+	}
+	ref, sidecarFatal, emitErr := WriteProvenanceSidecar(ctx, engineProvenancePut(limiter, sidecarDst), plan.RunID, plan.ToolVersion, ProvenanceNow(), provenanceMode, plan.OnWriteError, sidecarKey, sidecarURI, destURI, sidecarInput, engineProvenanceEmitter{r: r, key: in.SourceKey, requireCreateOnly: false})
+	if sidecarFatal {
+		return ref, ProvenanceWriteFailedReason, emitErr
+	}
+	return ref, "", emitErr
 }
 
-// finalizeProvenanceFailed reports the terminal for a fail-policy sidecar write
-// failure: the main object may have landed, but the item is failed with
-// provenance.write_failed and is never acknowledged complete. The
+// finalizeProvenanceFailed reports the terminal for a fatal sidecar write or
+// create-only conflict/comparison failure: the main object may have landed, but
+// the item is failed with failReason and is never acknowledged complete. The
 // checkpoint write is best-effort here (the item is already failed), matching the
 // command pool and recordObjectError.
-func (r *Runner) finalizeProvenanceFailed(ctx context.Context, stats *runStats, in reflowInput, destURI, destKey string, bytes int64, collision *CollisionInfo, ref *ProvenanceRef) error {
+func (r *Runner) finalizeProvenanceFailed(ctx context.Context, stats *runStats, in reflowInput, destURI, destKey string, bytes int64, collision *CollisionInfo, ref *ProvenanceRef, failReason string) error {
+	if failReason == "" {
+		failReason = ProvenanceWriteFailedReason
+	}
+	errCode := ErrCodeInternal
+	errMsg := "provenance sidecar write failed"
+	switch failReason {
+	case ProvenanceSidecarConflictReason:
+		errCode = ErrCodeAlreadyExists
+		errMsg = "provenance sidecar conflict"
+	case ProvenanceSidecarCompareFailedReason:
+		errMsg = "provenance sidecar comparison failed"
+	}
 	stats.recordError()
-	if err := r.checkpointItem(ctx, in, destURI, destKey, "failed", "provenance.write_failed", bytes, ErrCodeInternal, "provenance sidecar write failed"); err != nil {
+	if err := r.checkpointItem(ctx, in, destURI, destKey, "failed", failReason, bytes, errCode, errMsg); err != nil {
 		if werr := r.emitCheckpointWriteWarning(ctx, warningCodeCheckpointWrite, destKey, destURI, err); werr != nil {
 			return werr
 		}
 	}
 	rec := in.record(destURI, destKey, "failed")
-	rec.Reason = "provenance.write_failed"
+	rec.Reason = failReason
 	rec.Bytes = bytes
 	rec.Provenance = ref
 	rec = recordWithCollision(rec, collision)

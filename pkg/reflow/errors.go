@@ -9,14 +9,16 @@ import (
 )
 
 const (
-	ErrCodeAccessDenied        = "ACCESS_DENIED"
-	ErrCodeNotFound            = "NOT_FOUND"
-	ErrCodeTimeout             = "TIMEOUT"
-	ErrCodeThrottled           = "THROTTLED"
-	ErrCodeProviderUnavailable = "PROVIDER_UNAVAILABLE"
-	ErrCodeTransient           = "TRANSIENT"
-	ErrCodeAlreadyExists       = "ALREADY_EXISTS"
-	ErrCodeInternal            = "INTERNAL"
+	ErrCodeAccessDenied               = "ACCESS_DENIED"
+	ErrCodeNotFound                   = "NOT_FOUND"
+	ErrCodeTimeout                    = "TIMEOUT"
+	ErrCodeThrottled                  = "THROTTLED"
+	ErrCodeProviderUnavailable        = "PROVIDER_UNAVAILABLE"
+	ErrCodeTransient                  = "TRANSIENT"
+	ErrCodeAlreadyExists              = "ALREADY_EXISTS"
+	ErrCodeConditionalRequestConflict = "CONDITIONAL_REQUEST_CONFLICT"
+	ErrCodeCreateOnlyUnverified       = "CREATE_ONLY_UNVERIFIED"
+	ErrCodeInternal                   = "INTERNAL"
 
 	// Credential failure codes. They share the error class
 	// credentials_refresh_failed and are distinct and stable.
@@ -28,6 +30,38 @@ const (
 // ErrSourceTokenMissing reports that source-read binding was required but the
 // input record supplied no expected source token (source_etag or source_version_id).
 var ErrSourceTokenMissing = errors.New("source revision token is required")
+
+// CreateOnlyUnverifiedError reports a pre-write refusal when
+// --require-create-only / Config.RequireCreateOnly cannot verify If-Absent
+// create-only capability for the destination or a distinct sidecar root.
+type CreateOnlyUnverifiedError struct {
+	Root     string // "destination" or "sidecar"
+	Provider string
+	Code     string // closed code (preserves typed credential/auth/transport causes when present)
+	Reason   string // closed reason
+	Err      error
+}
+
+func (e *CreateOnlyUnverifiedError) Error() string {
+	if e == nil {
+		return "create-only publication capability could not be verified"
+	}
+	root := e.Root
+	if root == "" {
+		root = "destination"
+	}
+	if e.Reason != "" {
+		return "create-only publication refused (" + root + "): " + e.Reason
+	}
+	return "create-only publication refused (" + root + ")"
+}
+
+func (e *CreateOnlyUnverifiedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 // ReplayUnverifiableError reports a run-level preflight refusal when required
 // source-read binding cannot be enforced by the source provider.
@@ -95,13 +129,21 @@ func ErrorReasonForCode(code string) string {
 func reflowErrCode(err error) string {
 	var budgetErr *MetadataBudgetError
 	var collisionErr *collisionResolveError
+	var createOnlyErr *CreateOnlyUnverifiedError
 	switch {
+	case errors.As(err, &createOnlyErr):
+		if createOnlyErr.Code != "" {
+			return createOnlyErr.Code
+		}
+		return ErrCodeCreateOnlyUnverified
 	case errors.As(err, &collisionErr):
 		return collisionErr.code
 	case errors.As(err, &budgetErr):
 		return ErrCodeInvalidInput
 	case errors.Is(err, ErrSourceTokenMissing), provider.IsSourceChanged(err), provider.IsReplayUnverifiable(err):
 		return ErrCodeInvalidInput
+	case provider.IsConditionalRequestConflict(err):
+		return ErrCodeConditionalRequestConflict
 	case provider.IsNotFound(err):
 		return ErrCodeNotFound
 	case provider.IsAccessDenied(err), provider.IsInvalidCredentials(err):
@@ -128,6 +170,10 @@ func reflowErrCode(err error) string {
 }
 
 func reflowReasonForErr(err error, code string) string {
+	var createOnlyErr *CreateOnlyUnverifiedError
+	if errors.As(err, &createOnlyErr) && createOnlyErr.Reason != "" {
+		return createOnlyErr.Reason
+	}
 	switch {
 	case errors.Is(err, ErrSourceTokenMissing):
 		return "source_token_missing"
@@ -135,6 +181,8 @@ func reflowReasonForErr(err error, code string) string {
 		return "source_changed"
 	case provider.IsReplayUnverifiable(err):
 		return "replay_unverifiable"
+	case provider.IsConditionalRequestConflict(err):
+		return "conditional_request_conflict"
 	case code == ErrCodeAccessDenied && provider.IsInvalidCredentials(err) && !provider.IsAccessDenied(err):
 		return "invalid_credentials"
 	case code == ErrCodeTimeout && errors.Is(err, context.Canceled):
@@ -160,6 +208,10 @@ func reflowReasonForErrCode(code string) string {
 		return "transient.network"
 	case ErrCodeAlreadyExists:
 		return "already_exists"
+	case ErrCodeConditionalRequestConflict:
+		return "conditional_request_conflict"
+	case ErrCodeCreateOnlyUnverified:
+		return "create_only_unverified"
 	case ErrCodeInvalidInput:
 		return "invalid_input"
 	case ErrCodeCredentialsExpired:

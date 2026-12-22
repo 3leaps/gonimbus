@@ -31,6 +31,8 @@ type reflowStateStore interface {
 	SetSourceMetadata(ctx context.Context, provider, bucket, root, sourceURI string) error
 	SetOperationCheckpointIdentity(ctx context.Context, operation, fingerprint string) error
 	OperationCheckpointFingerprint(ctx context.Context, operation string) (string, error)
+	SetRequireCreateOnly(ctx context.Context, required bool) error
+	RequireCreateOnly(ctx context.Context) (bool, error)
 	ItemDone(ctx context.Context, sourceURI, destURI string) (bool, string, error)
 	UnitDone(ctx context.Context, unitKey string) (bool, string, error)
 	UpsertItem(ctx context.Context, p reflowstate.UpsertItemParams) error
@@ -169,6 +171,7 @@ type transferReflowCheckpointConfig struct {
 	MemoryBudgetBytes         int64    `json:"memory_budget_bytes,omitempty"`
 	DryRun                    bool     `json:"dry_run"`
 	RequireSourceMatch        bool     `json:"require_source_match,omitempty"`
+	RequireCreateOnly         bool     `json:"require_create_only,omitempty"`
 	CheckpointPath            string   `json:"checkpoint_path"`
 	Overwrite                 bool     `json:"overwrite"`
 	OnCollision               string   `json:"on_collision"`
@@ -225,6 +228,7 @@ func transferReflowCheckpointConfigFromEffective(
 		MemoryBudgetBytes:         memoryBudgetBytes,
 		DryRun:                    reflowDryRun,
 		RequireSourceMatch:        reflowRequireSourceMatch,
+		RequireCreateOnly:         reflowRequireCreateOnly,
 		CheckpointPath:            checkpointPath,
 		Overwrite:                 reflowOverwrite,
 		OnCollision:               collCfg.Mode,
@@ -460,6 +464,7 @@ func applyTransferReflowCheckpointConfig(cmd *cobra.Command, cfg transferReflowC
 	}{
 		{"dry-run", false},
 		{"require-source-match", cfg.RequireSourceMatch},
+		{"require-create-only", cfg.RequireCreateOnly},
 		{"no-adaptive", cfg.NoAdaptive},
 		{"resume", true},
 		{"overwrite", cfg.Overwrite},

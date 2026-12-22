@@ -336,6 +336,22 @@ func (st *reflowTerminalState) recordEngineFailure(runErr error, summary reflowp
 	if runErr == nil {
 		return
 	}
+	var createOnlyErr *reflowpkg.CreateOnlyUnverifiedError
+	if errors.As(runErr, &createOnlyErr) {
+		st.markProviderSetupFailed()
+		code := reflowErrCode(createOnlyErr)
+		reason := reflowReasonForErr(createOnlyErr, code)
+		class := reflowClassForCode(code)
+		cause := &opcheckpoint.ErrorCause{
+			Code:        code,
+			Reason:      reason,
+			Message:     "create-only publication capability could not be verified",
+			Resumable:   false,
+			Disposition: reflowOperationCauseDispositionNoCheckpt,
+		}
+		st.setPending(&reflowPendingRecord{class: class, cause: cause, at: time.Now().UTC()})
+		return
+	}
 	var objectErr *reflowpkg.ObjectErrorsError
 	var invalidErr *reflowpkg.InvalidInputsError
 	if errors.As(runErr, &objectErr) || errors.As(runErr, &invalidErr) {

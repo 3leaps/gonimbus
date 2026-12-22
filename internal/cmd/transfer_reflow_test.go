@@ -3774,6 +3774,7 @@ func newTransferReflowTestCommand() *cobra.Command {
 	cmd.Flags().StringVar(&reflowMemoryBudget, "memory-budget", "", "")
 	cmd.Flags().BoolVar(&reflowDryRun, "dry-run", false, "")
 	cmd.Flags().BoolVar(&reflowRequireSourceMatch, "require-source-match", false, "")
+	cmd.Flags().BoolVar(&reflowRequireCreateOnly, "require-create-only", false, "")
 	cmd.Flags().BoolVar(&reflowResume, "resume", false, "")
 	cmd.Flags().StringVar(&reflowResumeRun, "resume-run", "", "")
 	cmd.Flags().StringVar(&reflowRunID, "run-id", "", "")
@@ -3823,6 +3824,7 @@ func withTransferReflowTestState(t *testing.T) {
 	oldMemoryBudget := reflowMemoryBudget
 	oldDryRun := reflowDryRun
 	oldRequireSourceMatch := reflowRequireSourceMatch
+	oldRequireCreateOnly := reflowRequireCreateOnly
 	oldResume := reflowResume
 	oldResumeRun := reflowResumeRun
 	oldRunID := reflowRunID
@@ -3875,6 +3877,7 @@ func withTransferReflowTestState(t *testing.T) {
 	reflowMemoryBudget = ""
 	reflowDryRun = false
 	reflowRequireSourceMatch = false
+	reflowRequireCreateOnly = false
 	reflowResume = false
 	reflowResumeRun = ""
 	reflowRunID = ""
@@ -3919,6 +3922,7 @@ func withTransferReflowTestState(t *testing.T) {
 		reflowMemoryBudget = oldMemoryBudget
 		reflowDryRun = oldDryRun
 		reflowRequireSourceMatch = oldRequireSourceMatch
+		reflowRequireCreateOnly = oldRequireCreateOnly
 		reflowResume = oldResume
 		reflowResumeRun = oldResumeRun
 		reflowRunID = oldRunID
@@ -4880,21 +4884,25 @@ func readSidecar(t *testing.T, p *reflowMemoryProvider, key string) map[string]a
 }
 
 type reflowMemoryProvider struct {
-	mu                  sync.Mutex
-	objects             map[string][]byte
-	meta                map[string]provider.ObjectMeta
-	headCalls           []string
-	putCalls            []string
-	deleteCalls         []string
-	conditionalPutCalls []string
-	conditionalPreconds []provider.PutPrecondition
-	ifAbsentErr         error
-	probePutErr         error
-	ignoreIfAbsent      bool
-	mutateBeforeIfMatch bool
-	failSidecars        bool
-	failDelete          bool
-	deleteErr           error
+	mu                   sync.Mutex
+	objects              map[string][]byte
+	meta                 map[string]provider.ObjectMeta
+	headCalls            []string
+	putCalls             []string
+	deleteCalls          []string
+	conditionalPutCalls  []string
+	conditionalPreconds  []provider.PutPrecondition
+	ifAbsentErr          error
+	probePutErr          error
+	ignoreIfAbsent       bool
+	ignoreIfAbsentPrefix string
+	ignoreIfAbsentFn     func(key string) bool
+	getErrByKey          map[string]error
+	lostReplyOnKey       map[string]bool
+	mutateBeforeIfMatch  bool
+	failSidecars         bool
+	failDelete           bool
+	deleteErr            error
 	// throttleHeadsRemaining, when > 0, makes the next N Head calls return
 	// provider.ErrThrottled (decrementing each time) before serving normally.
 	// Used to drive adaptive-concurrency backoff deterministically without a real
@@ -5153,6 +5161,9 @@ func (p *reflowMemoryProvider) Head(_ context.Context, key string) (*provider.Ob
 func (p *reflowMemoryProvider) GetObject(_ context.Context, key string) (io.ReadCloser, int64, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if err, ok := p.getErrByKey[key]; ok {
+		return nil, 0, err
+	}
 	if p.throttleGetsRemaining > 0 {
 		p.throttleGetsRemaining--
 		return nil, 0, &provider.ProviderError{Op: "GetObject", Provider: provider.ProviderFile, Key: key, Err: provider.ErrThrottled}
@@ -5250,8 +5261,16 @@ func (p *reflowMemoryProvider) PutObjectConditional(_ context.Context, key strin
 	if p.probePutErr != nil && strings.Contains(key, ".gonimbus-preflight/") {
 		return provider.PutResult{}, &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Key: key, Err: p.probePutErr}
 	}
+	if p.lostReplyOnKey[key] {
+		delete(p.lostReplyOnKey, key)
+		etag := "dest-" + key
+		p.objects[key] = data
+		p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), ETag: etag}}
+		return provider.PutResult{}, &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderS3, Key: key, Err: provider.ErrConditionalRequestConflict}
+	}
 	if precond.IfAbsent {
-		if _, ok := p.objects[key]; ok && !p.ignoreIfAbsent {
+		ignore := p.ignoreIfAbsent || (p.ignoreIfAbsentPrefix != "" && strings.HasPrefix(key, p.ignoreIfAbsentPrefix)) || (p.ignoreIfAbsentFn != nil && p.ignoreIfAbsentFn(key))
+		if _, ok := p.objects[key]; ok && !ignore {
 			err := p.ifAbsentErr
 			if err == nil {
 				err = provider.ErrAlreadyExists

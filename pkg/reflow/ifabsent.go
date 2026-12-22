@@ -36,16 +36,18 @@ const ProbeErrorReasonMutationDisabled = "mutation_disabled"
 // conditional-create (If-None-Match: *) support for the run, and whether the
 // head-compare fallback is active. Experimental.
 type IfAbsentCapability struct {
-	ProbeStatus        preflight.IfAbsentProbeStatus
-	Honored            *bool
-	FallbackActive     bool
-	ProbeError         string
-	ProbeErrorCode     string
-	ProbeErrorReason   string
-	CleanupStatus      preflight.IfAbsentProbeCleanupStatus
-	CleanupKey         string
-	CleanupErrorCode   string
-	CleanupErrorReason string
+	ProbeStatus         preflight.IfAbsentProbeStatus
+	Honored             *bool
+	FallbackActive      bool
+	ProbeError          string
+	ProbeErrorCode      string
+	ProbeErrorReason    string
+	CleanupStatus       preflight.IfAbsentProbeCleanupStatus
+	CleanupKey          string
+	CleanupErrorCode    string
+	CleanupErrorReason  string
+	CreateOnlyRequested bool
+	CreateOnlyVerified  *bool
 }
 
 func isObjectStoreProviderID(providerID string) bool {
@@ -181,7 +183,98 @@ func probeCleanupWarning(providerID, mode string, capability IfAbsentCapability)
 	}
 	return &Warning{
 		Code:    IfAbsentProbeCleanupFailedWarningCode,
-		Message: "IfAbsent probe cleanup failed; zero-byte probe object remains under .gonimbus-preflight/",
+		Message: "IfAbsent probe cleanup failed; zero-byte probe object may remain under .gonimbus-preflight/",
 		Details: details,
 	}
 }
+
+// CanonicalObjectStoreKeyPrefix normalizes an object-store key prefix into the
+// canonical form shared by create-only prefix validation, preflight probing,
+// distinct-root comparison, and key publication: consecutive slashes are
+// collapsed, leading slashes are removed, and a single trailing slash is
+// ensured when non-empty. Empty or slash-only prefixes normalize to "".
+func CanonicalObjectStoreKeyPrefix(prefix string) string {
+	for strings.Contains(prefix, "//") {
+		prefix = strings.ReplaceAll(prefix, "//", "/")
+	}
+	prefix = strings.Trim(prefix, "/")
+	if prefix == "" {
+		return ""
+	}
+	return prefix + "/"
+}
+
+// IsCanonicalObjectStoreKeyPrefix reports whether prefix is already in canonical
+// object-store key-prefix form ("" or a slash-delimited prefix with no leading
+// slash, no consecutive slashes, and a single trailing slash).
+func IsCanonicalObjectStoreKeyPrefix(prefix string) bool {
+	return prefix == CanonicalObjectStoreKeyPrefix(prefix)
+}
+
+// ProbePrefixForKeyPrefix returns the reserved If-Absent preflight probe prefix
+// for an arbitrary destination or sidecar key prefix. When prefix is empty, the
+// probe writes under ".gonimbus-preflight/" at the root.
+func ProbePrefixForKeyPrefix(prefix string) string {
+	return CanonicalObjectStoreKeyPrefix(prefix) + ".gonimbus-preflight/"
+}
+
+// ProbeIfAbsentForRoot runs the live If-Absent semantics probe against prov
+// under probePrefix and converts the outcome into an IfAbsentCapability plus
+// the raw probe error (if any). Unlike liveIfAbsentCapability, this runs on any
+// provider kind (including file://) when create-only verification is requested.
+func ProbeIfAbsentForRoot(ctx context.Context, prov provider.Provider, probePrefix string) (IfAbsentCapability, error) {
+	result := preflight.ProbeIfAbsentSemantics(ctx, prov, preflight.Spec{
+		Mode:        preflight.ModeWriteProbe,
+		ProbePrefix: probePrefix,
+	})
+	capability := IfAbsentCapability{
+		ProbeStatus:   result.Status,
+		Honored:       result.Honored(),
+		CleanupStatus: result.CleanupStatus,
+	}
+	if result.Err != nil {
+		capability.ProbeError = SanitizeOperationCauseMessage(result.Err)
+		capability.ProbeErrorCode, capability.ProbeErrorReason = ClassifyError(result.Err)
+	}
+	if result.CleanupStatus == preflight.IfAbsentProbeCleanupFailed {
+		capability.CleanupKey = result.CleanupKey
+		if result.CleanupErr != nil {
+			capability.CleanupErrorCode, capability.CleanupErrorReason = ClassifyError(result.CleanupErr)
+		}
+	}
+	capability.FallbackActive = result.Status != preflight.IfAbsentProbeHonored
+	return capability, result.Err
+}
+
+// BuildCreateOnlyRefusalError converts an unverified probe result for root
+// ("destination" or "sidecar") into a typed CreateOnlyUnverifiedError,
+// preserving closed credential/auth/transport causes when present.
+func BuildCreateOnlyRefusalError(root, providerID string, capability IfAbsentCapability, rawErr error) *CreateOnlyUnverifiedError {
+	if capability.ProbeErrorCode != "" && capability.ProbeErrorCode != ErrCodeInternal {
+		return &CreateOnlyUnverifiedError{
+			Root:     root,
+			Provider: providerID,
+			Code:     capability.ProbeErrorCode,
+			Reason:   capability.ProbeErrorReason,
+			Err:      rawErr,
+		}
+	}
+	if capability.ProbeStatus == preflight.IfAbsentProbeNotHonored {
+		return &CreateOnlyUnverifiedError{
+			Root:     root,
+			Provider: providerID,
+			Code:     ErrCodeCreateOnlyUnverified,
+			Reason:   "create_only_not_honored",
+		}
+	}
+	return &CreateOnlyUnverifiedError{
+		Root:     root,
+		Provider: providerID,
+		Code:     ErrCodeCreateOnlyUnverified,
+		Reason:   "create_only_unverified",
+		Err:      rawErr,
+	}
+}
+
+// BoolPtr allocates a bool pointer for optional JSON summary/run evidence fields.
+func BoolPtr(v bool) *bool { return &v }

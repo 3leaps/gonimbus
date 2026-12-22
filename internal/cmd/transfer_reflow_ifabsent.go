@@ -12,16 +12,35 @@ import (
 )
 
 type reflowIfAbsentCapability struct {
-	ProbeStatus        preflight.IfAbsentProbeStatus
-	Honored            *bool
-	FallbackActive     bool
-	ProbeError         string
-	ProbeErrorCode     string
-	ProbeErrorReason   string
-	CleanupStatus      preflight.IfAbsentProbeCleanupStatus
-	CleanupKey         string
-	CleanupErrorCode   string
-	CleanupErrorReason string
+	ProbeStatus         preflight.IfAbsentProbeStatus
+	Honored             *bool
+	FallbackActive      bool
+	ProbeError          string
+	ProbeErrorCode      string
+	ProbeErrorReason    string
+	CleanupStatus       preflight.IfAbsentProbeCleanupStatus
+	CleanupKey          string
+	CleanupErrorCode    string
+	CleanupErrorReason  string
+	CreateOnlyRequested bool
+	CreateOnlyVerified  *bool
+}
+
+func reflowIfAbsentCapabilityFromEngine(cap reflowpkg.IfAbsentCapability) reflowIfAbsentCapability {
+	return reflowIfAbsentCapability{
+		ProbeStatus:         cap.ProbeStatus,
+		Honored:             cap.Honored,
+		FallbackActive:      cap.FallbackActive,
+		ProbeError:          cap.ProbeError,
+		ProbeErrorCode:      cap.ProbeErrorCode,
+		ProbeErrorReason:    cap.ProbeErrorReason,
+		CleanupStatus:       cap.CleanupStatus,
+		CleanupKey:          cap.CleanupKey,
+		CleanupErrorCode:    cap.CleanupErrorCode,
+		CleanupErrorReason:  cap.CleanupErrorReason,
+		CreateOnlyRequested: cap.CreateOnlyRequested,
+		CreateOnlyVerified:  cap.CreateOnlyVerified,
+	}
 }
 
 func runObjectStoreReflowDryRunPreflight(ctx context.Context, w output.Writer, dst provider.Provider, dest *reflowDestSpec) error {
@@ -149,6 +168,10 @@ func emitIfAbsentFallbackWarning(ctx context.Context, w *output.JSONLWriter, col
 }
 
 func emitIfAbsentProbeCleanupWarning(ctx context.Context, w *output.JSONLWriter, collCfg collisionConfig, dest *reflowDestSpec, capability reflowIfAbsentCapability) error {
+	return emitIfAbsentProbeCleanupWarningForRoot(ctx, w, collCfg, dest, capability, "")
+}
+
+func emitIfAbsentProbeCleanupWarningForRoot(ctx context.Context, w *output.JSONLWriter, collCfg collisionConfig, dest *reflowDestSpec, capability reflowIfAbsentCapability, root string) error {
 	if capability.CleanupStatus != preflight.IfAbsentProbeCleanupFailed {
 		return nil
 	}
@@ -158,6 +181,9 @@ func emitIfAbsentProbeCleanupWarning(ctx context.Context, w *output.JSONLWriter,
 		"dest_ifabsent_honored":      capability.Honored,
 		"probe_cleanup_status":       string(capability.CleanupStatus),
 		"probe_cleanup_key":          capability.CleanupKey,
+	}
+	if root != "" {
+		details["root"] = root
 	}
 	if dest != nil && dest.Provider != "" {
 		details["provider"] = dest.Provider
@@ -170,7 +196,7 @@ func emitIfAbsentProbeCleanupWarning(ctx context.Context, w *output.JSONLWriter,
 	}
 	return w.WriteAny(ctx, reflowpkg.WarningRecordType, reflowpkg.Warning{
 		Code:    reflowpkg.IfAbsentProbeCleanupFailedWarningCode,
-		Message: "IfAbsent probe cleanup failed; zero-byte probe object remains under .gonimbus-preflight/",
+		Message: "IfAbsent probe cleanup failed; zero-byte probe object may remain under .gonimbus-preflight/",
 		Details: details,
 	})
 }
