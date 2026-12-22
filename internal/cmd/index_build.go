@@ -150,6 +150,7 @@ var (
 	indexBuildFormat             string
 	indexBuildExperimentalEngine bool
 	indexBuildJSON               bool
+	indexBuildNoDiagnostics      bool
 	indexBuildSpillWorkspaceMax  string
 	indexBuildSpillRecordMax     string
 	indexBuildSpillRoot          string
@@ -175,6 +176,7 @@ func init() {
 	indexBuildCmd.Flags().BoolVar(&indexBuildDedupe, "dedupe", false, "Refuse to start if an identical job is already running")
 	indexBuildCmd.Flags().BoolVar(&indexBuildSummary, "summary", false, "Print top-level object distribution after a completed build")
 	indexBuildCmd.Flags().BoolVar(&indexBuildJSON, "json", false, "Emit machine-stable build_result.v1 receipt on stdout after successful commit")
+	indexBuildCmd.Flags().BoolVar(&indexBuildNoDiagnostics, "no-diagnostics", false, "Omit the diagnostics object from the --json build receipt")
 	indexBuildCmd.Flags().StringVar(&indexBuildManagedJobID, "_managed-job-id", "", "(internal) Managed job id")
 	_ = indexBuildCmd.Flags().MarkHidden("_managed-job-id")
 	indexBuildCmd.Flags().StringVar(&indexBuildName, "name", "", "Optional job name (recorded in job registry)")
@@ -218,6 +220,10 @@ func validateIndexBuildResumeInvocation(cmd *cobra.Command) error {
 }
 
 func runIndexBuild(cmd *cobra.Command, args []string) (runErr error) {
+	var timeline *indexBuildTimeline
+	if !indexBuildNoDiagnostics {
+		timeline = newIndexBuildTimeline(indexBuildMonotonicNow)
+	}
 	ctx := cmd.Context()
 	if ctx == nil {
 		ctx = context.Background()
@@ -539,7 +545,7 @@ func runIndexBuild(cmd *cobra.Command, args []string) (runErr error) {
 			}
 		}
 		cmd.SilenceUsage = true
-		summary, identityDir, err := runIndexBuildDurable(ctx, m, identityResult, buildFilters, resolvedDB, maintenance.Authority())
+		summary, identityDir, err := runIndexBuildDurable(ctx, m, identityResult, buildFilters, resolvedDB, maintenance.Authority(), timeline)
 		if err != nil {
 			if store != nil && job != nil {
 				job.State = jobregistry.JobStateFailed
@@ -569,6 +575,7 @@ func runIndexBuild(cmd *cobra.Command, args []string) (runErr error) {
 		_, _ = fmt.Fprintf(os.Stderr, "  index_set_id: %s\n", summary.IndexSetID)
 		_, _ = fmt.Fprintf(os.Stderr, "  objects_observed: %d\n", summary.ObjectsObserved)
 		_, _ = fmt.Fprintf(os.Stderr, "  segments: %d\n", len(summary.Manifest.Segments))
+		receipt.Diagnostics = timeline.finalize("durable")
 		if indexBuildJSON {
 			if err := emitIndexBuildResultJSON(cmd.OutOrStdout(), receipt); err != nil {
 				return err
@@ -740,7 +747,7 @@ func runIndexBuild(cmd *cobra.Command, args []string) (runErr error) {
 	var bothSummary indexbuild.Summary
 	var bothSummaryOK bool
 	if selectedIndexBuildFormat() == "both" {
-		bothResult, err := runIndexBuildBothFormats(ctx, m, db, indexSet, run, identityResult, buildFilters, maintenance.Authority(), verificationTarget)
+		bothResult, err := runIndexBuildBothFormats(ctx, m, db, indexSet, run, identityResult, buildFilters, maintenance.Authority(), verificationTarget, timeline)
 		result = bothResult.Result
 		crawlErr = err
 		if err == nil {
@@ -755,7 +762,7 @@ func runIndexBuild(cmd *cobra.Command, args []string) (runErr error) {
 			}
 		}
 	} else {
-		result, crawlErr = runCrawlForIndex(ctx, crawlManifest, db, indexSet.IndexSetID, run, runtimeFilter, nil, sincePlan.Enabled)
+		result, crawlErr = runCrawlForIndexWithTimeline(ctx, crawlManifest, db, indexSet.IndexSetID, run, runtimeFilter, nil, sincePlan.Enabled, timeline)
 	}
 	if crawlErr != nil {
 		classification := classifyIndexBuildRunError(crawlErr, m)
@@ -955,6 +962,7 @@ func runIndexBuild(cmd *cobra.Command, args []string) (runErr error) {
 	// Fatal failure returns nonzero and emits no receipt.
 	if indexBuildJSON {
 		if receiptOK {
+			terminalReceipt.Diagnostics = timeline.finalize(selectedIndexBuildFormat())
 			if err := emitIndexBuildResultJSON(cmd.OutOrStdout(), terminalReceipt); err != nil {
 				return err
 			}
@@ -2170,6 +2178,20 @@ func runCrawlForIndex(
 	crawlPrefixesOverride []string,
 	deltaReport bool,
 ) (*indexBuildResult, error) {
+	return runCrawlForIndexWithTimeline(ctx, m, db, indexSetID, run, filter, crawlPrefixesOverride, deltaReport, nil)
+}
+
+func runCrawlForIndexWithTimeline(
+	ctx context.Context,
+	m *manifest.IndexManifest,
+	db *sql.DB,
+	indexSetID string,
+	run *indexstore.IndexRun,
+	filter *match.CompositeFilter,
+	crawlPrefixesOverride []string,
+	deltaReport bool,
+	timeline *indexBuildTimeline,
+) (*indexBuildResult, error) {
 	// Create provider through the shared build-source seam so every index
 	// build format constructs its source identically.
 	sourceOpts, err := indexBuildSourceOptions(m)
@@ -2195,14 +2217,20 @@ func runCrawlForIndex(
 
 	var scopePlan *scope.Plan
 	if len(crawlPrefixesOverride) == 0 && m.Build != nil && m.Build.Scope != nil {
+		needsPrefixLister := scope.RequiresPrefixLister(m.Build.Scope)
 		var lister provider.PrefixLister
-		if scope.RequiresPrefixLister(m.Build.Scope) {
+		if needsPrefixLister {
 			lister, err = providerdispatch.RequireCapability[provider.PrefixLister](prov, operationIndexBuild, m.Connection.Provider, "PrefixLister")
 			if err != nil {
 				return nil, err
 			}
 		}
+		discStats := timeline.beginDiscovery(needsPrefixLister)
+		if lister != nil && discStats != nil {
+			lister = &observingPrefixLister{inner: lister, stats: discStats}
+		}
 		plan, err := scope.Compile(ctx, m.Build.Scope, basePrefix, lister)
+		timeline.endDiscovery()
 		if err != nil {
 			return nil, fmt.Errorf("build.scope: %w", err)
 		}
@@ -2266,6 +2294,12 @@ func runCrawlForIndex(
 	// Run crawler with streaming writer
 	jobID := uuid.New().String()
 	c := crawler.New(prov, matcher, writer, jobID, crawlCfg)
+	var listStats *crawler.ListStatsCollector
+	if timeline != nil {
+		budget := crawler.NewRequestBudget(crawlCfg.Concurrency, crawlCfg.RateLimit)
+		listStats = crawler.NewListStatsCollector(budget.Concurrency(), timeline.clock)
+		c = c.WithRequestBudget(budget).WithListStats(listStats)
+	}
 	if filter != nil {
 		c = c.WithFilter(filter)
 	}
@@ -2287,11 +2321,13 @@ func runCrawlForIndex(
 	}
 	writer.setDeltaPrefixes(crawlPrefixes)
 	warnSQLiteScopeLossIfReduced(ctx, db, indexSetID, basePrefix, crawlPrefixes)
+	timeline.beginSQLiteCrawl()
 	_, crawlErr := c.Run(ctx)
 
 	// Always close writer to flush remaining batches, even on error.
 	// This persists what we've seen so far.
 	closeErr := writer.Close()
+	timeline.endSQLiteCrawl(listStats.Snapshot())
 
 	// Get result from writer state
 	result := writer.Result()

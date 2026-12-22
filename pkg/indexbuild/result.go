@@ -19,6 +19,9 @@ type Summary struct {
 	// during the durable merge (0 when nothing spilled or on the SQLite path).
 	// Observational capacity evidence for sizing successive builds.
 	PeakWorkspaceBytes int64
+	// Diagnostics carries optional metadata-only monotonic phase timings and
+	// logical provider listing statistics for this build or publish retry.
+	Diagnostics *BuildDiagnostics
 }
 
 type ManifestSummary struct {

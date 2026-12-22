@@ -40,7 +40,7 @@ type indexBuildBothFormatsResult struct {
 	Report  *indexcompare.Report
 }
 
-func runIndexBuildBothFormats(ctx context.Context, m *manifest.IndexManifest, db *sql.DB, indexSet *indexstore.IndexSet, run *indexstore.IndexRun, identityResult *indexstore.IndexSetIdentityResult, buildFilters *indexBuildFilters, authority *indexcoord.Lease, verification *indexreader.SQLiteVerificationTarget) (indexBuildBothFormatsResult, error) {
+func runIndexBuildBothFormats(ctx context.Context, m *manifest.IndexManifest, db *sql.DB, indexSet *indexstore.IndexSet, run *indexstore.IndexRun, identityResult *indexstore.IndexSetIdentityResult, buildFilters *indexBuildFilters, authority *indexcoord.Lease, verification *indexreader.SQLiteVerificationTarget, timeline *indexBuildTimeline) (indexBuildBothFormatsResult, error) {
 	out := indexBuildBothFormatsResult{Result: &indexBuildResult{FinalStatus: indexstore.RunStatusSuccess}}
 	if m == nil {
 		return out, fmt.Errorf("index manifest is required")
@@ -78,7 +78,7 @@ func runIndexBuildBothFormats(ctx context.Context, m *manifest.IndexManifest, db
 	}
 	defer func() { _ = prov.Close() }()
 
-	crawlPrefixes, err := indexBuildEngineCrawlPrefixes(ctx, m, basePrefix, prov)
+	crawlPrefixes, err := indexBuildEngineCrawlPrefixes(ctx, m, basePrefix, prov, timeline)
 	if err != nil {
 		return out, err
 	}
@@ -139,6 +139,7 @@ func runIndexBuildBothFormats(ctx context.Context, m *manifest.IndexManifest, db
 		Authority:            authority,
 		RunStartedAt:         run.StartedAt,
 		ManifestCreatedAt:    time.Now().UTC(),
+		MonotonicClock:       timeline.clockFunc(),
 		TargetRowsPerSegment: 0,
 		Spill:                indexbuild.SpillConfig{WorkspaceBytes: indexBuildSpillResolved.WorkspaceBytes, RecordBytes: indexBuildSpillResolved.RecordBytes, Root: indexBuildSpillResolved.Root},
 		// Crawl progress already flows via sqliteWriter; segmenting tail is
@@ -151,6 +152,7 @@ func runIndexBuildBothFormats(ctx context.Context, m *manifest.IndexManifest, db
 	}
 	summary, err := runIndexBuildEngine(ctx, cfg)
 	out.Summary = summary
+	timeline.recordEngineDiagnostics(summary.Diagnostics)
 	out.Result = sqliteWriter.Result()
 	out.Result.CrawlPrefixes = append([]string(nil), crawlPrefixes...)
 	if err != nil {
@@ -174,6 +176,7 @@ func runIndexBuildBothFormats(ctx context.Context, m *manifest.IndexManifest, db
 		ObservationStartedAt: run.StartedAt,
 	})
 	out.Report = &report
+	timeline.recordVerifyEnd()
 	if err != nil {
 		return out, fmt.Errorf("compare index formats: %w", err)
 	}
@@ -183,7 +186,7 @@ func runIndexBuildBothFormats(ctx context.Context, m *manifest.IndexManifest, db
 	return out, nil
 }
 
-func runIndexBuildDurable(ctx context.Context, m *manifest.IndexManifest, identityResult *indexstore.IndexSetIdentityResult, buildFilters *indexBuildFilters, resolvedDB resolvedIndexDB, authority *indexcoord.Lease) (indexbuild.Summary, string, error) {
+func runIndexBuildDurable(ctx context.Context, m *manifest.IndexManifest, identityResult *indexstore.IndexSetIdentityResult, buildFilters *indexBuildFilters, resolvedDB resolvedIndexDB, authority *indexcoord.Lease, timeline *indexBuildTimeline) (indexbuild.Summary, string, error) {
 	if m == nil {
 		return indexbuild.Summary{}, "", fmt.Errorf("index manifest is required")
 	}
@@ -231,7 +234,7 @@ func runIndexBuildDurable(ctx context.Context, m *manifest.IndexManifest, identi
 	// Durable-only canonical metadata was already committed through the
 	// library-owned retained guard before provider construction.
 
-	crawlPrefixes, err := indexBuildEngineCrawlPrefixes(ctx, m, basePrefix, prov)
+	crawlPrefixes, err := indexBuildEngineCrawlPrefixes(ctx, m, basePrefix, prov, timeline)
 	if err != nil {
 		return indexbuild.Summary{}, "", err
 	}
@@ -266,6 +269,7 @@ func runIndexBuildDurable(ctx context.Context, m *manifest.IndexManifest, identi
 		Authority:            authority,
 		RunStartedAt:         now,
 		ManifestCreatedAt:    now,
+		MonotonicClock:       timeline.clockFunc(),
 		TargetRowsPerSegment: 0,
 		Spill:                indexbuild.SpillConfig{WorkspaceBytes: indexBuildSpillResolved.WorkspaceBytes, RecordBytes: indexBuildSpillResolved.RecordBytes, Root: indexBuildSpillResolved.Root},
 		OnSegmentProgress:    newStderrSegmentProgress(os.Stderr),
@@ -278,6 +282,7 @@ func runIndexBuildDurable(ctx context.Context, m *manifest.IndexManifest, identi
 	if err != nil {
 		return indexbuild.Summary{}, "", err
 	}
+	timeline.recordEngineDiagnostics(summary.Diagnostics)
 	emitIndexBuildSpillCompletion(os.Stderr, indexBuildSpillResolved, summary.PeakWorkspaceBytes)
 	return summary, resolvedDB.IdentityDir, nil
 }
@@ -430,17 +435,23 @@ func indexBuildEngineCrawlConfig(m *manifest.IndexManifest) crawler.Config {
 	return cfg
 }
 
-func indexBuildEngineCrawlPrefixes(ctx context.Context, m *manifest.IndexManifest, basePrefix string, prov provider.Provider) ([]string, error) {
+func indexBuildEngineCrawlPrefixes(ctx context.Context, m *manifest.IndexManifest, basePrefix string, prov provider.Provider, timeline *indexBuildTimeline) ([]string, error) {
 	if m != nil && m.Build != nil && m.Build.Scope != nil {
+		needsPrefixLister := scope.RequiresPrefixLister(m.Build.Scope)
 		var lister provider.PrefixLister
 		var err error
-		if scope.RequiresPrefixLister(m.Build.Scope) {
+		if needsPrefixLister {
 			lister, err = providerdispatch.RequireCapability[provider.PrefixLister](prov, operationIndexBuild, m.Connection.Provider, "PrefixLister")
 			if err != nil {
 				return nil, err
 			}
 		}
+		discStats := timeline.beginDiscovery(needsPrefixLister)
+		if lister != nil && discStats != nil {
+			lister = &observingPrefixLister{inner: lister, stats: discStats}
+		}
 		plan, err := scope.Compile(ctx, m.Build.Scope, basePrefix, lister)
+		timeline.endDiscovery()
 		if err != nil {
 			return nil, fmt.Errorf("build.scope: %w", err)
 		}

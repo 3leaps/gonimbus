@@ -75,6 +75,9 @@ type Summary struct {
 
 	// Prefixes lists the prefixes that were crawled.
 	Prefixes []string
+
+	// ListStats holds logical provider listing call statistics for this crawl.
+	ListStats ListStats
 }
 
 // Crawler executes a crawl job against a cloud storage provider.
@@ -95,6 +98,11 @@ type Crawler struct {
 	// when one is supplied, and otherwise from a private budget built from Config
 	// at Run, which keeps both ceilings per-crawler exactly as they are today.
 	budget *budgetLease
+
+	// listStats records logical provider.List invocations, latencies, throttles,
+	// peak concurrency, and non-overlapping in-flight time. When nil at Run, a
+	// private collector is created for this crawler's budget.
+	listStats *ListStatsCollector
 
 	// Atomic counters for stats
 	objectsListed   atomic.Int64
@@ -183,6 +191,14 @@ func (c *Crawler) WithPrefixes(prefixes []string) *Crawler {
 	return c
 }
 
+// WithListStats attaches a shared run-global ListStatsCollector so concurrent
+// crawlers sharing a RequestBudget report combined logical List calls, latency
+// quantiles, throttled calls, peak in-flight concurrency, and in-flight time.
+func (c *Crawler) WithListStats(stats *ListStatsCollector) *Crawler {
+	c.listStats = stats
+	return c
+}
+
 // Run executes the crawl and returns summary statistics.
 //
 // Run blocks until the crawl completes, is cancelled via context, or
@@ -200,6 +216,9 @@ func (c *Crawler) Run(ctx context.Context) (*Summary, error) {
 	// private one carrying its own configured ceilings — the pre-budget behavior.
 	if c.budget == nil {
 		c.budget = NewRequestBudget(c.config.Concurrency, c.config.RateLimit).lease()
+	}
+	if c.listStats == nil {
+		c.listStats = NewListStatsCollector(c.budget.budget.Concurrency(), nil)
 	}
 	// Retire on every return path, not only the one through the listing stage.
 	// A refusal before listing begins — an initial progress write that fails, say
@@ -253,6 +272,7 @@ func (c *Crawler) buildSummary(prefixes []string, duration time.Duration) *Summa
 		Duration:       duration,
 		Errors:         c.errorCount.Load(),
 		Prefixes:       prefixes,
+		ListStats:      c.listStats.Snapshot(),
 	}
 }
 
@@ -428,11 +448,14 @@ func (c *Crawler) listPrefix(ctx context.Context, prefix string, out chan<- obje
 			return err
 		}
 
-		// List a page of objects
+		// List a page of objects (strictly after rate-limit wait so rate-limit
+		// waits stay outside logical provider call latency and in-flight time).
+		callStart := c.listStats.BeginCall()
 		result, err := c.provider.List(ctx, provider.ListOptions{
 			Prefix:            prefix,
 			ContinuationToken: continuationToken,
 		})
+		c.listStats.EndCall(callStart, err)
 		if err != nil {
 			// Classify the error
 			if provider.IsAccessDenied(err) {

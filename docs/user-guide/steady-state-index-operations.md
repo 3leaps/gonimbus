@@ -84,11 +84,87 @@ writes one line; formatted, a durable success looks like this:
   "tombstones": 20,
   "segments": 3,
   "objects_observed": 1200,
-  "manifest_sha256": "..."
+  "manifest_sha256": "...",
+  "diagnostics": {
+    "elapsed_ms": 4820,
+    "phases": {
+      "prepare_setup_ms": 115,
+      "prepare_discovery_ms": 420,
+      "crawl_ms": 3810,
+      "journal_seal_ms": 45,
+      "compact_and_publish_ms": 410,
+      "finalize_ms": 20
+    },
+    "list": {
+      "calls": 18,
+      "throttled_calls": 0,
+      "latency_ms": { "p50": 180, "p95": 420, "max": 610 },
+      "concurrency_limit": 4,
+      "peak_in_flight": 4,
+      "in_flight_ms": 3790
+    },
+    "discovery": {
+      "calls": 3,
+      "throttled_calls": 0,
+      "latency_ms": { "p50": 135, "p95": 150, "max": 150 }
+    }
+  }
 }
 ```
 
 Accept the receipt as authoritative only when `status` is `success`.
+
+**Receipt `diagnostics` object (metadata-only, default-on with `--no-diagnostics` opt-out):**
+
+Pass `--no-diagnostics` to omit the `diagnostics` object completely (keeps
+`schema_version` at `1.0.0` with the exact pre-diagnostics receipt shape for
+strict readers or verbatim receipt diffing).
+
+- `elapsed_ms`: monotonic wall time from `index build` command entry (before
+  preflight and maintenance lease acquisition) through the terminal commit
+  decision, excluding JSON receipt delivery and process startup/exit. A
+  wall-clock step cannot move `elapsed_ms` backward.
+- `phases`: exclusive wall-time intervals in integer milliseconds from the same
+  monotonic origin, reconciling to `elapsed_ms` within rounding. Inapplicable
+  phases are omitted (`verify_ms` appears only for `--format both`;
+  `journal_seal_ms` and `compact_and_publish_ms` appear only for durable /
+  `both` builds):
+  - `prepare_setup_ms`: command setup, manifest/identity checks, maintenance
+    lease, provider construction, storage path setup, and pre-crawl engine
+    write-lease / parent-capture setup.
+  - `prepare_discovery_ms`: scope compilation and prefix-plan validation.
+  - `crawl_ms`: object listing and observation ingestion across lanes.
+  - `journal_seal_ms`: sealing and closing lane journals.
+  - `compact_and_publish_ms`: durable merge/compaction, Parquet segment write,
+    and manifest/complete/latest CAS publication.
+  - `verify_ms`: `--format both` parity verification against the run-scoped
+    SQLite projection.
+  - `finalize_ms`: final run/job status persistence and target close before
+    receipt emission.
+- `list`: run-global crawler `List` statistics (metadata-only; zero means
+  measured and none):
+  - `calls`: total logical `provider.List` invocations across all lanes
+    (including empty pages and calls returning an error).
+  - `throttled_calls`: subset of `calls` returning a classified throttle error
+    (the crawler does not retry returned throttles).
+  - `latency_ms` (`p50`, `p95`, `max`): nearest-rank integer-millisecond
+    quantiles over completed logical `provider.List` calls (measured after
+    rate-limiter waits and including SDK-internal waits) computed from a bounded
+    mergeable log-linear histogram (1 ms buckets under 100 ms, 10 ms under 1 s,
+    100 ms under 10 s, 1 s under 60 s, 10 s under 600 s, exact max). Omitted
+    when `calls == 0` so no observations is distinct from zero. Because lanes
+    overlap, the sum of logical call latencies can exceed `elapsed_ms`.
+  - `concurrency_limit` and `peak_in_flight`: run-global effective permit
+    ceiling and maximum simultaneous in-flight `List` calls observed.
+  - `in_flight_ms`: monotonic wall time with one or more `List` calls
+    outstanding (overlapping calls counted once).
+- `discovery`: present when scope compilation invokes `ListCommonPrefixes`;
+  reports discovery `calls`, `throttled_calls`, and `latency_ms` separately from
+  crawler `list` metrics.
+- **Not observed:** retries recovered internally inside the storage SDK below
+  `provider.List` are not counted separately (their wait time is included in
+  `latency_ms`); no retry counter is emitted until an attempt observer exists.
+  Diagnostics never alter publication, manifests, verification, or exit status.
 
 For durable query of a specific snapshot, pass `--index-set` with `--run-id`
 to pin the receipt's run (bypasses `latest.json`). `transfer reflow` does not
