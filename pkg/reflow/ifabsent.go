@@ -22,6 +22,11 @@ const (
 // IfAbsent support is unverified and the engine falls back to head-compare.
 const ifAbsentFallbackWarningCode = "REFLOW_IFABSENT_FALLBACK_ACTIVE"
 
+// IfAbsentProbeCleanupFailedWarningCode is the closed warning code emitted when
+// the IfAbsent semantics probe created a zero-byte probe object whose cleanup
+// DeleteObject failed.
+const IfAbsentProbeCleanupFailedWarningCode = "REFLOW_IFABSENT_PROBE_CLEANUP_FAILED"
+
 // ProbeErrorReasonMutationDisabled is the closed probe_error_reason reported
 // when the IfAbsent semantics probe did not run because writes are disabled
 // (dry-run or read-only mode). No probe_error_code is emitted for this case.
@@ -31,12 +36,16 @@ const ProbeErrorReasonMutationDisabled = "mutation_disabled"
 // conditional-create (If-None-Match: *) support for the run, and whether the
 // head-compare fallback is active. Experimental.
 type IfAbsentCapability struct {
-	ProbeStatus      preflight.IfAbsentProbeStatus
-	Honored          *bool
-	FallbackActive   bool
-	ProbeError       string
-	ProbeErrorCode   string
-	ProbeErrorReason string
+	ProbeStatus        preflight.IfAbsentProbeStatus
+	Honored            *bool
+	FallbackActive     bool
+	ProbeError         string
+	ProbeErrorCode     string
+	ProbeErrorReason   string
+	CleanupStatus      preflight.IfAbsentProbeCleanupStatus
+	CleanupKey         string
+	CleanupErrorCode   string
+	CleanupErrorReason string
 }
 
 func isObjectStoreProviderID(providerID string) bool {
@@ -87,12 +96,19 @@ func liveIfAbsentCapability(ctx context.Context, dst provider.Provider, layout D
 		ProbePrefix: reflowProbePrefix(layout),
 	})
 	capability := IfAbsentCapability{
-		ProbeStatus: result.Status,
-		Honored:     result.Honored(),
+		ProbeStatus:   result.Status,
+		Honored:       result.Honored(),
+		CleanupStatus: result.CleanupStatus,
 	}
 	if result.Err != nil {
 		capability.ProbeError = SanitizeOperationCauseMessage(result.Err)
 		capability.ProbeErrorCode, capability.ProbeErrorReason = ClassifyError(result.Err)
+	}
+	if result.CleanupStatus == preflight.IfAbsentProbeCleanupFailed {
+		capability.CleanupKey = result.CleanupKey
+		if result.CleanupErr != nil {
+			capability.CleanupErrorCode, capability.CleanupErrorReason = ClassifyError(result.CleanupErr)
+		}
 	}
 	capability.FallbackActive = result.Status != preflight.IfAbsentProbeHonored
 	return capability
@@ -135,6 +151,37 @@ func fallbackWarning(providerID, mode string, capability IfAbsentCapability) *Wa
 	return &Warning{
 		Code:    ifAbsentFallbackWarningCode,
 		Message: "destination IfAbsent support was not verified; using head-compare fallback for non-overwrite collision handling",
+		Details: details,
+	}
+}
+
+// probeCleanupWarning builds the closed-code warning for a failed IfAbsent
+// probe cleanup, or nil when cleanup succeeded or was not attempted. It reports
+// only closed classification fields and the leftover key relative to the probe
+// prefix — never a bucket name, endpoint, or absolute key.
+func probeCleanupWarning(providerID, mode string, capability IfAbsentCapability) *Warning {
+	if capability.CleanupStatus != preflight.IfAbsentProbeCleanupFailed {
+		return nil
+	}
+	details := map[string]any{
+		"on_collision":               mode,
+		"dest_ifabsent_probe_status": string(capability.ProbeStatus),
+		"dest_ifabsent_honored":      capability.Honored,
+		"probe_cleanup_status":       string(capability.CleanupStatus),
+		"probe_cleanup_key":          capability.CleanupKey,
+	}
+	if providerID != "" {
+		details["provider"] = providerID
+	}
+	if capability.CleanupErrorCode != "" {
+		details["probe_cleanup_error_code"] = capability.CleanupErrorCode
+	}
+	if capability.CleanupErrorReason != "" {
+		details["probe_cleanup_error_reason"] = capability.CleanupErrorReason
+	}
+	return &Warning{
+		Code:    IfAbsentProbeCleanupFailedWarningCode,
+		Message: "IfAbsent probe cleanup failed; zero-byte probe object remains under .gonimbus-preflight/",
 		Details: details,
 	}
 }

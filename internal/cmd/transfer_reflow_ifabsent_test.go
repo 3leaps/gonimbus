@@ -696,3 +696,148 @@ func TestIfAbsentProbeEmittedOperationErrorParityForInvalidCredentialsAndCancele
 		})
 	}
 }
+
+func TestTransferReflowDualPath_DeleteDeniedUsesConditionalPutAndEmitsCleanupWarning(t *testing.T) {
+	const (
+		syntheticBucket   = "synthetic-private-bucket"
+		syntheticEndpoint = "https://synthetic-endpoint.example.invalid"
+	)
+
+	seedDeniedDelete := func(dst *reflowMemoryProvider) {
+		dst.deleteErr = &provider.ProviderError{
+			Op:       "DeleteObject",
+			Provider: provider.ProviderS3,
+			Bucket:   syntheticBucket,
+			Key:      "data/.gonimbus-preflight/ifabsent-leaked",
+			Err:      errors.Join(provider.ErrAccessDenied, errors.New("denied at "+syntheticEndpoint)),
+		}
+	}
+
+	engine, pool := runReflowCollisionDualPath(t, seedDeniedDelete)
+	require.NoError(t, engine.err)
+	require.NoError(t, pool.err)
+
+	for _, arm := range []struct {
+		name string
+		res  collisionDualPathArm
+	}{
+		{name: "engine", res: engine},
+		{name: "cli-pool", res: pool},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			// User object landed via PutObjectConditional; zero unconditional PUTs and zero HEAD fallback calls.
+			require.Empty(t, arm.res.dst.putCalls, "%s must not issue unconditional PUTs when IfAbsent is honored", arm.name)
+			require.Empty(t, arm.res.dst.headCalls, "%s must not issue HEAD fallback calls when IfAbsent is honored", arm.name)
+
+			var nonProbeConditional int
+			for _, k := range arm.res.dst.conditionalPutCalls {
+				if !strings.Contains(k, ".gonimbus-preflight/") {
+					nonProbeConditional++
+				}
+			}
+			require.Equal(t, 1, nonProbeConditional, "%s must write the user key via PutObjectConditional", arm.name)
+
+			summaryEnv := requireRecord(t, arm.res.stdout, reflowpkg.SummaryRecordType, "")
+			var summary reflowpkg.SummaryRecord
+			require.NoError(t, json.Unmarshal(summaryEnv.Data, &summary))
+			require.Equal(t, string(preflight.IfAbsentProbeHonored), summary.DestIfAbsentProbeStatus)
+			require.NotNil(t, summary.DestIfAbsentHonored)
+			require.True(t, *summary.DestIfAbsentHonored)
+			require.False(t, summary.FallbackActive)
+			require.Zero(t, summary.IfAbsentFallbackObjects)
+			require.Empty(t, summary.ProbeErrorCode)
+			require.Empty(t, summary.ProbeErrorReason)
+
+			var warnings []reflowpkg.Warning
+			for _, line := range strings.Split(strings.TrimSpace(arm.res.stdout), "\n") {
+				if strings.TrimSpace(line) == "" {
+					continue
+				}
+				var rec testRecordEnvelope
+				require.NoError(t, json.Unmarshal([]byte(line), &rec))
+				if rec.Type != reflowpkg.WarningRecordType {
+					continue
+				}
+				var w reflowpkg.Warning
+				require.NoError(t, json.Unmarshal(rec.Data, &w))
+				warnings = append(warnings, w)
+			}
+			require.Len(t, warnings, 1, "%s must emit exactly one warning (cleanup failure, no fallback)", arm.name)
+			warn := warnings[0]
+			require.Equal(t, reflowpkg.IfAbsentProbeCleanupFailedWarningCode, warn.Code)
+			require.Empty(t, warn.Key)
+			require.Equal(t, string(preflight.IfAbsentProbeHonored), warn.Details["dest_ifabsent_probe_status"])
+			require.Equal(t, true, warn.Details["dest_ifabsent_honored"])
+			require.Equal(t, string(preflight.IfAbsentProbeCleanupFailed), warn.Details["probe_cleanup_status"])
+			require.Equal(t, output.ErrCodeAccessDenied, warn.Details["probe_cleanup_error_code"])
+			require.Equal(t, "access_denied", warn.Details["probe_cleanup_error_reason"])
+			cleanupKey, ok := warn.Details["probe_cleanup_key"].(string)
+			require.True(t, ok)
+			require.True(t, strings.HasPrefix(cleanupKey, "ifabsent-"), "cleanup key must be relative: %q", cleanupKey)
+			require.NotContains(t, cleanupKey, "/")
+
+			rawWarn, err := json.Marshal(warn)
+			require.NoError(t, err)
+			require.NotContains(t, string(rawWarn), syntheticBucket)
+			require.NotContains(t, string(rawWarn), syntheticEndpoint)
+			require.NotContains(t, string(rawWarn), "data/.gonimbus-preflight/")
+		})
+	}
+}
+
+func TestTransferReflowDualPath_NotHonoredAndDeleteDeniedEmitsBothWarnings(t *testing.T) {
+	seedNotHonoredDeniedDelete := func(dst *reflowMemoryProvider) {
+		dst.ignoreIfAbsent = true
+		dst.deleteErr = &provider.ProviderError{
+			Op:       "DeleteObject",
+			Provider: provider.ProviderS3,
+			Bucket:   "synthetic-private-bucket",
+			Key:      "data/.gonimbus-preflight/ifabsent-leaked",
+			Err:      provider.ErrAccessDenied,
+		}
+	}
+
+	engine, pool := runReflowCollisionDualPath(t, seedNotHonoredDeniedDelete)
+	require.NoError(t, engine.err)
+	require.NoError(t, pool.err)
+
+	for _, arm := range []struct {
+		name string
+		res  collisionDualPathArm
+	}{
+		{name: "engine", res: engine},
+		{name: "cli-pool", res: pool},
+	} {
+		t.Run(arm.name, func(t *testing.T) {
+			summaryEnv := requireRecord(t, arm.res.stdout, reflowpkg.SummaryRecordType, "")
+			var summary reflowpkg.SummaryRecord
+			require.NoError(t, json.Unmarshal(summaryEnv.Data, &summary))
+			require.Equal(t, string(preflight.IfAbsentProbeNotHonored), summary.DestIfAbsentProbeStatus)
+			require.NotNil(t, summary.DestIfAbsentHonored)
+			require.False(t, *summary.DestIfAbsentHonored)
+			require.True(t, summary.FallbackActive)
+
+			var warnings []reflowpkg.Warning
+			for _, line := range strings.Split(strings.TrimSpace(arm.res.stdout), "\n") {
+				if strings.TrimSpace(line) == "" {
+					continue
+				}
+				var rec testRecordEnvelope
+				require.NoError(t, json.Unmarshal([]byte(line), &rec))
+				if rec.Type != reflowpkg.WarningRecordType {
+					continue
+				}
+				var w reflowpkg.Warning
+				require.NoError(t, json.Unmarshal(rec.Data, &w))
+				warnings = append(warnings, w)
+			}
+			require.Len(t, warnings, 2, "%s must emit both fallback and cleanup warnings", arm.name)
+			require.Equal(t, ifAbsentFallbackWarning, warnings[0].Code)
+			require.Equal(t, reflowpkg.IfAbsentProbeCleanupFailedWarningCode, warnings[1].Code)
+			require.Equal(t, string(preflight.IfAbsentProbeNotHonored), warnings[1].Details["dest_ifabsent_probe_status"])
+			require.Equal(t, false, warnings[1].Details["dest_ifabsent_honored"])
+			require.Equal(t, output.ErrCodeAccessDenied, warnings[1].Details["probe_cleanup_error_code"])
+			require.Equal(t, "access_denied", warnings[1].Details["probe_cleanup_error_reason"])
+		})
+	}
+}

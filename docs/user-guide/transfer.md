@@ -669,10 +669,44 @@ Control behavior when destination objects already exist:
 `--on-collision log` remains a deprecated alias for `skip-if-duplicate` for one minor-version cycle.
 
 For S3-compatible destinations, Gonimbus probes whether `If-None-Match: *`
-is semantically honored before non-overwrite collision modes run. If the
-destination accepts a second IfAbsent write to the same probe key, or if the
-probe is inconclusive because writes are disabled or cleanup cannot be verified,
-Gonimbus routes `skip-if-duplicate`, `fail`, `quarantine`, and
+is semantically honored before non-overwrite collision modes run. The probe
+performs two operations under the reserved prefix
+`<dest>/.gonimbus-preflight/` using a unique key per run
+(`ifabsent-<uuid>`):
+
+1. Two zero-byte conditional creates (`PutObjectConditional` with
+   `If-None-Match: *`) to the same unique key — a refusal on the second create
+   proves `honored`; a second success proves `not_honored`.
+2. `DeleteObject` on that exact probe key to remove the zero-byte probe object.
+
+The semantic probe result (`honored` or `not_honored`) is preserved
+independently of cleanup:
+
+- **Delete denied or cleanup error:** if `DeleteObject` fails after the probe
+  created its zero-byte object, `honored` and `not_honored` are kept as proven.
+  When `honored`, the run proceeds on the conditional write path and does not
+  emit `REFLOW_IFABSENT_FALLBACK_ACTIVE`. Cleanup failure is reported separately
+  via a `gonimbus.warning.v1` record (`code: "REFLOW_IFABSENT_PROBE_CLEANUP_FAILED"`)
+  carrying `probe_cleanup_status: "failed"`, the leftover key relative to the
+  probe prefix (`probe_cleanup_key: "ifabsent-<uuid>"`), and the closed
+  classifier fields `probe_cleanup_error_code` and `probe_cleanup_error_reason`
+  (no bucket name, endpoint, or absolute key).
+- **Scoped delete or lifecycle expiry:** a failed cleanup leaves one zero-byte
+  object per run under `<dest>/.gonimbus-preflight/`. Operators using
+  credentials without bucket-wide delete permission can either scope delete
+  permission strictly to `<dest>/.gonimbus-preflight/*`, or configure an object
+  lifecycle expiration rule on `<dest>/.gonimbus-preflight/` (for example,
+  1-day expiry) to reap leftover probe objects automatically.
+- **Provider without delete support:** a provider implementation that does not
+  support `ObjectDeleter` is distinct from a runtime delete denial — the probe
+  returns `inconclusive` (`CleanupStatus: "unsupported"`) before creating any
+  probe object.
+
+If the destination accepts a second IfAbsent write (`not_honored`), or if the
+probe is `inconclusive` (writes disabled for dry-run/read-only, provider lacks
+probe/delete support, first PUT failed, or second PUT failed with a
+non-precondition error such as HTTP 409 or a network/auth error), Gonimbus
+routes `skip-if-duplicate`, `fail`, `quarantine`, and
 `overwrite-if-source-newer` through a HEAD/compare fallback before writing. The
 fallback preserves duplicate/conflict correctness and emits a once-per-run
 `gonimbus.warning.v1` (`code: "REFLOW_IFABSENT_FALLBACK_ACTIVE"`) plus a
