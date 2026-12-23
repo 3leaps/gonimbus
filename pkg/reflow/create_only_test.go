@@ -1194,4 +1194,188 @@ func TestRunnerRequireCreateOnly_LibraryGatesAndMultipartCapabilities(t *testing
 		}
 		require.True(t, sawSidecarCleanup, "expected sidecar cleanup warning carrying root=sidecar")
 	})
+
+	t.Run("declared IfAbsent without ConditionalPutter is refused", func(t *testing.T) {
+		p := &declaredIfAbsentNoPutterProvider{inner: newCreateOnlyFakeProvider()}
+		err := RequireCreateOnlyCapability(p, false)
+		require.Error(t, err)
+		var capErr *MissingConditionalCapabilityError
+		require.ErrorAs(t, err, &capErr)
+		require.Equal(t, "ConditionalPutter.IfAbsent", capErr.MissingCapability)
+	})
+
+	t.Run("run-level ObjectGetter gates refuse destination sibling sidecar and distinct sidecar roots", func(t *testing.T) {
+		src := newCopyMemoryProvider()
+		src.putFixture("a/file.txt", "hello", "etag-1")
+
+		// Sibling sidecar on destination lacking ObjectGetter -> refused on root=destination
+		// before any probe or user write.
+		dstNoGet := &noObjectGetterCreateOnlyProvider{inner: newCreateOnlyFakeProvider()}
+		sink1 := &collectSink{}
+		cfg1 := dryRunConfig(sink1)
+		cfg1.Destination.Provider = dstNoGet
+		cfg1.DryRun = false
+		cfg1.RequireCreateOnly = true
+		cfg1.Provenance = ProvenancePlan{
+			Mode:         ProvenanceModeSidecar,
+			Suffix:       ".gnb.json",
+			OnWriteError: ProvenanceOnWriteErrorWarn,
+			RunID:        "run-dst-noget",
+			ToolVersion:  "gonimbus test",
+		}
+		r1, err := NewRunner(cfg1)
+		require.NoError(t, err)
+		_, err = r1.Run(context.Background(), copySource(src, inputLine))
+		require.Error(t, err)
+		var coErr1 *CreateOnlyUnverifiedError
+		require.ErrorAs(t, err, &coErr1)
+		require.Equal(t, "destination", coErr1.Root)
+		require.Equal(t, "create_only_unsupported", coErr1.Reason)
+		require.Empty(t, dstNoGet.inner.conditionalPuts, "destination ObjectGetter gate must fail before live probe or write")
+
+		// Distinct mirrored sidecar root lacking ObjectGetter -> destination probe
+		// succeeds, sidecar root refused with root=sidecar and zero user writes.
+		dstNoGetMirror := &noObjectGetterCreateOnlyProvider{inner: newCreateOnlyFakeProvider()}
+		sink2 := &collectSink{}
+		cfg2 := dryRunConfig(sink2)
+		cfg2.Destination.Provider = dstNoGetMirror
+		cfg2.DryRun = false
+		cfg2.RequireCreateOnly = true
+		cfg2.Provenance = ProvenancePlan{
+			Mode:         ProvenanceModeSidecar,
+			Suffix:       ".gnb.json",
+			OnWriteError: ProvenanceOnWriteErrorWarn,
+			Placement: ProvenancePlacementPlan{
+				Mode: ProvenancePlacementMirror,
+				SidecarRoot: &ProvenanceSidecarRoot{
+					Provider:         string(provider.ProviderS3),
+					Bucket:           "dest-bucket",
+					Prefix:           "prov/",
+					BaseURI:          "s3://dest-bucket/prov/",
+					SameBucketAsDest: true,
+				},
+			},
+			RunID:       "run-sidecar-noget",
+			ToolVersion: "gonimbus test",
+		}
+		r2, err := NewRunner(cfg2)
+		require.NoError(t, err)
+		_, err = r2.Run(context.Background(), copySource(src, inputLine))
+		require.Error(t, err)
+		var coErr2 *CreateOnlyUnverifiedError
+		require.ErrorAs(t, err, &coErr2)
+		require.Equal(t, "sidecar", coErr2.Root)
+		require.Equal(t, "create_only_unsupported", coErr2.Reason)
+		_, wroteUser := dstNoGetMirror.inner.objects["data/a/file.txt"]
+		require.False(t, wroteUser, "sidecar root ObjectGetter gate must prevent any user-key write")
+	})
+
+	t.Run("sidecar conditional conflict exhaustion persists CONDITIONAL_REQUEST_CONFLICT in checkpoint", func(t *testing.T) {
+		dst := newCreateOnlyFakeProvider()
+		c409 := &provider.ProviderError{
+			Op:       "PutObjectConditional",
+			Provider: provider.ProviderS3,
+			Err:      provider.ErrConditionalRequestConflict,
+		}
+		dst.condPutOutcomesByKey["data/a/file.txt.gnb.json"] = []error{c409, c409, c409, c409, c409, c409}
+		src := newCopyMemoryProvider()
+		src.putFixture("a/file.txt", "hello", "etag-1")
+
+		ckpt := &recordingErrorCodeCheckpoint{}
+		sink := &collectSink{}
+		cfg := dryRunConfig(sink)
+		cfg.Destination.Provider = dst
+		cfg.DryRun = false
+		cfg.RequireCreateOnly = true
+		cfg.Checkpoint = ckpt
+		cfg.Provenance = ProvenancePlan{
+			Mode:         ProvenanceModeSidecar,
+			Suffix:       ".gnb.json",
+			OnWriteError: ProvenanceOnWriteErrorWarn,
+			RunID:        "run-sidecar-409-ckpt",
+			ToolVersion:  "gonimbus test",
+		}
+
+		r, err := NewRunner(cfg)
+		require.NoError(t, err)
+		res, err := r.Run(context.Background(), copySource(src, inputLine))
+		require.Error(t, err)
+		require.Equal(t, int64(1), res.Errors)
+		require.Len(t, ckpt.items, 1)
+		require.Equal(t, "failed", ckpt.items[0].Status)
+		require.Equal(t, ProvenanceSidecarConditionalConflictReason, ckpt.items[0].Reason)
+		require.Equal(t, ErrCodeConditionalRequestConflict, ckpt.items[0].ErrorCode)
+	})
+
+	t.Run("sidecar conflict persists ALREADY_EXISTS in checkpoint", func(t *testing.T) {
+		dst := newCreateOnlyFakeProvider()
+		dst.objects["data/a/file.txt.gnb.json"] = []byte(`{"schema":"other"}` + "\n")
+		src := newCopyMemoryProvider()
+		src.putFixture("a/file.txt", "hello", "etag-1")
+
+		ckpt := &recordingErrorCodeCheckpoint{}
+		sink := &collectSink{}
+		cfg := dryRunConfig(sink)
+		cfg.Destination.Provider = dst
+		cfg.DryRun = false
+		cfg.RequireCreateOnly = true
+		cfg.Checkpoint = ckpt
+		cfg.Provenance = ProvenancePlan{
+			Mode:         ProvenanceModeSidecar,
+			Suffix:       ".gnb.json",
+			OnWriteError: ProvenanceOnWriteErrorWarn,
+			RunID:        "run-sidecar-conflict-ckpt",
+			ToolVersion:  "gonimbus test",
+		}
+
+		r, err := NewRunner(cfg)
+		require.NoError(t, err)
+		res, err := r.Run(context.Background(), copySource(src, inputLine))
+		require.Error(t, err)
+		require.Equal(t, int64(1), res.Errors)
+		require.Len(t, ckpt.items, 1)
+		require.Equal(t, "failed", ckpt.items[0].Status)
+		require.Equal(t, ProvenanceSidecarConflictReason, ckpt.items[0].Reason)
+		require.Equal(t, ErrCodeAlreadyExists, ckpt.items[0].ErrorCode)
+	})
 }
+
+type declaredIfAbsentNoPutterProvider struct {
+	inner *createOnlyFakeProvider
+}
+
+func (p *declaredIfAbsentNoPutterProvider) List(ctx context.Context, opts provider.ListOptions) (*provider.ListResult, error) {
+	return p.inner.List(ctx, opts)
+}
+func (p *declaredIfAbsentNoPutterProvider) Head(ctx context.Context, key string) (*provider.ObjectMeta, error) {
+	return p.inner.Head(ctx, key)
+}
+func (p *declaredIfAbsentNoPutterProvider) Close() error { return p.inner.Close() }
+func (p *declaredIfAbsentNoPutterProvider) ConditionalWriteCapabilities() provider.ConditionalWriteCapabilities {
+	return provider.ConditionalWriteCapabilities{IfAbsent: true}
+}
+
+type recordingErrorCodeCheckpoint struct {
+	items []CheckpointItem
+}
+
+func (c *recordingErrorCodeCheckpoint) ItemDone(context.Context, string, string) (bool, string, error) {
+	return false, "", nil
+}
+func (c *recordingErrorCodeCheckpoint) UpsertItem(_ context.Context, item CheckpointItem) error {
+	c.items = append(c.items, item)
+	return nil
+}
+func (c *recordingErrorCodeCheckpoint) DestKeyObserved(context.Context, string) (bool, error) {
+	return false, nil
+}
+func (c *recordingErrorCodeCheckpoint) MarkDestKeyObserved(context.Context, string) error {
+	return nil
+}
+func (c *recordingErrorCodeCheckpoint) NoteDestKeySource(context.Context, string, string, string, int64) error {
+	return nil
+}
+func (c *recordingErrorCodeCheckpoint) NoteCollision(context.Context, CheckpointCollision) error {
+	return nil
+}
+func (c *recordingErrorCodeCheckpoint) Close() error { return nil }

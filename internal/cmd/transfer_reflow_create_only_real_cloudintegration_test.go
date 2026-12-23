@@ -204,6 +204,60 @@ func TestTransferReflowRequireCreateOnly_RealS3(t *testing.T) {
 	}
 	require.Equal(t, srcBody, gotObj.Bytes(), "landed user object must remain intact after sidecar conflict")
 	t.Logf("verified create-only landing and sidecar conflict fail-closed on honoring store")
+
+	// Case 4: forced multipart-completion collision on the honoring store.
+	// The single-PUT probe only exercises PutObject; prove CompleteMultipartUpload
+	// enforces If-None-Match: * on an already-occupied key and leaves the winner intact.
+	var (
+		mpUploader  provider.MultipartUploader             = prov
+		mpCompleter provider.ConditionalMultipartCompleter = prov
+	)
+
+	mpDestKey := prefix + "dest/multipart-collision.bin"
+	priorMPBody := []byte("prior-winner-bytes-must-not-be-replaced")
+	if err := prov.PutObject(ctx, mpDestKey, bytes.NewReader(priorMPBody), int64(len(priorMPBody))); err != nil {
+		t.Fatalf("failed to seed multipart collision winner: %s", cloudtest.SanitizeRealS3Error(err, cfg, prefix))
+	}
+
+	uploadID, err := mpUploader.CreateMultipartUpload(ctx, mpDestKey)
+	if err != nil {
+		t.Fatalf("failed to initiate multipart upload: %s", cloudtest.SanitizeRealS3Error(err, cfg, prefix))
+	}
+	aborted := false
+	defer func() {
+		if !aborted {
+			_ = mpUploader.AbortMultipartUpload(context.Background(), mpDestKey, uploadID)
+		}
+	}()
+
+	// Single 1 KiB final part is valid for a 1-part S3 multipart upload.
+	partBody := bytes.Repeat([]byte("M"), 1024)
+	part, err := mpUploader.UploadPart(ctx, mpDestKey, uploadID, 1, bytes.NewReader(partBody), int64(len(partBody)))
+	if err != nil {
+		t.Fatalf("failed to upload multipart part 1: %s", cloudtest.SanitizeRealS3Error(err, cfg, prefix))
+	}
+	_, compErr := mpCompleter.CompleteMultipartUploadConditional(ctx, mpDestKey, uploadID, []provider.PartETag{part}, provider.PutPrecondition{IfAbsent: true})
+	require.Error(t, compErr, "conditional CompleteMultipartUpload on occupied key must fail")
+	require.True(t, provider.IsAlreadyExists(compErr) || provider.IsPreconditionFailed(compErr),
+		"expected AlreadyExists or PreconditionFailed on multipart collision, got: %s", cloudtest.SanitizeRealS3Error(compErr, cfg, prefix))
+	if abortErr := mpUploader.AbortMultipartUpload(ctx, mpDestKey, uploadID); abortErr != nil && !provider.IsNotFound(abortErr) {
+		t.Fatalf("failed to abort conflicted multipart upload: %s", cloudtest.SanitizeRealS3Error(abortErr, cfg, prefix))
+	}
+	aborted = true
+
+	// Confirm the prior winner bytes were NOT replaced.
+	mpRC, _, mpGetErr := prov.GetObject(ctx, mpDestKey)
+	if mpGetErr != nil {
+		t.Fatalf("failed to read back prior multipart winner: %s", cloudtest.SanitizeRealS3Error(mpGetErr, cfg, prefix))
+	}
+	var gotWinner bytes.Buffer
+	_, mpReadErr := gotWinner.ReadFrom(mpRC)
+	_ = mpRC.Close()
+	if mpReadErr != nil {
+		t.Fatalf("failed to drain prior multipart winner: %s", cloudtest.SanitizeRealS3Error(mpReadErr, cfg, prefix))
+	}
+	require.Equal(t, priorMPBody, gotWinner.Bytes(), "prior winner object must remain intact after conditional multipart completion collision")
+	t.Logf("verified forced conditional CompleteMultipartUpload collision on honoring store")
 }
 
 func mustJSONQuote(t *testing.T, s string) string {

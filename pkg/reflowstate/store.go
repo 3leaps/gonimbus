@@ -353,6 +353,27 @@ func (s *Store) RequireCreateOnly(ctx context.Context) (bool, error) {
 	return val != 0, nil
 }
 
+// HasDoneItems reports whether the checkpoint contains any item row that
+// ItemDone or UnitDone treats as done (status "complete" or "skipped").
+func (s *Store) HasDoneItems(ctx context.Context) (bool, error) {
+	var exists int
+	err := s.writer.query(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, `
+			SELECT 1
+			FROM reflow_items
+			WHERE status IN ('complete', 'skipped')
+			LIMIT 1
+		`).Scan(&exists)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return exists == 1, nil
+}
+
 func (s *Store) ItemDone(ctx context.Context, sourceURI, destURI string) (bool, string, error) {
 	var status string
 	err := s.writer.query(ctx, func(ctx context.Context, conn *sql.Conn) error {

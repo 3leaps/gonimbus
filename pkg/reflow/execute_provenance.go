@@ -187,6 +187,9 @@ func (r *Runner) finalizeProvenanceFailed(ctx context.Context, stats *runStats, 
 	case ProvenanceSidecarConflictReason:
 		errCode = ErrCodeAlreadyExists
 		errMsg = "provenance sidecar conflict"
+	case ProvenanceSidecarConditionalConflictReason:
+		errCode = ErrCodeConditionalRequestConflict
+		errMsg = "provenance sidecar conditional request conflict"
 	case ProvenanceSidecarCompareFailedReason:
 		errMsg = "provenance sidecar comparison failed"
 	}
