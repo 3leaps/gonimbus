@@ -50,6 +50,11 @@ var (
 	// ErrPreconditionFailed indicates an atomic write predicate did not hold.
 	ErrPreconditionFailed = errors.New("write precondition failed")
 
+	// ErrConditionalRequestConflict indicates the store rejected a conditional
+	// write with HTTP 409 (ConditionalRequestConflict) due to a concurrent
+	// conflicting operation. Callers must never treat this as ErrAlreadyExists.
+	ErrConditionalRequestConflict = errors.New("conditional request conflict")
+
 	// ErrUnsupportedPrecondition indicates a provider does not support the
 	// requested atomic write predicate. This is distinct from
 	// ErrPreconditionFailed, which means the provider supports the predicate but
@@ -169,6 +174,12 @@ func IsAlreadyExists(err error) bool {
 // IsPreconditionFailed returns true if the error indicates a write precondition failed.
 func IsPreconditionFailed(err error) bool {
 	return errors.Is(err, ErrPreconditionFailed)
+}
+
+// IsConditionalRequestConflict returns true if the error indicates a conditional
+// write encountered an HTTP 409 ConditionalRequestConflict.
+func IsConditionalRequestConflict(err error) bool {
+	return errors.Is(err, ErrConditionalRequestConflict)
 }
 
 // IsUnsupportedPrecondition returns true if the provider explicitly rejected a

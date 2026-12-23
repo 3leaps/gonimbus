@@ -985,6 +985,13 @@ func hasAWSCredentialCacheRefreshWrapper(err error) bool {
 
 func (p *Provider) wrapConditionalPutError(key string, precond provider.PutPrecondition, err error) error {
 	wrapped := p.wrapError("PutObjectConditional", key, err)
+	if isConditionalRequestConflict(err) {
+		if providerErr, ok := wrapped.(*provider.ProviderError); ok {
+			providerErr.Err = provider.ErrConditionalRequestConflict
+			return providerErr
+		}
+		return wrapped
+	}
 	if !isPreconditionFailure(err) {
 		return wrapped
 	}
@@ -1003,16 +1010,46 @@ func (p *Provider) wrapConditionalPutError(key string, precond provider.PutPreco
 	return wrapped
 }
 
+func isConditionalRequestConflict(err error) bool {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		code := apiErr.ErrorCode()
+		if code == "ConditionalRequestConflict" {
+			return true
+		}
+		// When a structured S3 API error code is present and names another
+		// error (e.g. AccessDenied), do not upgrade to conflict from HTTP status
+		// or error text.
+		if code != "" && code != "409" && code != "Conflict" {
+			return false
+		}
+	}
+	var respErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &respErr) {
+		return respErr.HTTPStatusCode() == http.StatusConflict
+	}
+	return false
+}
+
 func isPreconditionFailure(err error) bool {
 	var apiErr smithy.APIError
 	if errors.As(err, &apiErr) {
-		switch apiErr.ErrorCode() {
+		code := apiErr.ErrorCode()
+		switch code {
 		case "PreconditionFailed", "PreconditionFailedException":
 			return true
+		case "", "412":
+			// Fall through to structured HTTP status check when the API code is
+			// absent or numeric-only.
+		default:
+			return false
 		}
 	}
-	errMsg := err.Error()
-	return strings.Contains(errMsg, "PreconditionFailed") || strings.Contains(errMsg, "status code: 412") || strings.Contains(errMsg, "StatusCode: 412")
+	var respErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &respErr) {
+		return respErr.HTTPStatusCode() == http.StatusPreconditionFailed
+	}
+	return false
 }
 
 func isNoSuchVersion(err error) bool {

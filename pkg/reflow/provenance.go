@@ -173,6 +173,18 @@ type ProvenanceEmitter interface {
 // on-write-error policy.
 type ProvenancePutFunc func(ctx context.Context, key string, body io.Reader, size int64) error
 
+// Provenance sidecar item failure reasons.
+const (
+	ProvenanceWriteFailedReason                = "provenance.write_failed"
+	ProvenanceSidecarConflictReason            = "provenance.sidecar_conflict"
+	ProvenanceSidecarCompareFailedReason       = "provenance.sidecar_compare_failed"
+	ProvenanceSidecarConditionalConflictReason = "provenance.sidecar_conditional_conflict"
+)
+
+// ProvenanceGetFunc reads an existing sidecar object for byte-exact comparison
+// when a conditional create-only sidecar write encounters AlreadyExists.
+type ProvenanceGetFunc func(ctx context.Context, key string) (io.ReadCloser, int64, error)
+
 // ProvenancePutViaProvider adapts a provider's ObjectPutter to a ProvenancePutFunc,
 // returning nil when the provider does not support PutObject so the shared writer
 // reports the unsupported-destination failure through the on-write-error policy.
@@ -182,6 +194,29 @@ func ProvenancePutViaProvider(p provider.Provider) ProvenancePutFunc {
 		return nil
 	}
 	return putter.PutObject
+}
+
+// ProvenanceConditionalPutViaProvider adapts a provider's ConditionalPutter to
+// a create-only (IfAbsent) ProvenancePutFunc, returning nil when unsupported.
+func ProvenanceConditionalPutViaProvider(p provider.Provider) ProvenancePutFunc {
+	putter, ok := p.(provider.ConditionalPutter)
+	if !ok {
+		return nil
+	}
+	return func(ctx context.Context, key string, body io.Reader, size int64) error {
+		_, err := putter.PutObjectConditional(ctx, key, body, size, provider.PutPrecondition{IfAbsent: true})
+		return err
+	}
+}
+
+// ProvenanceGetViaProvider adapts a provider's ObjectGetter to a ProvenanceGetFunc,
+// returning nil when unsupported.
+func ProvenanceGetViaProvider(p provider.Provider) ProvenanceGetFunc {
+	getter, ok := p.(provider.ObjectGetter)
+	if !ok {
+		return nil
+	}
+	return getter.GetObject
 }
 
 // WriteProvenanceSidecar builds the audit payload, writes it through put, and
@@ -215,6 +250,108 @@ func WriteProvenanceSidecar(ctx context.Context, put ProvenancePutFunc, runID, t
 	}
 	ref.Written = true
 	return ref, false, nil
+}
+
+const (
+	sidecarConditionalConflictMaxAttempts = 3
+	sidecarConditionalConflictBaseBackoff = 25 * time.Millisecond
+)
+
+// WriteProvenanceSidecarCreateOnly writes a provenance sidecar using a
+// create-only (If-Absent) conditional PUT with frozen payload bytes across any
+// bounded 409 retry. If the sidecar key already exists, it reads the existing
+// object (bounded to len(payload)+1 bytes) and compares bytes without replacing:
+//   - exact byte match: counts as written (failReason == "").
+//   - byte mismatch: fails closed under BOTH warn and fail policies with
+//     ProvenanceSidecarConflictReason, leaving the landed object and existing
+//     sidecar untouched.
+//   - unreadable / unverifiable comparison: fails closed under BOTH warn and
+//     fail policies with ProvenanceSidecarCompareFailedReason.
+func WriteProvenanceSidecarCreateOnly(ctx context.Context, putConditional ProvenancePutFunc, getExisting ProvenanceGetFunc, runID, toolVersion, ts, mode, onWriteError, sidecarKey, sidecarURI, destURI string, in ProvenanceSidecarInput, emit ProvenanceEmitter) (ref *ProvenanceRef, failReason string, emitErr error) {
+	ref = &ProvenanceRef{Written: false, Key: sidecarKey, URI: sidecarURI}
+	details := map[string]any{"sidecar_key": sidecarKey, "sidecar_uri": sidecarURI, "dest_uri": destURI, "mode": mode}
+
+	if putConditional == nil {
+		cause := fmt.Errorf("sidecar destination provider does not support conditional PutObject")
+		details["reason"] = ProvenanceWriteFailedReason
+		return ref, ProvenanceWriteFailedReason, emit.EmitProvenanceError(ctx, sidecarKey, "provenance sidecar conditional write unsupported", cause, details)
+	}
+	payload, err := json.Marshal(BuildProvenanceSidecar(runID, toolVersion, ts, in))
+	if err != nil {
+		fatal, eerr := provenanceWriteFailure(ctx, emit, onWriteError, sidecarKey, details, err)
+		if fatal {
+			return ref, ProvenanceWriteFailedReason, eerr
+		}
+		return ref, "", eerr
+	}
+	payload = append(payload, '\n')
+
+	var putErr error
+	for attempt := 0; attempt < sidecarConditionalConflictMaxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := sidecarConditionalConflictBaseBackoff * time.Duration(1<<(attempt-1))
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				putErr = ctx.Err()
+			case <-timer.C:
+				putErr = nil
+			}
+			if putErr != nil {
+				break
+			}
+		}
+		putErr = putConditional(ctx, sidecarKey, bytes.NewReader(payload), int64(len(payload)))
+		if putErr == nil || !provider.IsConditionalRequestConflict(putErr) {
+			break
+		}
+	}
+	if putErr == nil {
+		ref.Written = true
+		return ref, "", nil
+	}
+
+	if provider.IsConditionalRequestConflict(putErr) {
+		details["reason"] = ProvenanceSidecarConditionalConflictReason
+		return ref, ProvenanceSidecarConditionalConflictReason, emit.EmitProvenanceError(ctx, sidecarKey, "provenance sidecar conditional request conflict persisted after retries", putErr, details)
+	}
+
+	if provider.IsAlreadyExists(putErr) || provider.IsPreconditionFailed(putErr) {
+		if getExisting == nil {
+			cause := fmt.Errorf("sidecar destination provider does not support GetObject for conflict comparison")
+			details["reason"] = ProvenanceSidecarCompareFailedReason
+			return ref, ProvenanceSidecarCompareFailedReason, emit.EmitProvenanceError(ctx, sidecarKey, "provenance sidecar comparison unavailable", cause, details)
+		}
+		rc, _, getErr := getExisting(ctx, sidecarKey)
+		if getErr != nil {
+			details["reason"] = ProvenanceSidecarCompareFailedReason
+			return ref, ProvenanceSidecarCompareFailedReason, emit.EmitProvenanceError(ctx, sidecarKey, "provenance sidecar read failed during conflict comparison", getErr, details)
+		}
+		existing, readErr := io.ReadAll(io.LimitReader(rc, int64(len(payload))+1))
+		closeErr := rc.Close()
+		if readErr != nil || closeErr != nil {
+			cause := readErr
+			if cause == nil {
+				cause = closeErr
+			}
+			details["reason"] = ProvenanceSidecarCompareFailedReason
+			return ref, ProvenanceSidecarCompareFailedReason, emit.EmitProvenanceError(ctx, sidecarKey, "provenance sidecar read failed during conflict comparison", cause, details)
+		}
+		if bytes.Equal(existing, payload) {
+			ref.Written = true
+			return ref, "", nil
+		}
+		conflictErr := fmt.Errorf("existing provenance sidecar differs from expected payload: %w", provider.ErrAlreadyExists)
+		details["reason"] = ProvenanceSidecarConflictReason
+		return ref, ProvenanceSidecarConflictReason, emit.EmitProvenanceError(ctx, sidecarKey, "provenance sidecar conflict: existing sidecar differs", conflictErr, details)
+	}
+
+	fatal, eerr := provenanceWriteFailure(ctx, emit, onWriteError, sidecarKey, details, putErr)
+	if fatal {
+		return ref, ProvenanceWriteFailedReason, eerr
+	}
+	return ref, "", eerr
 }
 
 // provenanceWriteFailure applies the on-write-error policy and returns whether

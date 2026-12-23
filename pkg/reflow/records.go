@@ -103,8 +103,10 @@ type RunRecord struct {
 	Parallel       int    `json:"parallel"`
 	ExecutionPath  string `json:"execution_path"`
 	ConcurrencyStats
-	Provenance *ProvenanceRunConfig `json:"provenance,omitempty"`
-	Metadata   *MetadataRunConfig   `json:"metadata,omitempty"`
+	CreateOnlyRequested bool                 `json:"create_only_requested,omitempty"`
+	CreateOnlyVerified  *bool                `json:"create_only_verified,omitempty"`
+	Provenance          *ProvenanceRunConfig `json:"provenance,omitempty"`
+	Metadata            *MetadataRunConfig   `json:"metadata,omitempty"`
 }
 
 // SummaryRecord is the payload for gonimbus.reflow.summary.v1 JSONL records.
@@ -114,6 +116,8 @@ type SummaryRecord struct {
 	OnCollision   string `json:"on_collision"`
 	ExecutionPath string `json:"execution_path"`
 	ConcurrencyStats
+	CreateOnlyRequested     bool             `json:"create_only_requested,omitempty"`
+	CreateOnlyVerified      *bool            `json:"create_only_verified,omitempty"`
 	DestIfAbsentHonored     *bool            `json:"dest_ifabsent_honored"`
 	DestIfAbsentProbeStatus string           `json:"dest_ifabsent_probe_status,omitempty"`
 	ProbeErrorCode          string           `json:"probe_error_code,omitempty"`

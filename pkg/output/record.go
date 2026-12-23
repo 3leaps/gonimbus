@@ -222,6 +222,15 @@ const (
 	// ErrCodeAlreadyExists indicates a write was refused because the target exists.
 	ErrCodeAlreadyExists = "ALREADY_EXISTS"
 
+	// ErrCodeConditionalRequestConflict indicates a conditional write failed
+	// with HTTP 409 ConditionalRequestConflict under concurrent modification.
+	ErrCodeConditionalRequestConflict = "CONDITIONAL_REQUEST_CONFLICT"
+
+	// ErrCodeCreateOnlyUnverified indicates a create-only run refused before
+	// writing because destination or sidecar If-Absent semantics could not be
+	// verified.
+	ErrCodeCreateOnlyUnverified = "CREATE_ONLY_UNVERIFIED"
+
 	// ErrCodeInvalidInput indicates malformed or unsupported input data.
 	ErrCodeInvalidInput = "INVALID_INPUT"
 

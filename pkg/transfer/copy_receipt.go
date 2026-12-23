@@ -52,14 +52,49 @@ type CopyReceiptOptions struct {
 	Gate               CopyGate
 }
 
+const (
+	conditionalConflictMaxAttempts = 3
+	conditionalConflictBaseBackoff = 25 * time.Millisecond
+)
+
+func retryConditionalConflict(ctx context.Context, enabled bool, fn func() error) error {
+	maxAttempts := 1
+	if enabled {
+		maxAttempts = conditionalConflictMaxAttempts
+	}
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := conditionalConflictBaseBackoff * time.Duration(1<<(attempt-1))
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		err = fn()
+		if err == nil || !provider.IsConditionalRequestConflict(err) {
+			return err
+		}
+	}
+	return err
+}
+
 // CopyObjectWithReceipt streams an object using the same bounded upload and
 // phase-gate paths as CopyObject. It never issues a HEAD to fill receipt fields.
+// On conditional writes encountering HTTP 409 ConditionalRequestConflict, single
+// PUTs retry with the same precondition and multipart uploads restart from a
+// fresh upload (never retrying CompleteMultipartUpload in place), bounded by
+// conditionalConflictMaxAttempts.
 func CopyObjectWithReceipt(ctx context.Context, src, dst provider.Provider, srcKey, dstKey string, expectedSize int64, opts CopyReceiptOptions) (CopyReceipt, error) {
 	putter, ok := dst.(provider.ObjectPutter)
 	if !ok {
 		return CopyReceipt{}, errors.New("target provider does not support PutObject")
 	}
-	if hasPrecondition(opts.Upload.Precondition) {
+	condEnabled := hasPrecondition(opts.Upload.Precondition)
+	if condEnabled {
 		if _, ok := dst.(provider.ConditionalPutter); !ok {
 			return CopyReceipt{}, errors.New("target provider does not support conditional PutObject")
 		}
@@ -91,14 +126,16 @@ func CopyObjectWithReceipt(ctx context.Context, src, dst provider.Provider, srcK
 		return body, meta, nil
 	}
 	if expectedSize > 0 && shouldUseMultipart(expectedSize, uploadOpts.MultipartThreshold, putter) {
-		err := gate.Do(ctx, CopyStageCoupled, func(ctx context.Context) error {
-			body, meta, err := readSource(ctx)
-			if err != nil {
+		err := retryConditionalConflict(ctx, condEnabled, func() error {
+			return gate.Do(ctx, CopyStageCoupled, func(ctx context.Context) error {
+				body, meta, err := readSource(ctx)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = body.Close() }()
+				receipt.UploadResult, err = UploadReaderWithSize(ctx, putter, dstKey, body, meta.Size, uploadOpts)
 				return err
-			}
-			defer func() { _ = body.Close() }()
-			receipt.UploadResult, err = UploadReaderWithSize(ctx, putter, dstKey, body, meta.Size, uploadOpts)
-			return err
+			})
 		})
 		if err != nil {
 			return CopyReceipt{}, err
@@ -118,21 +155,26 @@ func CopyObjectWithReceipt(ctx context.Context, src, dst provider.Provider, srcK
 		return CopyReceipt{}, err
 	}
 	defer func() { _ = buffered.Close() }()
-	err = gate.Do(ctx, CopyStageDestWrite, func(ctx context.Context) error {
-		if shouldUseMultipart(buffered.size, uploadOpts.MultipartThreshold, putter) {
-			result, err := uploadMultipartKnownSize(ctx, putter, dstKey, buffered.Reader(), buffered.size, uploadOpts)
+	err = retryConditionalConflict(ctx, condEnabled, func() error {
+		if _, seekErr := buffered.Reader().Seek(0, io.SeekStart); seekErr != nil {
+			return fmt.Errorf("rewind retry buffer: %w", seekErr)
+		}
+		return gate.Do(ctx, CopyStageDestWrite, func(ctx context.Context) error {
+			if shouldUseMultipart(buffered.size, uploadOpts.MultipartThreshold, putter) {
+				result, err := uploadMultipartKnownSize(ctx, putter, dstKey, buffered.Reader(), buffered.size, uploadOpts)
+				if err != nil {
+					return err
+				}
+				receipt.UploadResult = result
+				return nil
+			}
+			result, err := putSingle(ctx, putter, dstKey, buffered.Reader(), buffered.size, uploadOpts)
 			if err != nil {
 				return err
 			}
-			receipt.UploadResult = result
+			receipt.UploadResult = UploadResult{Bytes: buffered.size, SHA256: buffered.sha256, ETag: result.ETag, Version: result.Version, Mode: "single"}
 			return nil
-		}
-		result, err := putSingle(ctx, putter, dstKey, buffered.Reader(), buffered.size, uploadOpts)
-		if err != nil {
-			return err
-		}
-		receipt.UploadResult = UploadResult{Bytes: buffered.size, SHA256: buffered.sha256, ETag: result.ETag, Version: result.Version, Mode: "single"}
-		return nil
+		})
 	})
 	if err != nil {
 		return CopyReceipt{}, err

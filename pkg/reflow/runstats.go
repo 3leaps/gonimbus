@@ -55,6 +55,8 @@ func (s *runStats) summary(destURI, collisionMode string, dryRun bool, capabilit
 		DryRun:                  dryRun,
 		OnCollision:             collisionMode,
 		ConcurrencyStats:        concurrency,
+		CreateOnlyRequested:     capability.CreateOnlyRequested,
+		CreateOnlyVerified:      capability.CreateOnlyVerified,
 		DestIfAbsentHonored:     capability.Honored,
 		DestIfAbsentProbeStatus: string(capability.ProbeStatus),
 		ProbeErrorCode:          capability.ProbeErrorCode,

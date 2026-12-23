@@ -23,6 +23,7 @@ import (
 	"github.com/3leaps/gonimbus/internal/reflowprobe"
 	"github.com/3leaps/gonimbus/pkg/opcheckpoint"
 	"github.com/3leaps/gonimbus/pkg/output"
+	"github.com/3leaps/gonimbus/pkg/preflight"
 	"github.com/3leaps/gonimbus/pkg/provider"
 	providerfile "github.com/3leaps/gonimbus/pkg/provider/file"
 	reflowpkg "github.com/3leaps/gonimbus/pkg/reflow"
@@ -115,6 +116,7 @@ var (
 	reflowResourceProbeForRun = reflowpkg.DefaultResourceProbe()
 	reflowDryRun              bool
 	reflowRequireSourceMatch  bool
+	reflowRequireCreateOnly   bool
 	reflowResume              bool
 	reflowResumeRun           string
 	reflowRunID               string
@@ -169,6 +171,7 @@ func init() {
 	transferReflowCmd.Flags().StringVar(&reflowMemoryBudget, "memory-budget", "", "Memory budget governing transfer retry buffering and concurrency sizing — not total process or provider-SDK memory (e.g. 8GiB; min 64MiB, max 4TiB; values above the detected memory limit are clamped to it; omitted: 25% of the detected limit)")
 	transferReflowCmd.Flags().BoolVar(&reflowDryRun, "dry-run", false, "Emit planned mappings without writing")
 	transferReflowCmd.Flags().BoolVar(&reflowRequireSourceMatch, "require-source-match", false, "Bind every source read to the expected input revision token via conditional/pinned read; refuse if the source provider lacks RevisionGetter or if an input line lacks a token")
+	transferReflowCmd.Flags().BoolVar(&reflowRequireCreateOnly, "require-create-only", false, "Refuse before any user-key write unless If-Absent create-only publication is verified for destination and sidecar roots; rejects overwrite, overwrite-if-source-newer, and quarantine modes; writes provenance sidecars conditionally with byte-compare on conflict")
 	transferReflowCmd.Flags().BoolVar(&reflowResume, "resume", false, "Resume an item-checkpoint run: re-supply the full original invocation plus the same --checkpoint path (do not combine with --resume-run)")
 	transferReflowCmd.Flags().StringVar(&reflowResumeRun, "resume-run", "", "Resume by operation run id from a resumable failure hint: restores checkpointed config and rejects foreground flags such as --checkpoint, --dest, or source args (use --resume + --checkpoint for an explicit DB path)")
 	transferReflowCmd.Flags().StringVar(&reflowRunID, "run-id", "", "Use a specific run id for a new run (default: a generated id). Must be a single safe identifier segment (letters, digits, '.', '-', '_'; no path separators or '..'). Provenance run.run_id and the checkpoint key derive from it; reusing an id targets that run's existing checkpoint")
@@ -346,6 +349,14 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	if collCfg.Mode == reflowCollisionOver && !reflowOverwrite {
 		return exitError(foundry.ExitInvalidArgument, "Overwrite not enabled", fmt.Errorf("--on-collision=overwrite requires --overwrite"))
 	}
+	if reflowRequireCreateOnly {
+		if reflowOverwrite {
+			return exitError(foundry.ExitInvalidArgument, "Invalid create-only configuration", fmt.Errorf("--require-create-only cannot be combined with --overwrite"))
+		}
+		if err := reflowpkg.RequireCreateOnlyCollisionMode(collCfg.Mode); err != nil {
+			return exitError(foundry.ExitInvalidArgument, "Invalid create-only configuration", err)
+		}
+	}
 	destSpec, err := parseReflowDest(reflowDest)
 	if err != nil {
 		return exitError(foundry.ExitInvalidArgument, "Invalid --dest URI", err)
@@ -436,6 +447,18 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	}
 	state := reflowStateStore(&sanitizingReflowStateStore{reflowStateStore: rawState})
 	defer func() { _ = state.Close() }()
+
+	if reflowResume {
+		cpCreateOnly, cpErr := state.RequireCreateOnly(ctx)
+		if cpErr != nil {
+			return exitError(foundry.ExitFileWriteError, "Failed to read checkpoint create-only state", cpErr)
+		}
+		if cpCreateOnly && !reflowRequireCreateOnly {
+			return emitReflowConfigError(ctx, w, "Checkpoint requires --require-create-only; refusing to resume without it", opcheckpoint.ErrIdentityMismatch, map[string]any{
+				"reason": "checkpoint_identity_mismatch",
+			})
+		}
+	}
 
 	var (
 		srcProv             provider.Provider
@@ -553,25 +576,160 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 			srcProviderIdentity = reflowSourceIdentity(preflightURI)
 		}
 	}
-	ifAbsentCapability := detectReflowIfAbsentCapability(ctx, dstProv, destSpec, collCfg, reflowDryRun)
-	if err := emitIfAbsentFallbackWarning(ctx, w, collCfg, destSpec, ifAbsentCapability); err != nil {
-		return exitError(foundry.ExitFileWriteError, "Failed to write IfAbsent fallback warning", err)
+	emitCLICreateOnlyRefusal := func(createOnlyErr *reflowpkg.CreateOnlyUnverifiedError) error {
+		term.markProviderSetupFailed()
+		code := reflowErrCode(createOnlyErr)
+		reason := reflowReasonForErr(createOnlyErr, code)
+		details := map[string]any{
+			"reason": reason,
+			"root":   createOnlyErr.Root,
+			"flag":   "--require-create-only",
+		}
+		if createOnlyErr.Provider != "" {
+			details["provider"] = createOnlyErr.Provider
+		}
+		// Never interpolate raw ProviderError text (which may carry bucket/key) into error.v1.
+		_ = emitReflowErrorWithCode(ctx, w, code, "", createOnlyErr.Error(), nil, details)
+		class := reflowClassForCode(code)
+		cause := &opcheckpoint.ErrorCause{
+			Code:        code,
+			Reason:      reason,
+			Message:     "create-only publication capability could not be verified",
+			Resumable:   false,
+			Disposition: reflowOperationCauseDispositionNoCheckpt,
+		}
+		_ = term.emit(cmd.OutOrStdout(), class, cause, nil, time.Now().UTC(), false)
+		return exitError(foundry.ExitFailure, "Create-only publication capability could not be verified", createOnlyErr)
 	}
-	if err := emitIfAbsentProbeCleanupWarning(ctx, w, collCfg, destSpec, ifAbsentCapability); err != nil {
-		return exitError(foundry.ExitFileWriteError, "Failed to write IfAbsent probe cleanup warning", err)
+
+	var ifAbsentCapability reflowIfAbsentCapability
+	if reflowRequireCreateOnly {
+		if destSpec.Provider == string(provider.ProviderFile) {
+			return emitCLICreateOnlyRefusal(&reflowpkg.CreateOnlyUnverifiedError{
+				Root:     "destination",
+				Provider: destSpec.Provider,
+				Code:     reflowpkg.ErrCodeCreateOnlyUnverified,
+				Reason:   "create_only_unsupported",
+			})
+		}
+		if provCfg.enabled() && provCfg.PlacementMode == provenancePlaceMirror && provCfg.SidecarRoot != nil && provCfg.SidecarRoot.Provider == string(provider.ProviderFile) {
+			return emitCLICreateOnlyRefusal(&reflowpkg.CreateOnlyUnverifiedError{
+				Root:     "sidecar",
+				Provider: provCfg.SidecarRoot.Provider,
+				Code:     reflowpkg.ErrCodeCreateOnlyUnverified,
+				Reason:   "create_only_unsupported",
+			})
+		}
+		if isObjectStoreProvider(destSpec.Provider) && !reflowpkg.IsCanonicalObjectStoreKeyPrefix(destSpec.Prefix) {
+			return emitCLICreateOnlyRefusal(&reflowpkg.CreateOnlyUnverifiedError{
+				Root:     "destination",
+				Provider: destSpec.Provider,
+				Code:     reflowpkg.ErrCodeCreateOnlyUnverified,
+				Reason:   "create_only_noncanonical_prefix",
+			})
+		}
+		if provCfg.enabled() && provCfg.PlacementMode == provenancePlaceMirror && provCfg.SidecarRoot != nil && isObjectStoreProvider(provCfg.SidecarRoot.Provider) && !reflowpkg.IsCanonicalObjectStoreKeyPrefix(provCfg.SidecarRoot.Prefix) {
+			return emitCLICreateOnlyRefusal(&reflowpkg.CreateOnlyUnverifiedError{
+				Root:     "sidecar",
+				Provider: provCfg.SidecarRoot.Provider,
+				Code:     reflowpkg.ErrCodeCreateOnlyUnverified,
+				Reason:   "create_only_noncanonical_prefix",
+			})
+		}
+		if reflowDryRun {
+			ifAbsentCapability = detectReflowIfAbsentCapability(ctx, dstProv, destSpec, collCfg, true)
+			ifAbsentCapability.FallbackActive = false
+			ifAbsentCapability.CreateOnlyRequested = true
+			ifAbsentCapability.CreateOnlyVerified = reflowpkg.BoolPtr(false)
+		} else {
+			isFileSidecarMirror := provCfg.enabled() && provCfg.PlacementMode == provenancePlaceMirror && provCfg.SidecarRoot != nil && provCfg.SidecarRoot.Provider == string(provider.ProviderFile)
+			if isFileSidecarMirror && provCfg.SidecarRoot.BaseDir != destSpec.BaseDir {
+				pNew, sErr := newDestProvider(ctx, provCfg.SidecarRoot, metaCfg, concurrencyCfg)
+				if sErr != nil {
+					term.markProviderSetupFailed()
+					return exitError(foundry.ExitExternalServiceUnavailable, "Failed to connect to provenance sidecar provider", sErr)
+				}
+				sidecarProv = pNew
+			} else {
+				sidecarProv = dstProv
+			}
+			destProbePrefix := reflowProbePrefix(destSpec)
+			var (
+				sidecarProbePrefix string
+				distinctSidecar    bool
+			)
+			if provCfg.enabled() && provCfg.PlacementMode == provenancePlaceMirror && provCfg.SidecarRoot != nil {
+				sidecarProbePrefix = reflowpkg.ProbePrefixForKeyPrefix(provCfg.SidecarRoot.Prefix)
+				distinctSidecar = isFileSidecarMirror || sidecarProbePrefix != destProbePrefix
+			}
+			needSidecarReadOnDst := provCfg.enabled() && !distinctSidecar
+			if capErr := reflowpkg.RequireCreateOnlyCapability(dstProv, needSidecarReadOnDst); capErr != nil {
+				return emitCLICreateOnlyRefusal(&reflowpkg.CreateOnlyUnverifiedError{
+					Root:     "destination",
+					Provider: destSpec.Provider,
+					Code:     reflowpkg.ErrCodeCreateOnlyUnverified,
+					Reason:   "create_only_unsupported",
+					Err:      capErr,
+				})
+			}
+			destCap, destRawErr := reflowpkg.ProbeIfAbsentForRoot(ctx, dstProv, destProbePrefix)
+			if err := emitIfAbsentProbeCleanupWarning(ctx, w, collCfg, destSpec, reflowIfAbsentCapabilityFromEngine(destCap)); err != nil {
+				return exitError(foundry.ExitFileWriteError, "Failed to write IfAbsent probe cleanup warning", err)
+			}
+			if destCap.ProbeStatus != preflight.IfAbsentProbeHonored {
+				return emitCLICreateOnlyRefusal(reflowpkg.BuildCreateOnlyRefusalError("destination", destSpec.Provider, destCap, destRawErr))
+			}
+			if distinctSidecar {
+				if capErr := reflowpkg.RequireCreateOnlyCapability(sidecarProv, true); capErr != nil {
+					return emitCLICreateOnlyRefusal(&reflowpkg.CreateOnlyUnverifiedError{
+						Root:     "sidecar",
+						Provider: provCfg.SidecarRoot.Provider,
+						Code:     reflowpkg.ErrCodeCreateOnlyUnverified,
+						Reason:   "create_only_unsupported",
+						Err:      capErr,
+					})
+				}
+				sidecarCap, sidecarRawErr := reflowpkg.ProbeIfAbsentForRoot(ctx, sidecarProv, sidecarProbePrefix)
+				if err := emitIfAbsentProbeCleanupWarningForRoot(ctx, w, collCfg, provCfg.SidecarRoot, reflowIfAbsentCapabilityFromEngine(sidecarCap), "sidecar"); err != nil {
+					return exitError(foundry.ExitFileWriteError, "Failed to write IfAbsent probe cleanup warning", err)
+				}
+				if sidecarCap.ProbeStatus != preflight.IfAbsentProbeHonored {
+					return emitCLICreateOnlyRefusal(reflowpkg.BuildCreateOnlyRefusalError("sidecar", provCfg.SidecarRoot.Provider, sidecarCap, sidecarRawErr))
+				}
+			}
+			// Bind the checkpoint to --require-create-only only after all enabled
+			// roots have been verified and before any user-key write begins.
+			if setErr := state.SetRequireCreateOnly(ctx, true); setErr != nil {
+				return exitError(foundry.ExitFileWriteError, "Failed to record checkpoint create-only state", setErr)
+			}
+			ifAbsentCapability = reflowIfAbsentCapabilityFromEngine(destCap)
+			ifAbsentCapability.CreateOnlyRequested = true
+			ifAbsentCapability.CreateOnlyVerified = reflowpkg.BoolPtr(true)
+			ifAbsentCapability.FallbackActive = false
+		}
+	} else {
+		ifAbsentCapability = detectReflowIfAbsentCapability(ctx, dstProv, destSpec, collCfg, reflowDryRun)
+		if err := emitIfAbsentFallbackWarning(ctx, w, collCfg, destSpec, ifAbsentCapability); err != nil {
+			return exitError(foundry.ExitFileWriteError, "Failed to write IfAbsent fallback warning", err)
+		}
+		if err := emitIfAbsentProbeCleanupWarning(ctx, w, collCfg, destSpec, ifAbsentCapability); err != nil {
+			return exitError(foundry.ExitFileWriteError, "Failed to write IfAbsent probe cleanup warning", err)
+		}
 	}
 
 	concurrencyLimiter.ResetOccupancyWindow()
 	_ = w.WriteAny(ctx, reflowpkg.RunRecordType, reflowpkg.RunRecord{
-		DestURI:          destURI,
-		CheckpointPath:   checkpointPath,
-		DryRun:           reflowDryRun,
-		Resume:           reflowResume,
-		Parallel:         reflowParallel,
-		ExecutionPath:    reflowpkg.ExecutionPathCLIPool,
-		ConcurrencyStats: concurrencyLimiter.Snapshot(),
-		Provenance:       provCfg.runConfig(),
-		Metadata:         metadataRunConfig(metaCfg),
+		DestURI:             destURI,
+		CheckpointPath:      checkpointPath,
+		DryRun:              reflowDryRun,
+		Resume:              reflowResume,
+		Parallel:            reflowParallel,
+		ExecutionPath:       reflowpkg.ExecutionPathCLIPool,
+		ConcurrencyStats:    concurrencyLimiter.Snapshot(),
+		CreateOnlyRequested: ifAbsentCapability.CreateOnlyRequested,
+		CreateOnlyVerified:  ifAbsentCapability.CreateOnlyVerified,
+		Provenance:          provCfg.runConfig(),
+		Metadata:            metadataRunConfig(metaCfg),
 	})
 	term.markStarted(jobID, reflowDryRun)
 
@@ -1207,15 +1365,24 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 							err = &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderType(destSpec.Provider), Key: dstKey, Err: provider.ErrAlreadyExists}
 						} else {
 							if ifAbsentCapability.FallbackActive {
-								stats.recordFallbackObject()
-								_, headErr := retryProbeHead(ctx, dst, dstKey)
-								switch {
-								case headErr == nil:
-									err = &provider.ProviderError{Op: "Head", Provider: provider.ProviderType(destSpec.Provider), Key: dstKey, Err: provider.ErrAlreadyExists}
-								case provider.IsNotFound(headErr):
-									bytes, err = copyObjectWithOptions(ctx, src, dst, task.SourceKey, dstKey, srcSize, putOptions, sourceRevision, expectedSourceETag, &receipt)
-								default:
-									err = headErr
+								if reflowRequireCreateOnly {
+									err = &reflowpkg.CreateOnlyUnverifiedError{
+										Root:     "destination",
+										Provider: destSpec.Provider,
+										Code:     reflowpkg.ErrCodeCreateOnlyUnverified,
+										Reason:   "create_only_unverified",
+									}
+								} else {
+									stats.recordFallbackObject()
+									_, headErr := retryProbeHead(ctx, dst, dstKey)
+									switch {
+									case headErr == nil:
+										err = &provider.ProviderError{Op: "Head", Provider: provider.ProviderType(destSpec.Provider), Key: dstKey, Err: provider.ErrAlreadyExists}
+									case provider.IsNotFound(headErr):
+										bytes, err = copyObjectWithOptions(ctx, src, dst, task.SourceKey, dstKey, srcSize, putOptions, sourceRevision, expectedSourceETag, &receipt)
+									default:
+										err = headErr
+									}
 								}
 							} else {
 								bytes, putResult, err = copyObjectConditionalWithOptions(ctx, src, dst, task.SourceKey, dstKey, srcSize, provider.PutPrecondition{IfAbsent: true}, putOptions, sourceRevision, expectedSourceETag, &receipt)
@@ -1276,14 +1443,18 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 								checkpointWriteFailed(werr)
 							}
 							if collCfg.Mode == reflowCollisionSkip || collCfg.Mode == reflowCollisionQuar || collCfg.Mode == reflowCollisionSrcNew {
-								sidecarRef, sidecarFatal := writeProvenanceSidecar(ctx, w, sidecarDst, provCfg, destSpec, task.withSourceMeta(srcETag, srcSize), destRel, dstKey, dstURI, dstMeta, reflowRewriteTo, "skipped.duplicate", jobID, collision)
-								if sidecarFatal {
+								sidecarRef, sidecarFailReason := writeProvenanceSidecarWithMode(ctx, w, sidecarDst, provCfg, destSpec, task.withSourceMeta(srcETag, srcSize), destRel, dstKey, dstURI, dstMeta, reflowRewriteTo, "skipped.duplicate", jobID, collision, reflowRequireCreateOnly)
+								if sidecarFailReason != "" {
 									noteRunError(errReflowSidecarWriteFailed)
-									if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: srcETag, SourceSize: srcSize, Status: "failed", ErrorCode: output.ErrCodeInternal, ErrorMessage: "provenance sidecar write failed"}); werr != nil {
+									sidecarErrCode := output.ErrCodeInternal
+									if sidecarFailReason == reflowpkg.ProvenanceSidecarConflictReason {
+										sidecarErrCode = output.ErrCodeAlreadyExists
+									}
+									if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: srcETag, SourceSize: srcSize, Status: "failed", Reason: sidecarFailReason, ErrorCode: sidecarErrCode, ErrorMessage: "provenance sidecar write failed"}); werr != nil {
 										checkpointWriteFailed(werr)
 									}
 									rec := task.withSourceMeta(srcETag, srcSize).reflowRecord(dstURI, dstKey, "failed")
-									rec.Reason = "provenance.write_failed"
+									rec.Reason = sidecarFailReason
 									rec.Provenance = sidecarRef
 									writeReflowRecord(ctx, recordWithCollision(rec, collision))
 									continue
@@ -1545,14 +1716,18 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 					checkpointWriteFailed(werr)
 				}
 				destMeta := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: dstKey, Size: bytes, ETag: putResult.ETag}}
-				sidecarRef, sidecarFatal := writeProvenanceSidecar(ctx, w, sidecarDst, provCfg, destSpec, task.withSourceMeta(srcETag, srcSize), destRel, dstKey, dstURI, destMeta, reflowRewriteTo, reflowActionForTask(task), jobID, collision)
-				if sidecarFatal {
+				sidecarRef, sidecarFailReason := writeProvenanceSidecarWithMode(ctx, w, sidecarDst, provCfg, destSpec, task.withSourceMeta(srcETag, srcSize), destRel, dstKey, dstURI, destMeta, reflowRewriteTo, reflowActionForTask(task), jobID, collision, reflowRequireCreateOnly)
+				if sidecarFailReason != "" {
 					noteRunError(errReflowSidecarWriteFailed)
-					if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: srcETag, SourceSize: srcSize, Status: "failed", ErrorCode: output.ErrCodeInternal, ErrorMessage: "provenance sidecar write failed"}); werr != nil {
+					sidecarErrCode := output.ErrCodeInternal
+					if sidecarFailReason == reflowpkg.ProvenanceSidecarConflictReason {
+						sidecarErrCode = output.ErrCodeAlreadyExists
+					}
+					if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: srcETag, SourceSize: srcSize, Status: "failed", Reason: sidecarFailReason, ErrorCode: sidecarErrCode, ErrorMessage: "provenance sidecar write failed"}); werr != nil {
 						checkpointWriteFailed(werr)
 					}
 					rec := task.withSourceMeta(srcETag, srcSize).reflowRecord(dstURI, dstKey, "failed")
-					rec.Reason = "provenance.write_failed"
+					rec.Reason = sidecarFailReason
 					rec.Bytes = bytes
 					rec.Provenance = sidecarRef
 					writeReflowRecord(ctx, recordWithCollision(rec, collision))

@@ -396,6 +396,47 @@ var reflowFlagMatrix = map[string]reflowFlagBehavior{
 			require.Contains(t, string(rec.Data), `"observed_etag":"src-etag"`)
 		}},
 	},
+	"require-create-only": {
+		note: "verifies If-Absent create-only capability across all write roots on both engine and cli-pool paths, emitting create_only_requested/create_only_verified and refusing before any user-key write when unverified",
+		engine: flagPathCell{disposition: flagHonored, probe: func(t *testing.T) {
+			env := newFlagProbeEnv(t)
+			stdout, err := env.run(t, "--require-create-only")
+			requireProbeComplete(t, stdout, err, reflowpkg.ExecutionPathEngine)
+			require.Empty(t, env.dst.putCalls)
+			run := requireRecord(t, stdout, reflowpkg.RunRecordType, "")
+			require.Contains(t, string(run.Data), `"create_only_requested":true`)
+			require.Contains(t, string(run.Data), `"create_only_verified":true`)
+			sum := requireRecord(t, stdout, reflowpkg.SummaryRecordType, "")
+			require.Contains(t, string(sum.Data), `"create_only_requested":true`)
+			require.Contains(t, string(sum.Data), `"create_only_verified":true`)
+
+			envRefuse := newFlagProbeEnv(t)
+			envRefuse.dst.ignoreIfAbsent = true
+			_, refuseErr := envRefuse.run(t, "--require-create-only")
+			require.Error(t, refuseErr)
+			_, wrote := envRefuse.dst.objects["data/source/file.xml"]
+			require.False(t, wrote)
+		}},
+		cliPool: flagPathCell{disposition: flagHonored, probe: func(t *testing.T) {
+			env := newFlagProbeEnv(t)
+			stdout, err := env.runPool(t, "--require-create-only")
+			requireProbeComplete(t, stdout, err, reflowpkg.ExecutionPathCLIPool)
+			require.Empty(t, env.dst.putCalls)
+			run := requireRecord(t, stdout, reflowpkg.RunRecordType, "")
+			require.Contains(t, string(run.Data), `"create_only_requested":true`)
+			require.Contains(t, string(run.Data), `"create_only_verified":true`)
+			sum := requireRecord(t, stdout, reflowpkg.SummaryRecordType, "")
+			require.Contains(t, string(sum.Data), `"create_only_requested":true`)
+			require.Contains(t, string(sum.Data), `"create_only_verified":true`)
+
+			envRefuse := newFlagProbeEnv(t)
+			envRefuse.dst.ignoreIfAbsent = true
+			_, refuseErr := envRefuse.runPool(t, "--require-create-only")
+			require.Error(t, refuseErr)
+			_, wrote := envRefuse.dst.objects["data/source/file.xml"]
+			require.False(t, wrote)
+		}},
+	},
 	"memory-budget": {
 		note: "operator budget replaces the fraction-derived memory budget; resolved before dispatch, shared by both paths; invalid values refuse before any provider work; values above the detected limit clamp to it with recorded source",
 		engine: flagPathCell{disposition: flagHonored, probe: func(t *testing.T) {

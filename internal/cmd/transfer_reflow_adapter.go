@@ -29,6 +29,7 @@ type transferReflowEnginePlan struct {
 	cfg     reflowpkg.Config
 	source  reflowpkg.Source
 	input   io.Reader
+	state   reflowStateStore
 	close   func()
 }
 
@@ -71,7 +72,7 @@ const (
 const maxReflowFirstRecordSniffBytes = 1 << 20
 
 func planTransferReflowEngineAdapter(ctx context.Context, input io.Reader, firstClass firstRecordClass, positionalSource string, destSpec *reflowDestSpec, dst provider.Provider, collCfg collisionConfig, metaCfg reflowMetadataConfig, provCfg provenanceConfig, concurrencyCfg reflowpkg.ConcurrencyConfig, state reflowStateStore, jobID string) transferReflowEnginePlan {
-	plan := transferReflowEnginePlan{input: input}
+	plan := transferReflowEnginePlan{input: input, state: state}
 	// A positional argument selects a source shape. Every object-store shape —
 	// exact object, prefix, and pattern — is migrated; a file tree still falls
 	// through to the CLI pool.
@@ -175,6 +176,7 @@ func planTransferReflowEngineAdapter(ctx context.Context, input io.Reader, first
 		DryRun:             reflowDryRun,
 		ReadOnly:           IsReadOnly(),
 		RequireSourceMatch: reflowRequireSourceMatch,
+		RequireCreateOnly:  reflowRequireCreateOnly,
 		Metadata:           metaCfg,
 		Provenance:         provCfg.enginePlan(jobID),
 		Checkpoint:         checkpointAdapter(state, reflowResume),
@@ -389,6 +391,22 @@ func runEnabledTransferReflowEngine(
 		}
 		return emitReflowConfigError(ctx, w, "Source provider does not support pinned revision reads", replayErr, details)
 	}
+	var createOnlyErr *reflowpkg.CreateOnlyUnverifiedError
+	if errors.As(runErr, &createOnlyErr) {
+		code := reflowErrCode(createOnlyErr)
+		reason := reflowReasonForErr(createOnlyErr, code)
+		details := map[string]any{
+			"reason": reason,
+			"root":   createOnlyErr.Root,
+			"flag":   "--require-create-only",
+		}
+		if createOnlyErr.Provider != "" {
+			details["provider"] = createOnlyErr.Provider
+		}
+		// Never interpolate raw ProviderError text (which may carry bucket/key) into error.v1.
+		_ = emitReflowErrorWithCode(ctx, w, code, "", createOnlyErr.Error(), nil, details)
+		return exitError(foundry.ExitFailure, "Create-only publication capability could not be verified", createOnlyErr)
+	}
 	return transferReflowEngineTerminalError(runErr)
 }
 
@@ -405,6 +423,7 @@ func runTransferReflowViaEngine(ctx context.Context, plan transferReflowEnginePl
 		checkpointPath: checkpointPath,
 		resume:         resume,
 		metadata:       metadataRunConfig(metaCfg),
+		state:          plan.state,
 	}
 	runner, err := reflowpkg.NewRunner(plan.cfg)
 	if err != nil {
@@ -439,9 +458,17 @@ type transferReflowEventSink struct {
 	checkpointPath string
 	resume         bool
 	metadata       *reflowpkg.MetadataRunConfig
+	state          reflowStateStore
 }
 
 func (s transferReflowEventSink) OnRun(ctx context.Context, rec reflowpkg.RunRecord) error {
+	// Bind the checkpoint to --require-create-only only after pre-write
+	// capability checks and live probes have succeeded (before any worker writes).
+	if s.state != nil && !rec.DryRun && rec.CreateOnlyRequested && rec.CreateOnlyVerified != nil && *rec.CreateOnlyVerified {
+		if err := s.state.SetRequireCreateOnly(ctx, true); err != nil {
+			return fmt.Errorf("record checkpoint create-only state: %w", err)
+		}
+	}
 	rec.CheckpointPath = s.checkpointPath
 	rec.Resume = s.resume
 	// Provenance is authored by the engine from the validated plan

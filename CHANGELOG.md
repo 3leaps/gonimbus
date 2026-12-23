@@ -15,7 +15,18 @@ changes.
 
 ## [Unreleased]
 
+### Library API
+
+- Additive Stable export in `pkg/provider`: added `ErrConditionalRequestConflict` sentinel and `IsConditionalRequestConflict(error) bool` helper to distinguish S3 HTTP `409 ConditionalRequestConflict` from `ErrAlreadyExists` and `ErrPreconditionFailed` (non-breaking).
+
+### Added
+
+- **Create-only publication mode (`transfer reflow --require-create-only`, `reflow.Config.RequireCreateOnly`):** opt-in mode that verifies declared/callable conditional-write support (including conditional multipart completion on multipart-capable providers) and live `If-Absent` semantics across every enabled destination and mirrored sidecar prefix before any user-key write, refusing fail-closed with typed `gonimbus.operation.error.v1` (`CREATE_ONLY_UNVERIFIED` or preserved credential/auth/transport codes) instead of falling back to HEAD-then-PUT. Accepts `skip-if-duplicate` and `fail`, rejects `--overwrite`, `overwrite`, `overwrite-if-source-newer`, and `quarantine`, writes provenance sidecars conditionally with frozen bytes and bounded byte-exact conflict comparison (`provenance.sidecar_conflict`, `provenance.sidecar_compare_failed`, and `provenance.sidecar_conditional_conflict` all fail closed under both `warn` and `fail`), emits `create_only_requested` / `create_only_verified` on run and summary records, and binds the policy into checkpoint state and `--resume` / `--resume-run` restoration. Without the opt-in, existing behavior, records, and goldens are unchanged (aside from the shared HTTP `409` retry behavior noted below).
+- **S3 HTTP `409` (`ConditionalRequestConflict`) handling:** distinguishes HTTP `409` from `412` / `ALREADY_EXISTS` with closed code `CONDITIONAL_REQUEST_CONFLICT` (`conditional_request_conflict`), plus bounded conditional single-PUT retries and full multipart upload restarts after abort across all preconditioned copies (both with and without `--require-create-only`).
+
 ### Changed
+
+- **Structured S3 conditional-write error classification:** `pkg/provider/s3` now classifies `409 ConditionalRequestConflict` and `412 PreconditionFailed` strictly from structured S3 API error codes and HTTP status codes rather than free-form error-message text (applies both with and without `--require-create-only`, preventing transport or 403 error text containing `PreconditionFailed` or `409` from upgrading to `AlreadyExists` or `ConditionalRequestConflict`).
 
 - **If-Absent probe cleanup isolation (`transfer reflow`):** `preflight.ProbeIfAbsentSemantics` now preserves proven `honored` and `not_honored` outcomes independently of cleanup `DeleteObject` failures, and reports cleanup status separately (`CleanupStatus`, relative `CleanupKey`, `CleanupErr`). Credentials that cannot delete now take the conditional write path on stores that honor `If-None-Match: *` instead of degrading to HEAD-then-PUT fallback with `REFLOW_IFABSENT_FALLBACK_ACTIVE`, and emit a separate `REFLOW_IFABSENT_PROBE_CLEANUP_FAILED` warning carrying the leftover key relative to `<dest>/.gonimbus-preflight/` plus closed classifier fields (`probe_cleanup_error_code`, `probe_cleanup_error_reason`). Runs whose probe cleanup succeeds remain byte-identical; providers without `ObjectDeleter` remain distinct (`inconclusive` with `CleanupStatus: "unsupported"` before creating any probe object).
 

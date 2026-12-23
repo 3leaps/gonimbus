@@ -130,7 +130,8 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 			source_root TEXT,
 			source_uri TEXT,
 			opcheckpoint_operation TEXT,
-			opcheckpoint_config_fingerprint TEXT
+			opcheckpoint_config_fingerprint TEXT,
+			require_create_only INTEGER NOT NULL DEFAULT 0
 		);`,
 		`INSERT OR IGNORE INTO reflow_meta (id, schema_version, created_at) VALUES (1, ?, ?);`,
 		`CREATE TABLE IF NOT EXISTS reflow_items (
@@ -237,6 +238,7 @@ func (s *Store) ensureSchema(ctx context.Context) error {
 		`ALTER TABLE reflow_meta ADD COLUMN source_uri TEXT;`,
 		`ALTER TABLE reflow_meta ADD COLUMN opcheckpoint_operation TEXT;`,
 		`ALTER TABLE reflow_meta ADD COLUMN opcheckpoint_config_fingerprint TEXT;`,
+		`ALTER TABLE reflow_meta ADD COLUMN require_create_only INTEGER NOT NULL DEFAULT 0;`,
 		`ALTER TABLE reflow_items ADD COLUMN unit_key TEXT;`,
 	} {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column") {
@@ -317,6 +319,38 @@ func (s *Store) OperationCheckpointFingerprint(ctx context.Context, operation st
 		return "", fmt.Errorf("operation checkpoint identity not found for %s", operation)
 	}
 	return fingerprint, nil
+}
+
+// SetRequireCreateOnly records whether this checkpoint requires
+// --require-create-only on resume. Once enabled, callers resuming this
+// checkpoint must not silently downgrade to an opt-out run.
+func (s *Store) SetRequireCreateOnly(ctx context.Context, required bool) error {
+	val := 0
+	if required {
+		val = 1
+	}
+	return s.writer.exec(ctx, `
+		UPDATE reflow_meta
+		SET require_create_only = ?
+		WHERE id = 1
+	`, val)
+}
+
+// RequireCreateOnly reports whether this checkpoint was bound to
+// --require-create-only. Legacy checkpoints default to false.
+func (s *Store) RequireCreateOnly(ctx context.Context) (bool, error) {
+	var val int
+	err := s.writer.query(ctx, func(ctx context.Context, conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, `
+			SELECT COALESCE(require_create_only, 0)
+			FROM reflow_meta
+			WHERE id = 1
+		`).Scan(&val)
+	})
+	if err != nil {
+		return false, err
+	}
+	return val != 0, nil
 }
 
 func (s *Store) ItemDone(ctx context.Context, sourceURI, destURI string) (bool, string, error) {

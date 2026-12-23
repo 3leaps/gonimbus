@@ -548,14 +548,18 @@ or read-only runs) so consumers can classify the failure without parsing
 free-text `probe_error`. Cross-process create-if-absent atomicity remains limited
 by the destination.
 
-The probe runs under `<dest>/.gonimbus-preflight/` using a unique zero-byte key
-(`ifabsent-<uuid>`) per run (`PutObjectConditional` IfAbsent + `DeleteObject`).
-A failed cleanup `DeleteObject` no longer invalidates a proven `honored` or
-`not_honored` result: when `honored`, the run stays on the conditional write
-path without emitting `REFLOW_IFABSENT_FALLBACK_ACTIVE`, and reports the
-leftover relative key via `REFLOW_IFABSENT_PROBE_CLEANUP_FAILED`. See the
-[transfer guide](transfer.md) for scoped delete permissions and lifecycle expiry
-guidance on `<dest>/.gonimbus-preflight/`.
+The probe runs under `<dest>/.gonimbus-preflight/` (or `.gonimbus-preflight/`
+at bucket root when the destination prefix is empty) using a unique zero-byte
+key (`ifabsent-<uuid>`) per run (`PutObjectConditional` IfAbsent +
+`DeleteObject`). A failed cleanup `DeleteObject` no longer invalidates a proven
+`honored` or `not_honored` result: when `honored`, the run stays on the
+conditional write path without emitting `REFLOW_IFABSENT_FALLBACK_ACTIVE`, and
+reports the leftover relative key via `REFLOW_IFABSENT_PROBE_CLEANUP_FAILED`.
+To refuse before any user-key write instead of falling back—and to write
+provenance sidecars with `If-Absent` and compare-never-replace conflict
+handling—pass `--require-create-only`. See the [transfer guide](transfer.md) for
+scoped delete permissions, lifecycle expiry guidance on
+`<dest>/.gonimbus-preflight/`, and full `--require-create-only` semantics.
 
 `overwrite-if-source-newer` resolves a real conflict with an `If-Match` (ETag)
 conditional overwrite, so its concurrent-mutation guard assumes the destination

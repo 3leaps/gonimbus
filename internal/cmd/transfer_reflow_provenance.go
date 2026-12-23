@@ -237,8 +237,13 @@ func (e poolProvenanceEmitter) EmitProvenanceError(ctx context.Context, key, mes
 // shared pkg/reflow authority, so the command pool and the engine emit
 // byte-identical sidecar objects and apply one policy.
 func writeProvenanceSidecar(ctx context.Context, w *output.JSONLWriter, sidecarDst provider.Provider, cfg provenanceConfig, destSpec *reflowDestSpec, task reflowTask, destRel string, destKey string, destURI string, destMeta *provider.ObjectMeta, rewriteTemplate string, action string, jobID string, collision *reflowpkg.CollisionInfo) (*reflowpkg.ProvenanceRef, bool) {
+	ref, failReason := writeProvenanceSidecarWithMode(ctx, w, sidecarDst, cfg, destSpec, task, destRel, destKey, destURI, destMeta, rewriteTemplate, action, jobID, collision, false)
+	return ref, failReason != ""
+}
+
+func writeProvenanceSidecarWithMode(ctx context.Context, w *output.JSONLWriter, sidecarDst provider.Provider, cfg provenanceConfig, destSpec *reflowDestSpec, task reflowTask, destRel string, destKey string, destURI string, destMeta *provider.ObjectMeta, rewriteTemplate string, action string, jobID string, collision *reflowpkg.CollisionInfo, requireCreateOnly bool) (*reflowpkg.ProvenanceRef, string) {
 	if !cfg.enabled() {
-		return nil, false
+		return nil, ""
 	}
 	sidecarKey := buildProvenanceSidecarKey(cfg, destSpec, destRel, destKey)
 	sidecarURI := buildProvenanceSidecarURI(cfg, destSpec, sidecarKey)
@@ -260,13 +265,26 @@ func writeProvenanceSidecar(ctx context.Context, w *output.JSONLWriter, sidecarD
 		in.DestETag = destMeta.ETag
 		in.DestSize = destMeta.Size
 	}
+	if requireCreateOnly {
+		ref, failReason, emitErr := reflowpkg.WriteProvenanceSidecarCreateOnly(ctx, reflowpkg.ProvenanceConditionalPutViaProvider(sidecarDst), reflowpkg.ProvenanceGetViaProvider(sidecarDst), jobID, reflowToolVersion(), reflowpkg.ProvenanceNow(), "transfer_reflow", cfg.OnWriteError, sidecarKey, sidecarURI, destURI, in, poolProvenanceEmitter{w: w})
+		if failReason != "" {
+			return ref, failReason
+		}
+		if emitErr != nil {
+			return ref, reflowpkg.ProvenanceWriteFailedReason
+		}
+		return ref, ""
+	}
 	// mode="transfer_reflow" (underscore) matches the pool's historical details
 	// label exactly; do not use operationTransferReflow ("transfer-reflow").
 	ref, sidecarFatal, emitErr := reflowpkg.WriteProvenanceSidecar(ctx, reflowpkg.ProvenancePutViaProvider(sidecarDst), jobID, reflowToolVersion(), reflowpkg.ProvenanceNow(), "transfer_reflow", cfg.OnWriteError, sidecarKey, sidecarURI, destURI, in, poolProvenanceEmitter{w: w})
 	// A warn/error whose record could not be delivered must not let the caller
 	// proceed to a success terminal: fold an undelivered event into the
 	// fatal signal so the item is reported failed rather than silently completed.
-	return ref, sidecarFatal || emitErr != nil
+	if sidecarFatal || emitErr != nil {
+		return ref, reflowpkg.ProvenanceWriteFailedReason
+	}
+	return ref, ""
 }
 
 func buildProvenanceSidecarKey(cfg provenanceConfig, destSpec *reflowDestSpec, destRel string, destKey string) string {

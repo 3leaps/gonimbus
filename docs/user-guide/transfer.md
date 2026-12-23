@@ -691,12 +691,19 @@ independently of cleanup:
   probe prefix (`probe_cleanup_key: "ifabsent-<uuid>"`), and the closed
   classifier fields `probe_cleanup_error_code` and `probe_cleanup_error_reason`
   (no bucket name, endpoint, or absolute key).
-- **Scoped delete or lifecycle expiry:** a failed cleanup leaves one zero-byte
-  object per run under `<dest>/.gonimbus-preflight/`. Operators using
-  credentials without bucket-wide delete permission can either scope delete
-  permission strictly to `<dest>/.gonimbus-preflight/*`, or configure an object
-  lifecycle expiration rule on `<dest>/.gonimbus-preflight/` (for example,
-  1-day expiry) to reap leftover probe objects automatically.
+- **Scoped delete or lifecycle expiry:** a failed cleanup may leave one
+  zero-byte object per run under `<dest>/.gonimbus-preflight/` (or
+  `.gonimbus-preflight/` at the bucket root when the destination prefix is
+  empty). If the first create fails ambiguously (for example, a timeout or lost
+  connection after the store accepted the write), no cleanup is attempted and
+  no cleanup warning is emitted, so a zero-byte probe object may still exist
+  there. Operators using credentials without bucket-wide delete permission can
+  either scope delete permission strictly to `<dest>/.gonimbus-preflight/*` (or
+  `.gonimbus-preflight/*` for an empty destination prefix), or configure an
+  object lifecycle expiration rule on `<dest>/.gonimbus-preflight/` (or
+  `.gonimbus-preflight/` at bucket root, for example 1-day expiry) to reap
+  leftover probe objects automatically—covering both failed cleanups and
+  ambiguous first-create failures.
 - **Provider without delete support:** a provider implementation that does not
   support `ObjectDeleter` is distinct from a runtime delete denial — the probe
   returns `inconclusive` (`CleanupStatus: "unsupported"`) before creating any
@@ -732,6 +739,106 @@ and `probe_error_code` is omitted. When the probe succeeds (`honored`, or
 `probe_error_reason` are omitted. Downstream consumers should match the closed
 `probe_error_code` and `probe_error_reason` fields rather than parsing the
 free-text `probe_error` message.
+
+### Create-Only Publication (`--require-create-only`)
+
+Pass `--require-create-only` (`Config.RequireCreateOnly` in `pkg/reflow`) when a
+run must **never** replace an existing user object or provenance sidecar and
+must refuse up front rather than falling back to HEAD-then-PUT.
+
+**Guarantee and required option set:**
+
+- Combine `--require-create-only` with `--on-collision=skip-if-duplicate`
+  (default) or `--on-collision=fail`, plus optional `--provenance=sidecar`.
+  Under this option set, every user-object publication (including multipart
+  completion) and every provenance sidecar write carries an `If-Absent`
+  (`If-None-Match: *` / generation `DoesNotExist`) precondition.
+- Contradictory modes are refused at startup before any I/O: `--overwrite`,
+  `--on-collision=overwrite`, `--on-collision=overwrite-if-source-newer`
+  (`If-Match` permits replacement), and `--on-collision=quarantine`.
+- **Outside the publication guarantee:** multipart part uploads (`UploadPart`
+  does not publish a key) and the preflight probe's zero-byte conditional PUT
+  and `DeleteObject` under `<dest>/.gonimbus-preflight/` (or
+  `.gonimbus-preflight/` when the destination prefix is empty) still occur.
+
+**Pre-write verification across all enabled roots:**
+
+- Before any user-key write, Gonimbus verifies declared capabilities and
+  callable interfaces (`ConditionalCapabilityReporter` with `IfAbsent`,
+  `ConditionalPutter`, `ObjectGetter` when provenance sidecars are enabled, and
+  `ConditionalMultipartCompletion` + `ConditionalMultipartCompleter` whenever
+  the provider implements `MultipartUploader`) and runs the live If-Absent
+  probe on **every distinct write root/prefix**—the destination prefix and any
+  mirrored sidecar prefix (even within the same bucket, as prefixes can carry
+  different policies). `file://` destinations and `file://` mirrored sidecar
+  roots are refused up front (`CREATE_ONLY_UNVERIFIED` /
+  `create_only_unsupported`) because local filesystem auxiliary metadata
+  sidecar handling uses unconditional unlink/rename rather than create-only
+  publication.
+- If any enabled root is unsupported, `not_honored`, or `inconclusive`, the run
+  refuses before writing any user key or sidecar: exits non-zero and emits a
+  typed `gonimbus.operation.error.v1` record preserving closed credential/auth/
+  transport codes when present, or `CREATE_ONLY_UNVERIFIED` (`create_only_not_honored`,
+  `create_only_unsupported`, `create_only_noncanonical_prefix`, `mutation_disabled`,
+  or `create_only_unverified`). If the probe created
+  a probe object whose cleanup failed before refusal,
+  `REFLOW_IFABSENT_PROBE_CLEANUP_FAILED` is still emitted.
+- **Endpoint trust boundary for multipart:** the small zero-byte probe exercises
+  single-PUT If-Absent. Reachable multipart paths require provider declaration
+  and callable `ConditionalMultipartCompleter`; remote endpoint enforcement of
+  `If-None-Match: *` on `CompleteMultipartUpload` remains part of the endpoint
+  trust boundary.
+- **Dry-run and read-only:** `--dry-run` performs no live create-only proof and
+  reports `create_only_requested: true`, `create_only_verified: false` in
+  `gonimbus.reflow.run.v1` and `gonimbus.reflow.summary.v1`. Verified live runs
+  report `create_only_requested: true`, `create_only_verified: true`. Without
+  `--require-create-only`, both fields are omitted.
+- **Checkpoint and resume:** `--require-create-only` is bound into the
+  checkpoint config fingerprint and restored by `--resume-run`. Resuming a
+  create-only checkpoint without `--require-create-only` is refused as an
+  identity mismatch, and every live resume re-probes all enabled roots.
+
+**Conditional sidecars and byte-compare rule:**
+
+- Under `--require-create-only`, provenance sidecars are marshaled once per
+  logical write (frozen bytes across any retry) and written with `If-Absent`.
+- If a sidecar already exists, Gonimbus never replaces it: it reads the existing
+  sidecar (bounded to the expected payload size + 1 byte) and compares exact
+  bytes. Identical bytes count as written. Different bytes fail the item with
+  closed reason `provenance.sidecar_conflict`, an unreadable or unverifiable
+  comparison fails the item with `provenance.sidecar_compare_failed`, and
+  exhausted HTTP `409` conditional conflict retries fail the item with
+  `provenance.sidecar_conditional_conflict`—**all three fail
+  closed even under `--provenance-on-write-error warn`**, leaving the landed
+  object and existing sidecar untouched.
+- **Resume and re-run consequence:** because `run.ts` uses the write timestamp
+  per logical write, a resume that re-drives an item whose sidecar was written
+  before checkpointing—or a plain re-run into the same sidecar root where an
+  already-landed object resolves as `skipped.duplicate`—will observe different
+  sidecar bytes and fail that item with `provenance.sidecar_conflict` for
+  operator inspection.
+
+**Concurrent writers and HTTP 409 (`ConditionalRequestConflict`):**
+
+- Create-only prevents replacement, not late publication into an empty key: a
+  stalled or killed attempt can still win an unoccupied key before a newer
+  attempt writes. Downstream runners must reconcile content and attempt
+  ownership (for example via attempt-isolated staging and conditional manifest
+  publication) before promoting or retrying.
+- S3 conditional writes can return HTTP `409` (`ConditionalRequestConflict`)
+  under concurrent operations; Gonimbus never maps `409` to `ALREADY_EXISTS`.
+  Single conditional PUTs perform bounded retries with the same precondition,
+  and conditional multipart uploads restart from a fresh multipart upload after
+  aborting the conflicted upload (configure a bucket lifecycle rule for
+  incomplete multipart uploads alongside `.gonimbus-preflight/` expiry in case
+  an abort fails during a restart). Because multipart `409` restarts re-read the
+  source object, `--require-create-only` alone permits a mutated same-sized
+  source in unpinned mode; pair with `--require-source-match` (and an immutable
+  source version where supported) for deterministic replay, while still keeping
+  downstream attempt reconciliation. If retries are exhausted, the failure is
+  classified with closed code `CONDITIONAL_REQUEST_CONFLICT` and reason
+  `conditional_request_conflict` (or `provenance.sidecar_conditional_conflict`
+  on provenance sidecars).
 
 For `quarantine`, provide a relative collision prefix:
 
@@ -1040,11 +1147,14 @@ Suffixes must start with a dot, must not contain `/`, and must not look like glo
 
 Sidecars are written after the main object, inside the same per-destination-key
 section as the land, so a **successfully written** sidecar describes the same
-operation as the final object even when several sources fan in on one key. A
-sidecar write is an unconditional PUT with no invalidation, so if a **replacement**
-sidecar write fails, the prior sidecar remains: after a sidecar write failure the
-durable sidecar may be absent **or stale** (still describe a superseded operation).
-With `--provenance-on-write-error warn` (default), a sidecar write failure emits a
+operation as the final object even when several sources fan in on one key. By
+default (without `--require-create-only`), a sidecar write is an unconditional
+PUT with no invalidation, so if a **replacement** sidecar write fails, the prior
+sidecar remains: after a sidecar write failure the durable sidecar may be absent
+**or stale** (still describe a superseded operation). With
+`--require-create-only`, sidecars are written conditionally with `If-Absent` and
+existing sidecars are never replaced—see [Create-Only Publication](#create-only-publication---require-create-only)
+above. With `--provenance-on-write-error warn` (default), a sidecar write failure emits a
 `gonimbus.warning.v1` record and reflow continues — so under `warn`, a sidecar is
 **not guaranteed** to be present or current after a `complete`. The item is already
 acknowledged complete, so a resume does not re-drive it: an absent or stale sidecar
