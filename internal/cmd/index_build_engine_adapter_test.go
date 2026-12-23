@@ -1494,6 +1494,7 @@ func withIndexBuildExperimentalEngineTestState(t *testing.T) func() {
 	oldFormat := indexBuildFormat
 	oldExperimentalEngine := indexBuildExperimentalEngine
 	oldJSON := indexBuildJSON
+	oldNoDiagnostics := indexBuildNoDiagnostics
 	oldIdentityGuardHook := indexBuildAfterIdentityGuard
 	oldAckParent := indexBuildAckLossParent
 	oldAckPlan := indexBuildAckLossPlan
@@ -1520,6 +1521,7 @@ func withIndexBuildExperimentalEngineTestState(t *testing.T) func() {
 		indexBuildFormat = oldFormat
 		indexBuildExperimentalEngine = oldExperimentalEngine
 		indexBuildJSON = oldJSON
+		indexBuildNoDiagnostics = oldNoDiagnostics
 		indexBuildAfterIdentityGuard = oldIdentityGuardHook
 		indexBuildAckLossParent = oldAckParent
 		indexBuildAckLossPlan = oldAckPlan
@@ -1547,6 +1549,7 @@ func withIndexBuildExperimentalEngineTestState(t *testing.T) func() {
 		indexBuildFormat = "durable"
 		indexBuildExperimentalEngine = false
 		indexBuildJSON = false
+		indexBuildNoDiagnostics = false
 		indexBuildAfterIdentityGuard = nil
 		indexBuildAckLossParent = ""
 		indexBuildAckLossPlan = ""

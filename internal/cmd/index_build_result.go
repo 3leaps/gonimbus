@@ -51,6 +51,7 @@ type indexBuildResultRecord struct {
 	ObjectsIngested     *int64                            `json:"objects_ingested,omitempty"`
 	ManifestSHA256      string                            `json:"manifest_sha256,omitempty"`
 	Verification        *indexBuildBothVerificationRecord `json:"verification,omitempty"`
+	Diagnostics         *indexBuildDiagnosticsRecord      `json:"diagnostics,omitempty"`
 }
 
 // indexBuildBothVerificationRecord reports the run-scoped SQLite

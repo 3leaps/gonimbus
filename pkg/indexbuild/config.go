@@ -228,6 +228,8 @@ type Config struct {
 	RunStartedAt         time.Time
 	ManifestCreatedAt    time.Time
 	Clock                Clock
+	CollectDiagnostics   bool
+	MonotonicClock       crawler.MonotonicClock
 	TargetRowsPerSegment int
 	// Spill is host/operator capacity configuration for the durable streaming
 	// merge's scratch workspace. Zero values select the substrate defaults.
@@ -335,6 +337,8 @@ type RetryConfig struct {
 	RunStartedAt         time.Time
 	ManifestCreatedAt    time.Time
 	Clock                Clock
+	CollectDiagnostics   bool
+	MonotonicClock       crawler.MonotonicClock
 	TargetRowsPerSegment int
 	// Spill follows Config.Spill semantics for public Retry.
 	Spill             SpillConfig
