@@ -15,6 +15,14 @@ changes.
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-23
+
+**Create-only publication mode (`transfer reflow --require-create-only`), S3 HTTP `409` (`ConditionalRequestConflict`) handling and structured `409`/`412` classification, If-Absent probe cleanup isolation, and opt-out `index build` receipt phase timing and listing diagnostics.**
+
+Adds verified create-only (`If-Absent`) publication across user objects and provenance sidecars with symmetric checkpoint binding and typed fail-closed refusal; distinguishes S3 HTTP `409 ConditionalRequestConflict` with bounded single-PUT retries and multipart restarts while classifying `409`/`412` strictly from structured S3 API and HTTP status codes; preserves proven If-Absent probe outcomes independently of cleanup `DeleteObject` failures; and adds default-on metadata-only `diagnostics` (opt out via `--no-diagnostics`) to `gonimbus.index.build_result.v1` receipts without changing listing, concurrency, retry, manifest, or exit behavior.
+
+See [`docs/releases/v0.6.3.md`](docs/releases/v0.6.3.md) for the release notes.
+
 ### Library API
 
 - Additive Stable export in `pkg/provider`: added `ErrConditionalRequestConflict` sentinel and `IsConditionalRequestConflict(error) bool` helper to distinguish S3 HTTP `409 ConditionalRequestConflict` from `ErrAlreadyExists` and `ErrPreconditionFailed` (non-breaking).
@@ -28,7 +36,6 @@ changes.
 ### Changed
 
 - **Structured S3 conditional-write error classification:** `pkg/provider/s3` now classifies `409 ConditionalRequestConflict` and `412 PreconditionFailed` strictly from structured S3 API error codes and HTTP status codes rather than free-form error-message text (applies both with and without `--require-create-only`, preventing transport or 403 error text containing `PreconditionFailed` or `409` from upgrading to `AlreadyExists` or `ConditionalRequestConflict`).
-
 - **If-Absent probe cleanup isolation (`transfer reflow`):** `preflight.ProbeIfAbsentSemantics` now preserves proven `honored` and `not_honored` outcomes independently of cleanup `DeleteObject` failures, and reports cleanup status separately (`CleanupStatus`, relative `CleanupKey`, `CleanupErr`). Credentials that cannot delete now take the conditional write path on stores that honor `If-None-Match: *` instead of degrading to HEAD-then-PUT fallback with `REFLOW_IFABSENT_FALLBACK_ACTIVE`, and emit a separate `REFLOW_IFABSENT_PROBE_CLEANUP_FAILED` warning carrying the leftover key relative to `<dest>/.gonimbus-preflight/` plus closed classifier fields (`probe_cleanup_error_code`, `probe_cleanup_error_reason`). Runs whose probe cleanup succeeds remain byte-identical; providers without `ObjectDeleter` remain distinct (`inconclusive` with `CleanupStatus: "unsupported"` before creating any probe object).
 
 ## [0.6.2] - 2026-12-18
@@ -2451,7 +2458,11 @@ Initial public release of Gonimbus - a Go-first library + CLI + server for large
 - ADR-0001: Embedded assets over directory walking
 - ADR-0002: Pathfinder boundary constraints in tests
 
-[Unreleased]: https://github.com/3leaps/gonimbus/compare/v0.5.4...HEAD
+[Unreleased]: https://github.com/3leaps/gonimbus/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/3leaps/gonimbus/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/3leaps/gonimbus/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/3leaps/gonimbus/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/3leaps/gonimbus/compare/v0.5.4...v0.6.0
 [0.5.4]: https://github.com/3leaps/gonimbus/compare/v0.5.3...v0.5.4
 [0.5.3]: https://github.com/3leaps/gonimbus/compare/v0.5.2...v0.5.3
 [0.5.2]: https://github.com/3leaps/gonimbus/compare/v0.5.1...v0.5.2

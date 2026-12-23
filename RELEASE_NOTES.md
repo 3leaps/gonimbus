@@ -4,6 +4,28 @@ This file contains release notes for up to the three most recent releases in rev
 
 ---
 
+## [0.6.3] - 2026-12-23
+
+**Create-only publication mode (`transfer reflow --require-create-only`), S3 HTTP `409` (`ConditionalRequestConflict`) handling and structured `409`/`412` classification, If-Absent probe cleanup isolation, and opt-out `index build` receipt phase timing and listing diagnostics**
+
+v0.6.3 adds verified create-only (`If-Absent`) publication for `transfer reflow` (`--require-create-only` / `reflow.Config.RequireCreateOnly`) covering user objects and provenance sidecars with symmetric checkpoint binding; distinguishes S3 HTTP `409 ConditionalRequestConflict` with bounded retries and multipart restarts alongside structured `409`/`412` classification; isolates If-Absent write-probe outcomes from cleanup `DeleteObject` failures; and adds optional metadata-only `diagnostics` (default-on under `index build --json`, opt out via `--no-diagnostics`) to explain `index build` phase timing and listing behavior without altering execution or manifest output.
+
+- **Create-only publication mode (`--require-create-only`).** Verifies declared/callable conditional-write support (including `ConditionalMultipartCompleter`) and runs the live If-Absent probe across every distinct destination and mirrored sidecar prefix before any user-key write, refusing fail-closed with typed `gonimbus.operation.error.v1` (`CREATE_ONLY_UNVERIFIED` or preserved credential/auth/transport codes) instead of falling back to HEAD-then-PUT. Writes provenance sidecars conditionally with frozen bytes and bounded byte-exact conflict comparison (`provenance.sidecar_conflict`, `provenance.sidecar_compare_failed`, and `provenance.sidecar_conditional_conflict` all fail closed even under `warn`), emits `create_only_requested` / `create_only_verified` on run and summary records, and enforces symmetric CLI checkpoint binding across both resume and non-resume invocations (library callers that set `reflow.Config.RequireCreateOnly` and supply their own `CheckpointStore` own checkpoint binding and resume identity).
+- **S3 HTTP `409` handling & structured `409`/`412` classification.** Adds Stable `provider.ErrConditionalRequestConflict` / `IsConditionalRequestConflict` and closed `CONDITIONAL_REQUEST_CONFLICT`, retries bounded conditional single-PUTs and restarts conflicted multipart uploads after abort, and classifies S3 `409` and `412` strictly from structured API and HTTP status codes rather than error-message substrings.
+- **If-Absent probe cleanup isolation.** `preflight.ProbeIfAbsentSemantics` preserves proven `honored` and `not_honored` outcomes independently of cleanup `DeleteObject` failures, letting write-only credentials take the conditional write path while emitting a separate `REFLOW_IFABSENT_PROBE_CLEANUP_FAILED` warning with relative key and closed classifier fields.
+- **`index build` receipt phase timing & listing diagnostics.** `gonimbus.index.build_result.v1` (schema `1.0.0`, single stdout line) gains a metadata-only `diagnostics` object by default under `--json` (disable collection and omit via `--no-diagnostics`) reporting monotonic `elapsed_ms`, exclusive `phases`, crawler `list` metrics (calls, throttled calls, bounded-histogram `latency_ms` p50/p95/max, concurrency limit, peak in-flight, in-flight ms), and separate scope `discovery` stats, with opt-in Experimental library controls in `pkg/crawler` and `pkg/indexbuild`.
+
+### Upgrade
+
+```bash
+brew install 3leaps/tap/gonimbus
+go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.6.3
+```
+
+See [docs/releases/v0.6.3.md](docs/releases/v0.6.3.md) for the complete release notes.
+
+---
+
 ## [0.6.2] - 2026-12-18
 
 **Within-segment key-prefix pruning and direct row validation for durable `index query`, `QueryStats` pruning/fallback counters, state-aware `make release-clean`, and Go 1.26.12 / cooled dependency updates**
@@ -44,25 +66,3 @@ go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.6.1
 ```
 
 See [docs/releases/v0.6.1.md](docs/releases/v0.6.1.md) for the complete release notes.
-
----
-
-## [0.6.0] - 2026-12-08
-
-**Streaming `json_path` and `delimited` (CSV/TSV) extractors for `content probe`, closed If-Absent probe cause codes in `transfer reflow`, and PDR-0008/PDR-0010 release tooling conformance**
-
-v0.6.0 expands `content probe` under `read_strategy.mode: until_resolved` with single-pass streaming `json_path` extraction and a new `type: delimited` extractor for CSV, TSV, and custom single-rune delimited files; adds closed machine-readable cause codes (`probe_error_code`, `probe_error_reason`) for `transfer reflow --if-absent` destination probe errors with hardened CLI redaction; and conforms the release signing and publication toolchain to PDR-0008 and PDR-0010.
-
-- **Streaming `json_path` under `until_resolved`.** All `json_path` extractors share one single-pass linear-time JSON token stream, settling on the first occurrence of each path (`all_required_settled` stops early without scanning to `max_bytes`). In both `fixed_window` and `until_resolved`, JSON `null` is now treated as unresolved (missing) rather than `"null"` (behavior change), and integer literals without a fraction or exponent preserve exact digits above 2^53 (fix).
-- **Streaming `type: delimited` extractor.** New stdlib `encoding/csv` extractor with strict RFC 4180 quoting supports CSV, TSV (`"tab"` / `"\t"`), and custom single-rune delimiters, optional headers (`has_header`), preamble skipping (`skip_lines` or RE2 `header_match`), named (`column`, optional `case_insensitive`) or indexed (`column_index`) lookup, and `data_row` selection in both `fixed_window` and `until_resolved`. Extractors sharing identical table framing share one streaming reader.
-- **Closed If-Absent probe cause codes.** `transfer reflow` emits additive `probe_error_code` and `probe_error_reason` fields on `gonimbus.reflow.summary.v1` and `gonimbus.warning.v1` using the same closed vocabulary as `gonimbus.operation.error.v1`, alongside hardened CLI redaction.
-- **PDR-0008 / PDR-0010 release tooling conformance.** Unified release asset catalog (`config/release/release-assets.json`), `decernor >= 0.1.9` enforcement without `PATH` fallback, pre-publication verification record (`GONIMBUS_PREPUBLISH_RECORD`), `make release-find-run`, archived retired `v0.2.0`–`v0.4.2` minisign key (`DE44B5D37442A1C0`), and `pkg/reflow/source_match_test.go` stability hardening.
-
-### Upgrade
-
-```bash
-brew install 3leaps/tap/gonimbus
-go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.6.0
-```
-
-See [docs/releases/v0.6.0.md](docs/releases/v0.6.0.md) for the complete release notes.
