@@ -13,44 +13,36 @@ import (
 	"github.com/3leaps/gonimbus/pkg/provider"
 )
 
-func TestLatencyHistogram_MergeAndBounds(t *testing.T) {
-	var empty LatencyHistogram
-	require.Nil(t, empty.Summary(), "unobserved histogram must return nil Summary, not zero")
+func TestLatencyHistogram_BoundsAndQuantiles(t *testing.T) {
+	var empty latencyHistogram
+	require.Nil(t, empty.summary(), "unobserved histogram must return nil Summary, not zero")
 
-	// Lane A: 9 fast calls at 10ms.
-	var laneA LatencyHistogram
+	// Shared histogram across 9 fast calls at 10ms and 1 slow call at 1500ms:
+	// nearest-rank p50=10ms, p95=1500ms (bucket upper capped at exact max), max=1500ms.
+	var h latencyHistogram
 	for i := 0; i < 9; i++ {
-		laneA.Observe(10 * time.Millisecond)
+		h.observe(10 * time.Millisecond)
 	}
-	// Lane B: 1 slow call at 1500ms.
-	var laneB LatencyHistogram
-	laneB.Observe(1500 * time.Millisecond)
-
-	// Merging raw histograms yields exact p50=10ms, p95=1500ms, max=1500ms
-	// (averaging lane percentiles would falsely yield p50=755ms!).
-	var merged LatencyHistogram
-	merged.Merge(&laneA)
-	merged.Merge(&laneB)
-	require.Equal(t, uint64(10), merged.Count())
-	s := merged.Summary()
+	h.observe(1500 * time.Millisecond)
+	s := h.summary()
 	require.NotNil(t, s)
 	require.Equal(t, int64(10), s.P50)
 	require.Equal(t, int64(1500), s.P95)
 	require.Equal(t, int64(1500), s.Max)
 
 	// Negative durations clamp to 0 without panicking or going backward.
-	var neg LatencyHistogram
-	neg.Observe(-50 * time.Millisecond)
-	ns := neg.Summary()
+	var neg latencyHistogram
+	neg.observe(-50 * time.Millisecond)
+	ns := neg.summary()
 	require.NotNil(t, ns)
 	require.Equal(t, int64(0), ns.P50)
 	require.Equal(t, int64(0), ns.P95)
 	require.Equal(t, int64(0), ns.Max)
 
 	// Overflow tier (>= 600s) preserves exact max.
-	var huge LatencyHistogram
-	huge.Observe(750 * time.Second)
-	hs := huge.Summary()
+	var huge latencyHistogram
+	huge.observe(750 * time.Second)
+	hs := huge.summary()
 	require.NotNil(t, hs)
 	require.Equal(t, int64(750000), hs.Max)
 	require.Equal(t, int64(750000), hs.P95)
@@ -183,6 +175,7 @@ func TestCrawlerListStats_OverlappingFilteredPrefixesEmptyPagesAndRateLimitExclu
 	sum, err := c.Run(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, int64(2), sum.ObjectsMatched, "only keep/*.parquet matches")
+	require.NotNil(t, sum.ListStats)
 	require.Equal(t, int64(4), sum.ListStats.Calls, "all 4 page calls across keep/ and drop/ (including empty page) must be counted")
 	require.Equal(t, int64(0), sum.ListStats.ThrottledCalls)
 	require.NotNil(t, sum.ListStats.ConcurrencyLimit)
@@ -216,9 +209,27 @@ func TestCrawlerListStats_OverlappingFilteredPrefixesEmptyPagesAndRateLimitExclu
 	rlSum, err := cRL.Run(context.Background())
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, time.Since(rlStart), 30*time.Millisecond, "rate limiter actually waited")
+	require.NotNil(t, rlSum.ListStats)
 	require.Equal(t, int64(2), rlSum.ListStats.Calls)
 	require.NotNil(t, rlSum.ListStats.LatencyMS)
 	require.Equal(t, int64(0), rlSum.ListStats.LatencyMS.Max, "rate-limit wait must stay outside logical List latency")
+}
+
+func TestCrawlerListStats_OptInDisabledByDefault(t *testing.T) {
+	prov := &statsTestProvider{
+		pages: map[string][]*provider.ListResult{
+			"p/": {{Objects: []provider.ObjectSummary{{Key: "p/1", Size: 10}}}},
+		},
+	}
+	m, err := match.New(match.Config{Includes: []string{"**"}})
+	require.NoError(t, err)
+
+	sum, err := New(prov, m, &mockWriter{}, "job-no-stats", Config{Concurrency: 1}).
+		WithPrefixes([]string{"p/"}).
+		Run(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, int64(1), sum.ObjectsMatched)
+	require.Nil(t, sum.ListStats, "crawler must not collect or populate ListStats without WithListStats")
 }
 
 func TestCrawlerListStats_ReturnedThrottleCountedWithoutRetry(t *testing.T) {
@@ -233,10 +244,12 @@ func TestCrawlerListStats_ReturnedThrottleCountedWithoutRetry(t *testing.T) {
 	require.NoError(t, err)
 
 	sum, err := New(prov, m, &mockWriter{}, "job-throttle", Config{Concurrency: 1}).
+		WithListStats(NewListStatsCollector(1, nil)).
 		WithPrefixes([]string{"throttled/"}).
 		Run(context.Background())
 	require.NoError(t, err)
 	require.Equal(t, int64(1), sum.Errors)
+	require.NotNil(t, sum.ListStats)
 	require.Equal(t, int64(1), sum.ListStats.Calls, "throttle must not trigger hidden retry")
 	require.Equal(t, int64(1), sum.ListStats.ThrottledCalls)
 	require.Equal(t, 1, prov.calls["throttled/"])

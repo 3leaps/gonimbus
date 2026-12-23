@@ -30,7 +30,7 @@ var newIndexBuildEngineSource = func(ctx context.Context, src *uri.ObjectURI, op
 
 var openIndexBuildVerificationTarget = indexreader.OpenSQLiteVerificationTarget
 
-func runIndexBuildEngine(ctx context.Context, cfg indexbuild.Config) (indexbuild.Summary, error) {
+var runIndexBuildEngine = func(ctx context.Context, cfg indexbuild.Config) (indexbuild.Summary, error) {
 	return indexbuild.NewRunner(cfg).Build(ctx)
 }
 
@@ -139,6 +139,7 @@ func runIndexBuildBothFormats(ctx context.Context, m *manifest.IndexManifest, db
 		Authority:            authority,
 		RunStartedAt:         run.StartedAt,
 		ManifestCreatedAt:    time.Now().UTC(),
+		CollectDiagnostics:   timeline != nil,
 		MonotonicClock:       timeline.clockFunc(),
 		TargetRowsPerSegment: 0,
 		Spill:                indexbuild.SpillConfig{WorkspaceBytes: indexBuildSpillResolved.WorkspaceBytes, RecordBytes: indexBuildSpillResolved.RecordBytes, Root: indexBuildSpillResolved.Root},
@@ -269,6 +270,7 @@ func runIndexBuildDurable(ctx context.Context, m *manifest.IndexManifest, identi
 		Authority:            authority,
 		RunStartedAt:         now,
 		ManifestCreatedAt:    now,
+		CollectDiagnostics:   timeline != nil,
 		MonotonicClock:       timeline.clockFunc(),
 		TargetRowsPerSegment: 0,
 		Spill:                indexbuild.SpillConfig{WorkspaceBytes: indexBuildSpillResolved.WorkspaceBytes, RecordBytes: indexBuildSpillResolved.RecordBytes, Root: indexBuildSpillResolved.Root},

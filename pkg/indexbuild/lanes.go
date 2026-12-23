@@ -400,6 +400,7 @@ type crawlLanesConfig struct {
 	journalPlan        []string
 	prefixes           []string
 	lossAcknowledgment *indexsubstrate.LossAcknowledgment
+	collectDiagnostics bool
 	monoNow            crawler.MonotonicClock
 }
 
@@ -414,7 +415,7 @@ type crawlLanesResult struct {
 	crawlStart      time.Duration
 	crawlEnd        time.Duration
 	sealEnd         time.Duration
-	listStats       crawler.ListStats
+	listStats       *crawler.ListStats
 }
 
 // runCrawlLanes crawls the plan across one or more journal-writing lanes and
@@ -438,9 +439,13 @@ func runCrawlLanes(ctx context.Context, cfg crawlLanesConfig) (crawlLanesResult,
 	// serialize that delivery rather than widening the sink's contract.
 	events := newSerializedEventSink(cfg.build.Events)
 
-	monoNow := resolveMonotonicClock(cfg.monoNow)
 	budget := crawler.NewRequestBudget(cfg.crawl.Concurrency, cfg.crawl.RateLimit)
-	listStats := crawler.NewListStatsCollector(budget.Concurrency(), monoNow)
+	var monoNow crawler.MonotonicClock
+	var listStats *crawler.ListStatsCollector
+	if cfg.collectDiagnostics {
+		monoNow = resolveMonotonicClock(cfg.monoNow)
+		listStats = crawler.NewListStatsCollector(budget.Concurrency(), monoNow)
+	}
 
 	writers := make([]*laneObservationWriter, 0, len(lanes))
 	journalPaths := make([]string, 0, len(lanes))
@@ -482,8 +487,10 @@ func runCrawlLanes(ctx context.Context, cfg crawlLanesConfig) (crawlLanesResult,
 
 		c := crawler.New(cfg.build.Source.Provider, cfg.matcher, laneWriter, cfg.build.RunID, cfg.crawl).
 			WithRequestBudget(budget).
-			WithListStats(listStats).
 			WithPrefixes(ln.prefixes)
+		if listStats != nil {
+			c = c.WithListStats(listStats)
+		}
 		if cfg.build.Filter != nil {
 			c = c.WithFilter(cfg.build.Filter)
 		}
@@ -495,7 +502,10 @@ func runCrawlLanes(ctx context.Context, cfg crawlLanesConfig) (crawlLanesResult,
 	// The run's wall span, measured across every lane rather than taken from the
 	// slowest lane's own elapsed time, which understates a staggered run.
 	runStart := time.Now()
-	crawlStart := monoNow()
+	var crawlStart, crawlEnd time.Duration
+	if monoNow != nil {
+		crawlStart = monoNow()
+	}
 	var wg sync.WaitGroup
 	for i := range crawlers {
 		wg.Add(1)
@@ -505,7 +515,9 @@ func runCrawlLanes(ctx context.Context, cfg crawlLanesConfig) (crawlLanesResult,
 		}(i)
 	}
 	wg.Wait()
-	crawlEnd := monoNow()
+	if monoNow != nil {
+		crawlEnd = monoNow()
+	}
 	runWall := time.Since(runStart)
 
 	// A failure in any lane blocks publication for the whole run, not just its own
@@ -577,7 +589,15 @@ func runCrawlLanes(ctx context.Context, cfg crawlLanesConfig) (crawlLanesResult,
 	if err := shared.close(); err != nil {
 		return crawlLanesResult{}, err
 	}
-	sealEnd := monoNow()
+	var sealEnd time.Duration
+	if monoNow != nil {
+		sealEnd = monoNow()
+	}
+	var listSnap *crawler.ListStats
+	if listStats != nil {
+		snap := listStats.Snapshot()
+		listSnap = &snap
+	}
 
 	return crawlLanesResult{
 		journalPaths:    journalPaths,
@@ -586,7 +606,7 @@ func runCrawlLanes(ctx context.Context, cfg crawlLanesConfig) (crawlLanesResult,
 		crawlStart:      crawlStart,
 		crawlEnd:        crawlEnd,
 		sealEnd:         sealEnd,
-		listStats:       listStats.Snapshot(),
+		listStats:       listSnap,
 	}, nil
 }
 

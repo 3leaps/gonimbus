@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/3leaps/gonimbus/internal/providerdispatch"
+	"github.com/3leaps/gonimbus/pkg/indexbuild"
 	"github.com/3leaps/gonimbus/pkg/provider"
 	"github.com/3leaps/gonimbus/pkg/uri"
 )
@@ -374,57 +375,102 @@ func TestIndexBuildTimeline_BackwardClockStepNeverNegative(t *testing.T) {
 	require.GreaterOrEqual(t, *rec.Phases.FinalizeMS, int64(0))
 }
 
-func TestIndexBuildReceiptDiagnostics_NoDiagnosticsOptOut(t *testing.T) {
-	resetAppDataRootTestState(t)
-	dataRoot := filepath.Join(t.TempDir(), "gonimbus-data")
-	t.Setenv("GONIMBUS_DATA_DIR", dataRoot)
-
+func TestIndexBuildReceiptDiagnostics_NoDiagnosticsOptOutAndNonJSONBypass(t *testing.T) {
 	base := time.Date(2026, 4, 1, 16, 0, 0, 0, time.UTC)
 	objects := []provider.ObjectSummary{
 		{Key: "data/site-a/2026-04-01/a.parquet", Size: 10, ETag: `"ea"`, LastModified: base, StorageClass: "STANDARD"},
 	}
 	manifestPath := writeDiscoverScopeManifest(t)
 
-	for _, format := range []string{"durable", "both", "sqlite"} {
-		t.Run(format, func(t *testing.T) {
-			oldSource := newIndexBuildEngineSource
-			newIndexBuildEngineSource = func(context.Context, *uri.ObjectURI, providerdispatch.SourceOptions) (provider.Provider, error) {
-				return &diagScopeFakeProvider{
-					prefixes: map[string][]*provider.ListCommonPrefixesResult{
-						"data/": {{Prefixes: []string{"data/site-a/"}, IsTruncated: false}},
-					},
-					objects: objects,
-				}, nil
-			}
-			t.Cleanup(func() { newIndexBuildEngineSource = oldSource })
+	modes := []struct {
+		name          string
+		jsonOut       bool
+		noDiagnostics bool
+	}{
+		{name: "json_no_diagnostics", jsonOut: true, noDiagnostics: true},
+		{name: "human_no_json", jsonOut: false, noDiagnostics: false},
+	}
 
-			restore := withIndexBuildExperimentalEngineTestState(t)
-			t.Cleanup(restore)
-			indexBuildJobPath = manifestPath
-			indexBuildFormat = format
-			indexBuildJSON = true
-			indexBuildNoDiagnostics = true
+	for _, mode := range modes {
+		for _, format := range []string{"durable", "both", "sqlite"} {
+			t.Run(mode.name+"/"+format, func(t *testing.T) {
+				resetAppDataRootTestState(t)
+				t.Setenv("GONIMBUS_DATA_DIR", filepath.Join(t.TempDir(), "gonimbus-data"))
+				var monoReads atomic.Int64
+				oldClock := indexBuildMonotonicNow
+				indexBuildMonotonicNow = func() time.Duration {
+					monoReads.Add(1)
+					return time.Second
+				}
+				t.Cleanup(func() { indexBuildMonotonicNow = oldClock })
 
-			cmd := &cobra.Command{Use: "build"}
-			cmd.SetContext(context.Background())
-			var out strings.Builder
-			cmd.SetOut(&out)
-			require.NoError(t, runIndexBuild(cmd, nil))
+				var engineCalled atomic.Bool
+				var engineCollectFlag atomic.Bool
+				var engineNonNilDiag atomic.Bool
+				oldEngine := runIndexBuildEngine
+				runIndexBuildEngine = func(ctx context.Context, cfg indexbuild.Config) (indexbuild.Summary, error) {
+					engineCalled.Store(true)
+					if cfg.CollectDiagnostics {
+						engineCollectFlag.Store(true)
+					}
+					sum, err := oldEngine(ctx, cfg)
+					if sum.Diagnostics != nil {
+						engineNonNilDiag.Store(true)
+					}
+					return sum, err
+				}
+				t.Cleanup(func() { runIndexBuildEngine = oldEngine })
 
-			lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-			if format != "both" {
-				require.Len(t, lines, 1, "durable and sqlite receipts must be a single stdout line")
-			}
-			receiptLine := lines[len(lines)-1]
-			var rawFields map[string]any
-			require.NoError(t, json.Unmarshal([]byte(receiptLine), &rawFields))
-			require.NotContains(t, rawFields, "diagnostics", "--no-diagnostics must omit diagnostics from receipt")
-			require.Equal(t, "1.0.0", rawFields["schema_version"])
-			require.Equal(t, "success", rawFields["status"])
-			if format != "both" {
-				require.NotContains(t, rawFields, "verification")
-			}
-		})
+				oldSource := newIndexBuildEngineSource
+				newIndexBuildEngineSource = func(context.Context, *uri.ObjectURI, providerdispatch.SourceOptions) (provider.Provider, error) {
+					return &diagScopeFakeProvider{
+						prefixes: map[string][]*provider.ListCommonPrefixesResult{
+							"data/": {{Prefixes: []string{"data/site-a/"}, IsTruncated: false}},
+						},
+						objects: objects,
+					}, nil
+				}
+				t.Cleanup(func() { newIndexBuildEngineSource = oldSource })
+
+				restore := withIndexBuildExperimentalEngineTestState(t)
+				t.Cleanup(restore)
+				indexBuildJobPath = manifestPath
+				indexBuildFormat = format
+				indexBuildJSON = mode.jsonOut
+				indexBuildNoDiagnostics = mode.noDiagnostics
+
+				cmd := &cobra.Command{Use: "build"}
+				cmd.SetContext(context.Background())
+				var out strings.Builder
+				cmd.SetOut(&out)
+				require.NoError(t, runIndexBuild(cmd, nil))
+
+				require.Equal(t, int64(0), monoReads.Load(), "disabled diagnostics must never read monotonic clock")
+				if format == "durable" || format == "both" {
+					require.True(t, engineCalled.Load())
+					require.False(t, engineCollectFlag.Load(), "engine CollectDiagnostics must be false when diagnostics are disabled")
+					require.False(t, engineNonNilDiag.Load(), "engine Summary.Diagnostics must be nil when diagnostics are disabled")
+				}
+
+				if mode.jsonOut {
+					lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+					if format != "both" {
+						require.Len(t, lines, 1, "durable and sqlite receipts must be a single stdout line")
+					}
+					receiptLine := lines[len(lines)-1]
+					var rawFields map[string]any
+					require.NoError(t, json.Unmarshal([]byte(receiptLine), &rawFields))
+					require.NotContains(t, rawFields, "diagnostics", "--no-diagnostics must omit diagnostics from receipt")
+					require.Equal(t, "1.0.0", rawFields["schema_version"])
+					require.Equal(t, "success", rawFields["status"])
+					if format != "both" {
+						require.NotContains(t, rawFields, "verification")
+					}
+				} else if format != "both" {
+					require.Empty(t, strings.TrimSpace(out.String()), "non-JSON build must not emit receipt on stdout")
+				}
+			})
+		}
 	}
 }
 

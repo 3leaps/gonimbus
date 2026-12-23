@@ -59,18 +59,17 @@ const (
 	histOverflowIdx = 384
 )
 
-// LatencyHistogram is a fixed-memory, mergeable millisecond latency histogram.
-// Merging two histograms sums their bucket counts without averaging percentiles.
-type LatencyHistogram struct {
+// latencyHistogram is a fixed-memory millisecond latency histogram.
+type latencyHistogram struct {
 	buckets [histBucketCount]uint64
 	count   uint64
 	minMS   int64
 	maxMS   int64
 }
 
-// Observe records a single completed call duration. Negative durations are
+// observe records a single completed call duration. Negative durations are
 // clamped to zero.
-func (h *LatencyHistogram) Observe(d time.Duration) {
+func (h *latencyHistogram) observe(d time.Duration) {
 	if d < 0 {
 		d = 0
 	}
@@ -86,29 +85,9 @@ func (h *LatencyHistogram) Observe(d time.Duration) {
 	h.count++
 }
 
-// Merge folds all observations from other into h without averaging percentiles.
-func (h *LatencyHistogram) Merge(other *LatencyHistogram) {
-	if other == nil || other.count == 0 {
-		return
-	}
-	for i := range h.buckets {
-		h.buckets[i] += other.buckets[i]
-	}
-	if h.count == 0 || other.minMS < h.minMS {
-		h.minMS = other.minMS
-	}
-	if h.count == 0 || other.maxMS > h.maxMS {
-		h.maxMS = other.maxMS
-	}
-	h.count += other.count
-}
-
-// Count returns the number of recorded observations.
-func (h *LatencyHistogram) Count() uint64 { return h.count }
-
-// Summary computes nearest-rank p50, p95, and exact max in integer
+// summary computes nearest-rank p50, p95, and exact max in integer
 // milliseconds, returning nil when no calls have been observed.
-func (h *LatencyHistogram) Summary() *LatencySummary {
+func (h *latencyHistogram) summary() *LatencySummary {
 	if h.count == 0 {
 		return nil
 	}
@@ -124,7 +103,7 @@ func (h *LatencyHistogram) Summary() *LatencySummary {
 	}
 }
 
-func (h *LatencyHistogram) quantileMS(q float64) int64 {
+func (h *latencyHistogram) quantileMS(q float64) int64 {
 	if h.count == 0 {
 		return 0
 	}
@@ -207,7 +186,7 @@ type ListStatsCollector struct {
 	peakInFlight     int
 	activeSince      time.Duration
 	activeDur        time.Duration
-	hist             LatencyHistogram
+	hist             latencyHistogram
 }
 
 // NewListStatsCollector constructs a collector. When concurrencyLimit > 0 it is
@@ -260,7 +239,7 @@ func (c *ListStatsCollector) EndCall(start time.Duration, err error) {
 	if err != nil && provider.IsThrottled(err) {
 		c.throttledCalls++
 	}
-	c.hist.Observe(dur)
+	c.hist.observe(dur)
 	if c.inFlight > 0 {
 		c.inFlight--
 		if c.inFlight == 0 {
@@ -293,20 +272,9 @@ func (c *ListStatsCollector) Snapshot() ListStats {
 	return ListStats{
 		Calls:            c.calls,
 		ThrottledCalls:   c.throttledCalls,
-		LatencyMS:        c.hist.Summary(),
+		LatencyMS:        c.hist.summary(),
 		ConcurrencyLimit: limitCopy,
 		PeakInFlight:     c.peakInFlight,
 		InFlightMS:       active.Milliseconds(),
 	}
-}
-
-// HistogramCopy returns a copy of the underlying histogram so callers can merge
-// across independent collectors without averaging percentiles.
-func (c *ListStatsCollector) HistogramCopy() LatencyHistogram {
-	if c == nil {
-		return LatencyHistogram{}
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.hist
 }

@@ -74,10 +74,11 @@ func TestBuildAndRetryDiagnostics_MonotonicPhasesAndPublishOnlyRecovery(t *testi
 			{Scope: &Scope{Prefix: "data/a/"}, Basis: CoverageBasisConfirmed, Complete: true},
 			{Scope: &Scope{Prefix: "data/b/"}, Basis: CoverageBasisConfirmed, Complete: true},
 		},
-		RunStartedAt:      now,
-		ManifestCreatedAt: now,
-		Clock:             func() time.Time { return now },
-		MonotonicClock:    clock,
+		RunStartedAt:       now,
+		ManifestCreatedAt:  now,
+		Clock:              func() time.Time { return now },
+		CollectDiagnostics: true,
+		MonotonicClock:     clock,
 	}
 
 	sum, err := NewRunner(cfg).Build(context.Background())
@@ -107,16 +108,17 @@ func TestBuildAndRetryDiagnostics_MonotonicPhasesAndPublishOnlyRecovery(t *testi
 	// Acceptance case 3: publish-only recovery via Retry shows ZERO listing work,
 	// omits Crawl/JournalSeal/LatencyMS/ConcurrencyLimit, and reconciles Prepare + CompactAndPublish.
 	retrySum, err := Retry(context.Background(), RetryConfig{
-		IndexSetID:        "idx_diag_set_1",
-		RunID:             "run_diag_1",
-		BaseURI:           "s3://synthetic-bucket/data/",
-		JournalPaths:      sum.JournalPaths,
-		Paths:             cfg.Paths,
-		Coverage:          cfg.Coverage,
-		RunStartedAt:      now,
-		ManifestCreatedAt: now,
-		Clock:             func() time.Time { return now },
-		MonotonicClock:    clock,
+		IndexSetID:         "idx_diag_set_1",
+		RunID:              "run_diag_1",
+		BaseURI:            "s3://synthetic-bucket/data/",
+		JournalPaths:       sum.JournalPaths,
+		Paths:              cfg.Paths,
+		Coverage:           cfg.Coverage,
+		RunStartedAt:       now,
+		ManifestCreatedAt:  now,
+		Clock:              func() time.Time { return now },
+		CollectDiagnostics: true,
+		MonotonicClock:     clock,
 	})
 	require.NoError(t, err)
 	require.NotNil(t, retrySum.Diagnostics)
@@ -129,4 +131,69 @@ func TestBuildAndRetryDiagnostics_MonotonicPhasesAndPublishOnlyRecovery(t *testi
 	require.Equal(t, int64(0), retrySum.Diagnostics.List.Calls)
 	require.Nil(t, retrySum.Diagnostics.List.LatencyMS, "zero calls must omit latency_ms")
 	require.Nil(t, retrySum.Diagnostics.List.ConcurrencyLimit, "publish-only recovery must omit concurrency_limit")
+}
+
+func TestBuildAndRetryDiagnostics_DisabledByDefaultZeroClockReads(t *testing.T) {
+	var clockReads atomic.Int64
+	clock := func() time.Duration {
+		clockReads.Add(1)
+		return time.Second
+	}
+
+	root := t.TempDir()
+	segmentRoot := filepath.Join(root, "segments")
+	runDir := filepath.Join(segmentRoot, "runs", "run_diag_off")
+	journalDir := filepath.Join(root, "journals", "run_diag_off")
+
+	now := time.Date(2026, 12, 22, 16, 0, 0, 0, time.UTC)
+	prov := &diagFakeProvider{
+		pages: map[string][]provider.ObjectSummary{
+			"data/a/": {{Key: "data/a/1.txt", Size: 10, ETag: `"e1"`, LastModified: now}},
+		},
+	}
+
+	cfg := Config{
+		IndexSetID:      "idx_diag_set_off",
+		RunID:           "run_diag_off",
+		BaseURI:         "s3://synthetic-bucket/data/",
+		Source:          Source{Provider: prov, ProviderName: "s3"},
+		Crawl:           crawler.Config{Concurrency: 1},
+		MaxJournalLanes: 1,
+		CrawlPrefixes:   []string{"data/a/"},
+		Paths: PathConfig{
+			JournalDir:   journalDir,
+			SegmentDir:   runDir,
+			ManifestPath: filepath.Join(runDir, "manifest.json"),
+			CompletePath: filepath.Join(runDir, "complete.json"),
+			LatestPath:   filepath.Join(segmentRoot, "latest.json"),
+		},
+		Coverage: []CoverageAttestation{
+			{Scope: &Scope{Prefix: "data/a/"}, Basis: CoverageBasisConfirmed, Complete: true},
+		},
+		RunStartedAt:      now,
+		ManifestCreatedAt: now,
+		Clock:             func() time.Time { return now },
+		MonotonicClock:    clock,
+	}
+
+	sum, err := NewRunner(cfg).Build(context.Background())
+	require.NoError(t, err)
+	require.Nil(t, sum.Diagnostics, "Build must not collect Diagnostics unless CollectDiagnostics is enabled")
+	require.Equal(t, int64(0), clockReads.Load(), "Build must not read monotonic clock when CollectDiagnostics is false")
+
+	retrySum, err := Retry(context.Background(), RetryConfig{
+		IndexSetID:        "idx_diag_set_off",
+		RunID:             "run_diag_off",
+		BaseURI:           "s3://synthetic-bucket/data/",
+		JournalPaths:      sum.JournalPaths,
+		Paths:             cfg.Paths,
+		Coverage:          cfg.Coverage,
+		RunStartedAt:      now,
+		ManifestCreatedAt: now,
+		Clock:             func() time.Time { return now },
+		MonotonicClock:    clock,
+	})
+	require.NoError(t, err)
+	require.Nil(t, retrySum.Diagnostics, "Retry must not collect Diagnostics unless CollectDiagnostics is enabled")
+	require.Equal(t, int64(0), clockReads.Load(), "Retry must not read monotonic clock when CollectDiagnostics is false")
 }

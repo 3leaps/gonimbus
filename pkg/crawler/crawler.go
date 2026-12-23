@@ -76,8 +76,10 @@ type Summary struct {
 	// Prefixes lists the prefixes that were crawled.
 	Prefixes []string
 
-	// ListStats holds logical provider listing call statistics for this crawl.
-	ListStats ListStats
+	// ListStats holds logical provider listing call statistics for this crawl
+	// when a collector was attached via WithListStats, or nil when collection
+	// was not enabled.
+	ListStats *ListStats
 }
 
 // Crawler executes a crawl job against a cloud storage provider.
@@ -100,8 +102,8 @@ type Crawler struct {
 	budget *budgetLease
 
 	// listStats records logical provider.List invocations, latencies, throttles,
-	// peak concurrency, and non-overlapping in-flight time. When nil at Run, a
-	// private collector is created for this crawler's budget.
+	// peak concurrency, and non-overlapping in-flight time when attached via
+	// WithListStats. When nil, no listing statistics are collected.
 	listStats *ListStatsCollector
 
 	// Atomic counters for stats
@@ -217,9 +219,6 @@ func (c *Crawler) Run(ctx context.Context) (*Summary, error) {
 	if c.budget == nil {
 		c.budget = NewRequestBudget(c.config.Concurrency, c.config.RateLimit).lease()
 	}
-	if c.listStats == nil {
-		c.listStats = NewListStatsCollector(c.budget.budget.Concurrency(), nil)
-	}
 	// Retire on every return path, not only the one through the listing stage.
 	// A refusal before listing begins — an initial progress write that fails, say
 	// — would otherwise return while still holding a reservation, permanently
@@ -265,6 +264,11 @@ func (c *Crawler) Run(ctx context.Context) (*Summary, error) {
 
 // buildSummary creates a Summary from the atomic counters.
 func (c *Crawler) buildSummary(prefixes []string, duration time.Duration) *Summary {
+	var listStats *ListStats
+	if c.listStats != nil {
+		snap := c.listStats.Snapshot()
+		listStats = &snap
+	}
 	return &Summary{
 		ObjectsListed:  c.objectsListed.Load(),
 		ObjectsMatched: c.objectsMatched.Load(),
@@ -272,7 +276,7 @@ func (c *Crawler) buildSummary(prefixes []string, duration time.Duration) *Summa
 		Duration:       duration,
 		Errors:         c.errorCount.Load(),
 		Prefixes:       prefixes,
-		ListStats:      c.listStats.Snapshot(),
+		ListStats:      listStats,
 	}
 }
 

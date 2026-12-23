@@ -176,7 +176,7 @@ func init() {
 	indexBuildCmd.Flags().BoolVar(&indexBuildDedupe, "dedupe", false, "Refuse to start if an identical job is already running")
 	indexBuildCmd.Flags().BoolVar(&indexBuildSummary, "summary", false, "Print top-level object distribution after a completed build")
 	indexBuildCmd.Flags().BoolVar(&indexBuildJSON, "json", false, "Emit machine-stable build_result.v1 receipt on stdout after successful commit")
-	indexBuildCmd.Flags().BoolVar(&indexBuildNoDiagnostics, "no-diagnostics", false, "Omit the diagnostics object from the --json build receipt")
+	indexBuildCmd.Flags().BoolVar(&indexBuildNoDiagnostics, "no-diagnostics", false, "Disable diagnostics collection and omit the diagnostics object from the --json build receipt")
 	indexBuildCmd.Flags().StringVar(&indexBuildManagedJobID, "_managed-job-id", "", "(internal) Managed job id")
 	_ = indexBuildCmd.Flags().MarkHidden("_managed-job-id")
 	indexBuildCmd.Flags().StringVar(&indexBuildName, "name", "", "Optional job name (recorded in job registry)")
@@ -221,7 +221,7 @@ func validateIndexBuildResumeInvocation(cmd *cobra.Command) error {
 
 func runIndexBuild(cmd *cobra.Command, args []string) (runErr error) {
 	var timeline *indexBuildTimeline
-	if !indexBuildNoDiagnostics {
+	if indexBuildJSON && !indexBuildNoDiagnostics {
 		timeline = newIndexBuildTimeline(indexBuildMonotonicNow)
 	}
 	ctx := cmd.Context()
@@ -2327,7 +2327,9 @@ func runCrawlForIndexWithTimeline(
 	// Always close writer to flush remaining batches, even on error.
 	// This persists what we've seen so far.
 	closeErr := writer.Close()
-	timeline.endSQLiteCrawl(listStats.Snapshot())
+	if timeline != nil {
+		timeline.endSQLiteCrawl(listStats.Snapshot())
+	}
 
 	// Get result from writer state
 	result := writer.Result()

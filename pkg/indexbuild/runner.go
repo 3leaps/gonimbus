@@ -36,8 +36,12 @@ func NewRunner(config Config) *Runner {
 // The index-set write lease is acquired before any ObservationSink mutation
 // (including SQLite dual-format sinks) and held through durable latest advance.
 func (r *Runner) Build(ctx context.Context) (summary Summary, buildErr error) {
-	monoNow := resolveMonotonicClock(r.config.MonotonicClock)
-	buildStart := monoNow()
+	var monoNow crawler.MonotonicClock
+	var buildStart time.Duration
+	if r.config.CollectDiagnostics {
+		monoNow = resolveMonotonicClock(r.config.MonotonicClock)
+		buildStart = monoNow()
+	}
 	cfg, err := normalizeConfig(r.config)
 	if err != nil {
 		return Summary{}, err
@@ -134,6 +138,7 @@ func (r *Runner) Build(ctx context.Context) (summary Summary, buildErr error) {
 		journalPlan:        journalPlan,
 		prefixes:           prefixes,
 		lossAcknowledgment: substrateAck,
+		collectDiagnostics: cfg.CollectDiagnostics,
 		monoNow:            monoNow,
 	})
 	if err != nil {
@@ -158,6 +163,7 @@ func (r *Runner) Build(ctx context.Context) (summary Summary, buildErr error) {
 		RunStartedAt:         cfg.RunStartedAt,
 		ManifestCreatedAt:    cfg.ManifestCreatedAt,
 		Clock:                cfg.Clock,
+		CollectDiagnostics:   cfg.CollectDiagnostics,
 		MonotonicClock:       monoNow,
 		TargetRowsPerSegment: cfg.TargetRowsPerSegment,
 		Spill:                cfg.Spill,
@@ -171,29 +177,30 @@ func (r *Runner) Build(ctx context.Context) (summary Summary, buildErr error) {
 	if err != nil {
 		return Summary{}, err
 	}
-	buildEnd := monoNow()
-	prepDur := clampedSpan(crawlResult.crawlStart, buildStart)
-	crawlDur := clampedSpan(crawlResult.crawlEnd, crawlResult.crawlStart)
-	sealDur := clampedSpan(crawlResult.sealEnd, crawlResult.crawlEnd)
-	publishDur := clampedSpan(buildEnd, crawlResult.sealEnd)
-	listSnap := crawlResult.listStats
-	result.Diagnostics = &BuildDiagnostics{
-		Elapsed: clampedSpan(buildEnd, buildStart),
-		Phases: PhaseDurations{
-			Prepare:           durationPtr(prepDur),
-			Crawl:             durationPtr(crawlDur),
-			JournalSeal:       durationPtr(sealDur),
-			CompactAndPublish: durationPtr(publishDur),
-		},
-		Marks: PhaseMarks{
-			Start:        buildStart,
-			CrawlStart:   crawlResult.crawlStart,
-			CrawlEnd:     crawlResult.crawlEnd,
-			SealEnd:      crawlResult.sealEnd,
-			PublishStart: crawlResult.sealEnd,
-			End:          buildEnd,
-		},
-		List: &listSnap,
+	if cfg.CollectDiagnostics {
+		buildEnd := monoNow()
+		prepDur := clampedSpan(crawlResult.crawlStart, buildStart)
+		crawlDur := clampedSpan(crawlResult.crawlEnd, crawlResult.crawlStart)
+		sealDur := clampedSpan(crawlResult.sealEnd, crawlResult.crawlEnd)
+		publishDur := clampedSpan(buildEnd, crawlResult.sealEnd)
+		result.Diagnostics = &BuildDiagnostics{
+			Elapsed: clampedSpan(buildEnd, buildStart),
+			Phases: PhaseDurations{
+				Prepare:           durationPtr(prepDur),
+				Crawl:             durationPtr(crawlDur),
+				JournalSeal:       durationPtr(sealDur),
+				CompactAndPublish: durationPtr(publishDur),
+			},
+			Marks: PhaseMarks{
+				Start:        buildStart,
+				CrawlStart:   crawlResult.crawlStart,
+				CrawlEnd:     crawlResult.crawlEnd,
+				SealEnd:      crawlResult.sealEnd,
+				PublishStart: crawlResult.sealEnd,
+				End:          buildEnd,
+			},
+			List: crawlResult.listStats,
+		}
 	}
 	result.PrefixesCrawled = append([]string(nil), prefixes...)
 	result.ObjectsObserved = crawlResult.objectsObserved
@@ -207,8 +214,12 @@ func (r *Runner) Build(ctx context.Context) (summary Summary, buildErr error) {
 // Public Retry always acquires the real OS write lease (callers cannot inject
 // a no-op guard). Build reuses its held lease via unexported retryWithLease.
 func Retry(ctx context.Context, cfg RetryConfig) (summary Summary, retryErr error) {
-	monoNow := resolveMonotonicClock(cfg.MonotonicClock)
-	retryStart := monoNow()
+	var monoNow crawler.MonotonicClock
+	var retryStart time.Duration
+	if cfg.CollectDiagnostics {
+		monoNow = resolveMonotonicClock(cfg.MonotonicClock)
+		retryStart = monoNow()
+	}
 	cfg, err := normalizeRetryConfig(cfg)
 	if err != nil {
 		return Summary{}, err
@@ -262,28 +273,33 @@ func Retry(ctx context.Context, cfg RetryConfig) (summary Summary, retryErr erro
 	if err := validateCoverageMatchesCrawlPlan(cfg.BaseURI, boundPlan, cfg.Coverage); err != nil {
 		return Summary{}, fmt.Errorf("retry coverage authority: %w", err)
 	}
-	publishStart := monoNow()
+	var publishStart time.Duration
+	if monoNow != nil {
+		publishStart = monoNow()
+	}
 	res, err := retryWithLease(ctx, cfg, plan, authority, lease)
 	if err != nil {
 		return Summary{}, err
 	}
-	retryEnd := monoNow()
-	prepDur := clampedSpan(publishStart, retryStart)
-	pubDur := clampedSpan(retryEnd, publishStart)
-	res.Diagnostics = &BuildDiagnostics{
-		Elapsed: clampedSpan(retryEnd, retryStart),
-		Phases: PhaseDurations{
-			Prepare:           durationPtr(prepDur),
-			CompactAndPublish: durationPtr(pubDur),
-		},
-		Marks: PhaseMarks{
-			Start:        retryStart,
-			PublishStart: publishStart,
-			End:          retryEnd,
-		},
-		// Publish-only recovery performs zero listing work; LatencyMS and
-		// ConcurrencyLimit remain nil so no-observations is distinct from zero.
-		List: &crawler.ListStats{},
+	if cfg.CollectDiagnostics {
+		retryEnd := monoNow()
+		prepDur := clampedSpan(publishStart, retryStart)
+		pubDur := clampedSpan(retryEnd, publishStart)
+		res.Diagnostics = &BuildDiagnostics{
+			Elapsed: clampedSpan(retryEnd, retryStart),
+			Phases: PhaseDurations{
+				Prepare:           durationPtr(prepDur),
+				CompactAndPublish: durationPtr(pubDur),
+			},
+			Marks: PhaseMarks{
+				Start:        retryStart,
+				PublishStart: publishStart,
+				End:          retryEnd,
+			},
+			// Publish-only recovery performs zero listing work; LatencyMS and
+			// ConcurrencyLimit remain nil so no-observations is distinct from zero.
+			List: &crawler.ListStats{},
+		}
 	}
 	return res, nil
 }

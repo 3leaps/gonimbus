@@ -114,11 +114,13 @@ writes one line; formatted, a durable success looks like this:
 
 Accept the receipt as authoritative only when `status` is `success`.
 
-**Receipt `diagnostics` object (metadata-only, default-on with `--no-diagnostics` opt-out):**
+**Receipt `diagnostics` object (metadata-only, default-on under `--json` with `--no-diagnostics` opt-out):**
 
-Pass `--no-diagnostics` to omit the `diagnostics` object completely (keeps
-`schema_version` at `1.0.0` with the exact pre-diagnostics receipt shape for
-strict readers or verbatim receipt diffing).
+Diagnostics collection runs only when `--json` is set and `--no-diagnostics` is
+not. Pass `--no-diagnostics` to disable collection and omit the `diagnostics`
+object completely (keeps `schema_version` at `1.0.0` with the exact
+pre-diagnostics receipt shape for strict readers, verbatim receipt diffing, or
+zero-collection runs).
 
 - `elapsed_ms`: monotonic wall time from `index build` command entry (before
   preflight and maintenance lease acquisition) through the terminal commit
@@ -130,9 +132,12 @@ strict readers or verbatim receipt diffing).
   `journal_seal_ms` and `compact_and_publish_ms` appear only for durable /
   `both` builds):
   - `prepare_setup_ms`: command setup, manifest/identity checks, maintenance
-    lease, provider construction, storage path setup, and pre-crawl engine
-    write-lease / parent-capture setup.
-  - `prepare_discovery_ms`: scope compilation and prefix-plan validation.
+    lease, provider construction, storage path setup, post-compilation
+    prefix-plan validation, and pre-crawl engine write-lease / parent-capture
+    setup.
+  - `prepare_discovery_ms`: scope compilation including prefix listing
+    (`ListCommonPrefixes`); subsequent prefix-plan validation is counted in
+    `prepare_setup_ms`.
   - `crawl_ms`: object listing and observation ingestion across lanes.
   - `journal_seal_ms`: sealing and closing lane journals.
   - `compact_and_publish_ms`: durable merge/compaction, Parquet segment write,
@@ -146,14 +151,22 @@ strict readers or verbatim receipt diffing).
   - `calls`: total logical `provider.List` invocations across all lanes
     (including empty pages and calls returning an error).
   - `throttled_calls`: subset of `calls` returning a classified throttle error
-    (the crawler does not retry returned throttles).
+    (the crawler does not retry returned throttles). A returned throttle fails
+    its lane, and a failed `durable` or `both` build writes no receipt, so a
+    committed `durable` or `both` receipt reports `0` (a partial `--format
+sqlite` receipt can report non-zero). A `0` here is not evidence that the
+    store did not throttle — SDK-absorbed throttling appears only in
+    `latency_ms`.
   - `latency_ms` (`p50`, `p95`, `max`): nearest-rank integer-millisecond
     quantiles over completed logical `provider.List` calls (measured after
-    rate-limiter waits and including SDK-internal waits) computed from a bounded
-    mergeable log-linear histogram (1 ms buckets under 100 ms, 10 ms under 1 s,
-    100 ms under 10 s, 1 s under 60 s, 10 s under 600 s, exact max). Omitted
-    when `calls == 0` so no observations is distinct from zero. Because lanes
-    overlap, the sum of logical call latencies can exceed `elapsed_ms`.
+    rate-limiter waits and including SDK-internal waits) computed from a shared
+    bounded log-linear histogram. `p50` and `p95` are reported as the upper
+    bound of their histogram bucket, capped at exact `max` (1 ms step under
+    100 ms, 10 ms step from 100 ms to 999 ms, 100 ms step from 1 s to 9.999 s,
+    1 s step from 10 s to 59.999 s, 10 s step from 60 s to 599.999 s, exact
+    `max`). Omitted when `calls == 0` so no observations is distinct from zero.
+    Because lanes overlap, the sum of logical call latencies can exceed
+    `elapsed_ms`.
   - `concurrency_limit` and `peak_in_flight`: run-global effective permit
     ceiling and maximum simultaneous in-flight `List` calls observed.
   - `in_flight_ms`: monotonic wall time with one or more `List` calls
