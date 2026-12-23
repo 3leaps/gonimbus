@@ -838,9 +838,12 @@ must refuse up front rather than falling back to HEAD-then-PUT.
   under concurrent operations; Gonimbus never maps `409` to `ALREADY_EXISTS`.
   Single conditional PUTs perform bounded retries with the same precondition,
   and conditional multipart uploads restart from a fresh multipart upload after
-  aborting the conflicted upload (configure a bucket lifecycle rule for
-  incomplete multipart uploads alongside `.gonimbus-preflight/` expiry in case
-  an abort fails during a restart). Because multipart `409` restarts re-read the
+  aborting the conflicted upload (grant the destination identity
+  `s3:AbortMultipartUpload` so refused or conflicted conditional multipart
+  completions can abort their uploaded parts rather than leaving incomplete
+  parts behind, and configure a bucket lifecycle rule for incomplete multipart
+  uploads alongside `.gonimbus-preflight/` expiry in case an abort fails during
+  a restart). Because multipart `409` restarts re-read the
   source object, `--require-create-only` alone permits a mutated same-sized
   source in unpinned mode; pair with `--require-source-match` (and an immutable
   source version where supported) for deterministic replay, while still keeping
