@@ -177,7 +177,7 @@ func (r *Runner) Build(ctx context.Context) (summary Summary, buildErr error) {
 	if err != nil {
 		return Summary{}, err
 	}
-	if cfg.CollectDiagnostics {
+	if cfg.CollectDiagnostics && monoNow != nil {
 		buildEnd := monoNow()
 		prepDur := clampedSpan(crawlResult.crawlStart, buildStart)
 		crawlDur := clampedSpan(crawlResult.crawlEnd, crawlResult.crawlStart)
@@ -279,9 +279,9 @@ func Retry(ctx context.Context, cfg RetryConfig) (summary Summary, retryErr erro
 	}
 	res, err := retryWithLease(ctx, cfg, plan, authority, lease)
 	if err != nil {
-		return Summary{}, err
+		return res, err
 	}
-	if cfg.CollectDiagnostics {
+	if cfg.CollectDiagnostics && monoNow != nil {
 		retryEnd := monoNow()
 		prepDur := clampedSpan(publishStart, retryStart)
 		pubDur := clampedSpan(retryEnd, publishStart)

@@ -98,7 +98,7 @@ writes one line; formatted, a durable success looks like this:
     "list": {
       "calls": 18,
       "throttled_calls": 0,
-      "latency_ms": { "p50": 180, "p95": 420, "max": 610 },
+      "latency_ms": { "p50": 189, "p95": 429, "max": 610 },
       "concurrency_limit": 4,
       "peak_in_flight": 4,
       "in_flight_ms": 3790
@@ -106,7 +106,7 @@ writes one line; formatted, a durable success looks like this:
     "discovery": {
       "calls": 3,
       "throttled_calls": 0,
-      "latency_ms": { "p50": 135, "p95": 150, "max": 150 }
+      "latency_ms": { "p50": 139, "p95": 150, "max": 150 }
     }
   }
 }
@@ -153,9 +153,9 @@ zero-collection runs).
   - `throttled_calls`: subset of `calls` returning a classified throttle error
     (the crawler does not retry returned throttles). A returned throttle fails
     its lane, and a failed `durable` or `both` build writes no receipt, so a
-    committed `durable` or `both` receipt reports `0` (a partial `--format
-sqlite` receipt can report non-zero). A `0` here is not evidence that the
-    store did not throttle — SDK-absorbed throttling appears only in
+    committed `durable` or `both` receipt reports `0` (a partial
+    `--format sqlite` receipt can report non-zero). A `0` here is not evidence
+    that the store did not throttle — SDK-absorbed throttling appears only in
     `latency_ms`.
   - `latency_ms` (`p50`, `p95`, `max`): nearest-rank integer-millisecond
     quantiles over completed logical `provider.List` calls (measured after

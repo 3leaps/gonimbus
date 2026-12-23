@@ -39,13 +39,31 @@ func TestLatencyHistogram_BoundsAndQuantiles(t *testing.T) {
 	require.Equal(t, int64(0), ns.P95)
 	require.Equal(t, int64(0), ns.Max)
 
-	// Overflow tier (>= 600s) preserves exact max.
+	// Overflow tier (>= 600s) preserves exact max even alongside fast calls
+	// (9 fast + 1 overflow = 10 calls; ceil(0.95*10) = 10 lands in overflow tier).
 	var huge latencyHistogram
+	for i := 0; i < 9; i++ {
+		huge.observe(10 * time.Millisecond)
+	}
 	huge.observe(750 * time.Second)
 	hs := huge.summary()
 	require.NotNil(t, hs)
+	require.Equal(t, int64(10), hs.P50)
 	require.Equal(t, int64(750000), hs.Max)
 	require.Equal(t, int64(750000), hs.P95)
+
+	// 100-999ms tier reports bucket upper bound (ending in 9) and tracks max
+	// past the first observation with p95 < max.
+	var mid latencyHistogram
+	for i := 0; i < 19; i++ {
+		mid.observe(180 * time.Millisecond)
+	}
+	mid.observe(500 * time.Millisecond)
+	ms := mid.summary()
+	require.NotNil(t, ms)
+	require.Equal(t, int64(189), ms.P50, "180ms lands in [180..189]ms bucket")
+	require.Equal(t, int64(189), ms.P95, "19th of 20 observations lands in [180..189]ms bucket")
+	require.Equal(t, int64(500), ms.Max, "max tracks past the first observation and stays distinct from p95")
 }
 
 func TestListStatsCollector_OverlappingInFlightAndNonMonotonicGuard(t *testing.T) {
@@ -76,6 +94,19 @@ func TestListStatsCollector_OverlappingInFlightAndNonMonotonicGuard(t *testing.T
 	require.Equal(t, int64(150), snap.LatencyMS.P50)
 	require.Equal(t, int64(150), snap.LatencyMS.P95)
 	require.Equal(t, int64(150), snap.LatencyMS.Max)
+
+	// Non-throttle error increments calls and records latency while leaving
+	// throttled_calls unchanged at 0.
+	now.Store(int64(400 * time.Millisecond))
+	s3 := col.BeginCall()
+	now.Store(int64(720 * time.Millisecond))
+	col.EndCall(s3, &provider.ProviderError{Op: "List", Provider: provider.ProviderS3, Err: provider.ErrAccessDenied})
+
+	snapErr := col.Snapshot()
+	require.Equal(t, int64(3), snapErr.Calls)
+	require.Equal(t, int64(0), snapErr.ThrottledCalls, "non-throttle error must not increment throttled_calls")
+	require.NotNil(t, snapErr.LatencyMS)
+	require.Equal(t, int64(320), snapErr.LatencyMS.Max, "failed call latency must be recorded in histogram")
 }
 
 type statsTestProvider struct {
@@ -186,9 +217,11 @@ func TestCrawlerListStats_OverlappingFilteredPrefixesEmptyPagesAndRateLimitExclu
 	require.Greater(t, sum.ListStats.LatencyMS.Max, int64(0))
 
 	// Rate-limit wait must fall outside provider.List latency:
-	// With a 20 req/s rate limit (~50ms between calls) and an instant fake clock
-	// inside List, measured List latency stays 0ms while real wall time waits.
-	var instantClock atomic.Int64
+	// Use the real advancing monotonic clock (DefaultMonotonicNow) with a
+	// 20 req/s rate limit (~50ms between calls) and instant fake List calls.
+	// Real wall time waits >= 35ms, while measured logical List latency stays
+	// well under 20ms (moving BeginCall before waitForRateLimit would include
+	// the ~50ms wait and fail this assertion).
 	rlProv := &statsTestProvider{
 		pages: map[string][]*provider.ListResult{
 			"p/": {
@@ -200,7 +233,7 @@ func TestCrawlerListStats_OverlappingFilteredPrefixesEmptyPagesAndRateLimitExclu
 	mAll, err := match.New(match.Config{Includes: []string{"**"}})
 	require.NoError(t, err)
 	rlBudget := NewRequestBudget(1, 20)
-	rlStats := NewListStatsCollector(rlBudget.Concurrency(), func() time.Duration { return time.Duration(instantClock.Load()) })
+	rlStats := NewListStatsCollector(rlBudget.Concurrency(), DefaultMonotonicNow)
 	cRL := New(rlProv, mAll, &mockWriter{}, "job-rl", Config{Concurrency: 1, RateLimit: 20}).
 		WithRequestBudget(rlBudget).
 		WithListStats(rlStats).
@@ -208,11 +241,11 @@ func TestCrawlerListStats_OverlappingFilteredPrefixesEmptyPagesAndRateLimitExclu
 	rlStart := time.Now()
 	rlSum, err := cRL.Run(context.Background())
 	require.NoError(t, err)
-	require.GreaterOrEqual(t, time.Since(rlStart), 30*time.Millisecond, "rate limiter actually waited")
+	require.GreaterOrEqual(t, time.Since(rlStart), 35*time.Millisecond, "rate limiter actually waited")
 	require.NotNil(t, rlSum.ListStats)
 	require.Equal(t, int64(2), rlSum.ListStats.Calls)
 	require.NotNil(t, rlSum.ListStats.LatencyMS)
-	require.Equal(t, int64(0), rlSum.ListStats.LatencyMS.Max, "rate-limit wait must stay outside logical List latency")
+	require.Less(t, rlSum.ListStats.LatencyMS.Max, int64(20), "rate-limit wait must stay outside logical List latency")
 }
 
 func TestCrawlerListStats_OptInDisabledByDefault(t *testing.T) {

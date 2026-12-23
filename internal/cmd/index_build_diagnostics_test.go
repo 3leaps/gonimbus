@@ -3,9 +3,11 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,23 +16,28 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/3leaps/gonimbus/internal/providerdispatch"
+	"github.com/3leaps/gonimbus/pkg/crawler"
 	"github.com/3leaps/gonimbus/pkg/indexbuild"
 	"github.com/3leaps/gonimbus/pkg/provider"
 	"github.com/3leaps/gonimbus/pkg/uri"
 )
 
 type diagScopeFakeProvider struct {
-	prefixes  map[string][]*provider.ListCommonPrefixesResult
-	objects   []provider.ObjectSummary
-	listErrBy map[string]error
-	onPrefix  func()
-	onList    func(prefix string)
-	prefixIdx map[string]int
+	prefixes    map[string][]*provider.ListCommonPrefixesResult
+	prefixErrBy map[string]error
+	objects     []provider.ObjectSummary
+	listErrBy   map[string]error
+	onPrefix    func()
+	onList      func(prefix string)
+	prefixIdx   map[string]int
 }
 
 func (p *diagScopeFakeProvider) ListCommonPrefixes(_ context.Context, opts provider.ListCommonPrefixesOptions) (*provider.ListCommonPrefixesResult, error) {
 	if p.onPrefix != nil {
 		p.onPrefix()
+	}
+	if err, ok := p.prefixErrBy[opts.Prefix]; ok {
+		return nil, err
 	}
 	if p.prefixIdx == nil {
 		p.prefixIdx = map[string]int{}
@@ -211,6 +218,21 @@ func TestIndexBuildReceiptDiagnostics_DiscoveryVsCrawlIsolationAndFormats(t *tes
 	require.Contains(t, rawFields, "diagnostics")
 	require.NotContains(t, rawFields, "verification")
 
+	// Pin zero-valued counters on the wire ("zero means measured and none"):
+	// raw JSON keys must be present even when throttled_calls is 0.
+	diagMap, ok := rawFields["diagnostics"].(map[string]any)
+	require.True(t, ok)
+	listMap, ok := diagMap["list"].(map[string]any)
+	require.True(t, ok)
+	require.Contains(t, listMap, "calls")
+	require.Contains(t, listMap, "throttled_calls")
+	require.Contains(t, listMap, "peak_in_flight")
+	require.Contains(t, listMap, "in_flight_ms")
+	discMap, ok := diagMap["discovery"].(map[string]any)
+	require.True(t, ok)
+	require.Contains(t, discMap, "calls")
+	require.Contains(t, discMap, "throttled_calls")
+
 	type legacyReceipt struct {
 		Type          string `json:"type"`
 		SchemaVersion string `json:"schema_version"`
@@ -265,13 +287,18 @@ func TestIndexBuildReceiptDiagnostics_DiscoveryVsCrawlIsolationAndFormats(t *tes
 		*recBoth.Diagnostics.Phases.FinalizeMS
 	require.InDelta(t, float64(recBoth.Diagnostics.ElapsedMS), float64(sumBoth), 7.0)
 
-	// Acceptance case 3: --format sqlite omits durable/verify phases and reconciles.
-	recSQLite, _ := runBuild(t, "sqlite", 50, 20)
+	// Acceptance case 3 & 5: --format sqlite omits durable/verify phases,
+	// reconciles, isolates injected discovery vs crawl delays, and reports
+	// concurrency_limit.
+	recSQLite, _ := runBuild(t, "sqlite", 250, 20)
 	require.Equal(t, "success", recSQLite.Status)
 	require.NotNil(t, recSQLite.Diagnostics)
 	require.Nil(t, recSQLite.Diagnostics.Phases.JournalSealMS)
 	require.Nil(t, recSQLite.Diagnostics.Phases.CompactAndPublishMS)
 	require.Nil(t, recSQLite.Diagnostics.Phases.VerifyMS)
+	require.GreaterOrEqual(t, *recSQLite.Diagnostics.Phases.PrepareDiscoveryMS, int64(500), "SQLite discovery delay must land in prepare_discovery_ms")
+	require.Less(t, *recSQLite.Diagnostics.Phases.PrepareSetupMS, int64(250), "SQLite discovery delay must not leak into prepare_setup_ms")
+	require.Less(t, *recSQLite.Diagnostics.Phases.CrawlMS, int64(250), "SQLite discovery delay must not leak into crawl_ms")
 	sumSQLite := *recSQLite.Diagnostics.Phases.PrepareSetupMS +
 		*recSQLite.Diagnostics.Phases.PrepareDiscoveryMS +
 		*recSQLite.Diagnostics.Phases.CrawlMS +
@@ -279,6 +306,8 @@ func TestIndexBuildReceiptDiagnostics_DiscoveryVsCrawlIsolationAndFormats(t *tes
 	require.InDelta(t, float64(recSQLite.Diagnostics.ElapsedMS), float64(sumSQLite), 4.0)
 	require.Equal(t, int64(2), recSQLite.Diagnostics.Discovery.Calls)
 	require.Equal(t, int64(2), recSQLite.Diagnostics.List.Calls)
+	require.NotNil(t, recSQLite.Diagnostics.List.ConcurrencyLimit)
+	require.Equal(t, 2, *recSQLite.Diagnostics.List.ConcurrencyLimit)
 }
 
 func TestIndexBuildReceiptDiagnostics_SQLitePartialThrottleAndDurableFailureUnchanged(t *testing.T) {
@@ -552,4 +581,190 @@ build:
 			require.Equal(t, int64(1), rec.Diagnostics.List.Calls)
 		})
 	}
+}
+
+func TestIndexBuildReceiptDiagnostics_DiscoveryErrorPassThroughAndThrottleCount(t *testing.T) {
+	manifestPath := writeDiscoverScopeManifest(t)
+	discErr := errors.New("synthetic prefix listing failure")
+
+	for _, noDiag := range []bool{false, true} {
+		name := "diagnostics_on"
+		if noDiag {
+			name = "diagnostics_off"
+		}
+		t.Run(name, func(t *testing.T) {
+			resetAppDataRootTestState(t)
+			t.Setenv("GONIMBUS_DATA_DIR", filepath.Join(t.TempDir(), "gonimbus-data"))
+
+			oldSource := newIndexBuildEngineSource
+			newIndexBuildEngineSource = func(context.Context, *uri.ObjectURI, providerdispatch.SourceOptions) (provider.Provider, error) {
+				return &diagScopeFakeProvider{
+					prefixErrBy: map[string]error{"data/": discErr},
+				}, nil
+			}
+			t.Cleanup(func() { newIndexBuildEngineSource = oldSource })
+
+			restore := withIndexBuildExperimentalEngineTestState(t)
+			t.Cleanup(restore)
+			indexBuildJobPath = manifestPath
+			indexBuildFormat = "durable"
+			indexBuildJSON = true
+			indexBuildNoDiagnostics = noDiag
+
+			cmd := &cobra.Command{Use: "build"}
+			cmd.SetContext(context.Background())
+			var out strings.Builder
+			cmd.SetOut(&out)
+			err := runIndexBuild(cmd, nil)
+			require.Error(t, err, "ListCommonPrefixes error must fail build identically with diagnostics on or off")
+			require.ErrorIs(t, err, discErr)
+			require.Empty(t, strings.TrimSpace(out.String()))
+		})
+	}
+
+	// Pin observingPrefixLister throttle counting and error pass-through directly.
+	throttledErr := &provider.ProviderError{Op: "ListCommonPrefixes", Provider: provider.ProviderS3, Err: provider.ErrThrottled}
+	col := crawler.NewListStatsCollector(0, nil)
+	wrapped := &observingPrefixLister{
+		inner: &diagScopeFakeProvider{prefixErrBy: map[string]error{"data/": throttledErr}},
+		stats: col,
+	}
+	_, err := wrapped.ListCommonPrefixes(context.Background(), provider.ListCommonPrefixesOptions{Prefix: "data/"})
+	require.ErrorIs(t, err, throttledErr)
+	rec := toDiscoveryStatsRecord(col)
+	require.NotNil(t, rec)
+	require.Equal(t, int64(1), rec.Calls)
+	require.Equal(t, int64(1), rec.ThrottledCalls)
+	require.NotNil(t, rec.LatencyMS)
+}
+
+func TestIndexBuildReceiptDiagnostics_SQLitePreservesConcurrencyAndRateLimit(t *testing.T) {
+	base := time.Date(2026, 4, 1, 16, 0, 0, 0, time.UTC)
+
+	t.Run("concurrency_preserved", func(t *testing.T) {
+		resetAppDataRootTestState(t)
+		t.Setenv("GONIMBUS_DATA_DIR", filepath.Join(t.TempDir(), "gonimbus-data"))
+
+		manifestPath := filepath.Join(t.TempDir(), "sqlite-conc.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte(`version: "1.0"
+connection:
+  provider: s3
+  bucket: synthetic-diag-bucket
+  base_uri: s3://synthetic-diag-bucket/data/
+identity:
+  storage_provider: aws_s3
+build:
+  source: crawl
+  scope:
+    type: prefix_list
+    prefixes:
+      - "site-a/"
+      - "site-b/"
+  match:
+    includes: ["**"]
+  crawl:
+    concurrency: 2
+`), 0o600))
+
+		// Barrier requires both prefixes to be in flight simultaneously.
+		// If diagnostics-on collapsed budget concurrency to 1, this barrier times out.
+		bothStarted := make(chan struct{})
+		var inFlight atomic.Int32
+		var reachedTwo atomic.Bool
+		var release sync.Once
+		oldSource := newIndexBuildEngineSource
+		newIndexBuildEngineSource = func(context.Context, *uri.ObjectURI, providerdispatch.SourceOptions) (provider.Provider, error) {
+			return &diagScopeFakeProvider{
+				objects: []provider.ObjectSummary{
+					{Key: "data/site-a/a.txt", Size: 10, ETag: `"ea"`, LastModified: base, StorageClass: "STANDARD"},
+					{Key: "data/site-b/b.txt", Size: 20, ETag: `"eb"`, LastModified: base, StorageClass: "STANDARD"},
+				},
+				onList: func(_ string) {
+					if inFlight.Add(1) == 2 {
+						reachedTwo.Store(true)
+						release.Do(func() { close(bothStarted) })
+					}
+					select {
+					case <-bothStarted:
+					case <-time.After(1 * time.Second):
+					}
+					inFlight.Add(-1)
+				},
+			}, nil
+		}
+		t.Cleanup(func() { newIndexBuildEngineSource = oldSource })
+
+		restore := withIndexBuildExperimentalEngineTestState(t)
+		t.Cleanup(restore)
+		indexBuildJobPath = manifestPath
+		indexBuildFormat = "sqlite"
+		indexBuildJSON = true
+
+		cmd := &cobra.Command{Use: "build"}
+		cmd.SetContext(context.Background())
+		var out strings.Builder
+		cmd.SetOut(&out)
+		require.NoError(t, runIndexBuild(cmd, nil))
+
+		require.True(t, reachedTwo.Load(), "SQLite build with concurrency=2 and diagnostics on must overlap two List calls")
+		var rec indexBuildResultRecord
+		require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(out.String())), &rec))
+		require.NotNil(t, rec.Diagnostics)
+		require.NotNil(t, rec.Diagnostics.List)
+		require.NotNil(t, rec.Diagnostics.List.ConcurrencyLimit)
+		require.Equal(t, 2, *rec.Diagnostics.List.ConcurrencyLimit)
+		require.Equal(t, 2, rec.Diagnostics.List.PeakInFlight)
+	})
+
+	t.Run("rate_limit_preserved", func(t *testing.T) {
+		resetAppDataRootTestState(t)
+		t.Setenv("GONIMBUS_DATA_DIR", filepath.Join(t.TempDir(), "gonimbus-data"))
+
+		manifestPath := filepath.Join(t.TempDir(), "sqlite-rl.yaml")
+		require.NoError(t, os.WriteFile(manifestPath, []byte(`version: "1.0"
+connection:
+  provider: s3
+  bucket: synthetic-diag-bucket
+  base_uri: s3://synthetic-diag-bucket/data/
+identity:
+  storage_provider: aws_s3
+build:
+  source: crawl
+  scope:
+    type: prefix_list
+    prefixes:
+      - "site-a/"
+      - "site-b/"
+  match:
+    includes: ["**"]
+  crawl:
+    concurrency: 1
+    rate_limit: 20
+`), 0o600))
+
+		oldSource := newIndexBuildEngineSource
+		newIndexBuildEngineSource = func(context.Context, *uri.ObjectURI, providerdispatch.SourceOptions) (provider.Provider, error) {
+			return &diagScopeFakeProvider{
+				objects: []provider.ObjectSummary{
+					{Key: "data/site-a/a.txt", Size: 10, ETag: `"ea"`, LastModified: base, StorageClass: "STANDARD"},
+					{Key: "data/site-b/b.txt", Size: 20, ETag: `"eb"`, LastModified: base, StorageClass: "STANDARD"},
+				},
+			}, nil
+		}
+		t.Cleanup(func() { newIndexBuildEngineSource = oldSource })
+
+		restore := withIndexBuildExperimentalEngineTestState(t)
+		t.Cleanup(restore)
+		indexBuildJobPath = manifestPath
+		indexBuildFormat = "sqlite"
+		indexBuildJSON = true
+
+		cmd := &cobra.Command{Use: "build"}
+		cmd.SetContext(context.Background())
+		var out strings.Builder
+		cmd.SetOut(&out)
+		start := time.Now()
+		require.NoError(t, runIndexBuild(cmd, nil))
+		require.GreaterOrEqual(t, time.Since(start), 35*time.Millisecond, "SQLite build with rate_limit=20 and diagnostics on must enforce rate limit")
+	})
 }
