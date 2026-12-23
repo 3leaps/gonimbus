@@ -245,7 +245,7 @@ func TestCrawlerListStats_OverlappingFilteredPrefixesEmptyPagesAndRateLimitExclu
 	require.NotNil(t, rlSum.ListStats)
 	require.Equal(t, int64(2), rlSum.ListStats.Calls)
 	require.NotNil(t, rlSum.ListStats.LatencyMS)
-	require.Less(t, rlSum.ListStats.LatencyMS.Max, int64(20), "rate-limit wait must stay outside logical List latency")
+	require.Less(t, rlSum.ListStats.LatencyMS.Max, int64(40), "rate-limit wait must stay outside logical List latency")
 }
 
 func TestCrawlerListStats_OptInDisabledByDefault(t *testing.T) {

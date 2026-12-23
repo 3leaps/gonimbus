@@ -33,6 +33,9 @@ type Config struct {
 	// every user object and provenance sidecar, refusing before any user-key write
 	// if any enabled destination or sidecar root cannot prove If-Absent support.
 	// Rejects overwrite, overwrite-if-source-newer, and quarantine collision modes.
+	// Checkpoint binding and resume-identity enforcement remain the caller's
+	// responsibility (see CheckpointStore): NewRunner resumes whatever store it is
+	// given.
 	RequireCreateOnly bool
 	// Metadata controls destination metadata and storage-class PUT options.
 	Metadata MetadataPlan

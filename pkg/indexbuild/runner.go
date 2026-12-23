@@ -139,7 +139,7 @@ func (r *Runner) Build(ctx context.Context) (summary Summary, buildErr error) {
 		prefixes:           prefixes,
 		lossAcknowledgment: substrateAck,
 		collectDiagnostics: cfg.CollectDiagnostics,
-		monoNow:            monoNow,
+		monoNow:            r.config.MonotonicClock,
 	})
 	if err != nil {
 		return Summary{}, err

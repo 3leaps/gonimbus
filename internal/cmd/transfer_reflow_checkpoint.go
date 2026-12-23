@@ -33,6 +33,7 @@ type reflowStateStore interface {
 	OperationCheckpointFingerprint(ctx context.Context, operation string) (string, error)
 	SetRequireCreateOnly(ctx context.Context, required bool) error
 	RequireCreateOnly(ctx context.Context) (bool, error)
+	HasDoneItems(ctx context.Context) (bool, error)
 	ItemDone(ctx context.Context, sourceURI, destURI string) (bool, string, error)
 	UnitDone(ctx context.Context, unitKey string) (bool, string, error)
 	UpsertItem(ctx context.Context, p reflowstate.UpsertItemParams) error

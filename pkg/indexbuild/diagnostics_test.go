@@ -129,12 +129,21 @@ func TestBuildAndRetryDiagnostics_MonotonicPhasesAndPublishOnlyRecovery(t *testi
 	require.GreaterOrEqual(t, *sum.Diagnostics.Phases.CompactAndPublish, 400*time.Millisecond)
 	require.Less(t, *sum.Diagnostics.Phases.Crawl, 200*time.Millisecond)
 
-	// Exclusive phases sum EXACTLY to Elapsed.
+	// Exclusive phases sum EXACTLY to Elapsed and match Marks boundaries exactly.
 	phaseSum := *sum.Diagnostics.Phases.Prepare +
 		*sum.Diagnostics.Phases.Crawl +
 		*sum.Diagnostics.Phases.JournalSeal +
 		*sum.Diagnostics.Phases.CompactAndPublish
 	require.Equal(t, sum.Diagnostics.Elapsed, phaseSum, "exclusive engine phases must reconcile exactly to elapsed")
+	require.Greater(t, *sum.Diagnostics.Phases.Prepare, time.Duration(0))
+	require.Greater(t, *sum.Diagnostics.Phases.Crawl, time.Duration(0))
+	m := sum.Diagnostics.Marks
+	require.True(t, m.Start < m.CrawlStart && m.CrawlStart < m.CrawlEnd && m.CrawlEnd < m.SealEnd && m.SealEnd == m.PublishStart && m.PublishStart < m.End)
+	require.Equal(t, *sum.Diagnostics.Phases.Prepare, m.CrawlStart-m.Start)
+	require.Equal(t, *sum.Diagnostics.Phases.Crawl, m.CrawlEnd-m.CrawlStart)
+	require.Equal(t, *sum.Diagnostics.Phases.JournalSeal, m.SealEnd-m.CrawlEnd)
+	require.Equal(t, *sum.Diagnostics.Phases.CompactAndPublish, m.End-m.SealEnd)
+	require.Equal(t, sum.Diagnostics.Elapsed, m.End-m.Start)
 
 	require.NotNil(t, sum.Diagnostics.List)
 	require.Equal(t, int64(2), sum.Diagnostics.List.Calls)
@@ -166,7 +175,14 @@ func TestBuildAndRetryDiagnostics_MonotonicPhasesAndPublishOnlyRecovery(t *testi
 	require.NotNil(t, retrySum.Diagnostics.Phases.CompactAndPublish)
 	require.Nil(t, retrySum.Diagnostics.Phases.Crawl, "publish-only retry must omit crawl phase")
 	require.Nil(t, retrySum.Diagnostics.Phases.JournalSeal, "publish-only retry must omit journal_seal phase")
+	require.Greater(t, *retrySum.Diagnostics.Phases.Prepare, time.Duration(0), "retry prepare span must be measured")
+	require.Greater(t, *retrySum.Diagnostics.Phases.CompactAndPublish, time.Duration(0))
 	require.Equal(t, retrySum.Diagnostics.Elapsed, *retrySum.Diagnostics.Phases.Prepare+*retrySum.Diagnostics.Phases.CompactAndPublish)
+	rm := retrySum.Diagnostics.Marks
+	require.True(t, rm.Start < rm.PublishStart && rm.PublishStart < rm.End)
+	require.Equal(t, *retrySum.Diagnostics.Phases.Prepare, rm.PublishStart-rm.Start)
+	require.Equal(t, *retrySum.Diagnostics.Phases.CompactAndPublish, rm.End-rm.PublishStart)
+	require.Equal(t, retrySum.Diagnostics.Elapsed, rm.End-rm.Start)
 	require.NotNil(t, retrySum.Diagnostics.List)
 	require.Equal(t, int64(0), retrySum.Diagnostics.List.Calls)
 	require.Nil(t, retrySum.Diagnostics.List.LatencyMS, "zero calls must omit latency_ms")
@@ -236,6 +252,33 @@ func TestBuildAndRetryDiagnostics_DisabledByDefaultZeroClockReads(t *testing.T) 
 	require.NoError(t, err)
 	require.Nil(t, retrySum.Diagnostics, "Retry must not collect Diagnostics unless CollectDiagnostics is enabled")
 	require.Equal(t, int64(0), clockReads.Load(), "Retry must not read monotonic clock when CollectDiagnostics is false")
+
+	// Clock-independent check on runCrawlLanes: with collectDiagnostics=false and
+	// monoNow=nil (default fallback clock), runCrawlLanes must still leave listStats
+	// nil and all timing marks zero.
+	laneJournalDir := filepath.Join(root, "journals-lane-off")
+	laneCfg := cfg
+	laneCfg.Paths.JournalDir = laneJournalDir
+	matcher, err := buildMatcher("data/", laneCfg.Match)
+	require.NoError(t, err)
+	journalPlan, err := journalCrawlPlan("data/", laneCfg.CrawlPrefixes)
+	require.NoError(t, err)
+	laneRes, err := runCrawlLanes(context.Background(), crawlLanesConfig{
+		build:              laneCfg,
+		basePrefix:         "data/",
+		matcher:            matcher,
+		crawl:              crawler.DefaultConfig(),
+		maxLanes:           1,
+		journalPlan:        journalPlan,
+		prefixes:           laneCfg.CrawlPrefixes,
+		collectDiagnostics: false,
+		monoNow:            nil,
+	})
+	require.NoError(t, err)
+	require.Nil(t, laneRes.listStats, "runCrawlLanes must not populate listStats when collectDiagnostics is false")
+	require.Zero(t, laneRes.crawlStart)
+	require.Zero(t, laneRes.crawlEnd)
+	require.Zero(t, laneRes.sealEnd)
 }
 
 func TestRetry_PreservesPopulatedSummaryOnPostPublishEventError(t *testing.T) {

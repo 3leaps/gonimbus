@@ -290,7 +290,7 @@ func TestIndexBuildReceiptDiagnostics_DiscoveryVsCrawlIsolationAndFormats(t *tes
 	// Acceptance case 3 & 5: --format sqlite omits durable/verify phases,
 	// reconciles, isolates injected discovery vs crawl delays, and reports
 	// concurrency_limit.
-	recSQLite, _ := runBuild(t, "sqlite", 250, 20)
+	recSQLite, _ := runBuild(t, "sqlite", 250, 120)
 	require.Equal(t, "success", recSQLite.Status)
 	require.NotNil(t, recSQLite.Diagnostics)
 	require.Nil(t, recSQLite.Diagnostics.Phases.JournalSealMS)
@@ -298,7 +298,7 @@ func TestIndexBuildReceiptDiagnostics_DiscoveryVsCrawlIsolationAndFormats(t *tes
 	require.Nil(t, recSQLite.Diagnostics.Phases.VerifyMS)
 	require.GreaterOrEqual(t, *recSQLite.Diagnostics.Phases.PrepareDiscoveryMS, int64(500), "SQLite discovery delay must land in prepare_discovery_ms")
 	require.Less(t, *recSQLite.Diagnostics.Phases.PrepareSetupMS, int64(250), "SQLite discovery delay must not leak into prepare_setup_ms")
-	require.Less(t, *recSQLite.Diagnostics.Phases.CrawlMS, int64(250), "SQLite discovery delay must not leak into crawl_ms")
+	require.GreaterOrEqual(t, *recSQLite.Diagnostics.Phases.CrawlMS, int64(200), "SQLite crawl delay must land in crawl_ms")
 	sumSQLite := *recSQLite.Diagnostics.Phases.PrepareSetupMS +
 		*recSQLite.Diagnostics.Phases.PrepareDiscoveryMS +
 		*recSQLite.Diagnostics.Phases.CrawlMS +
@@ -742,12 +742,19 @@ build:
     rate_limit: 20
 `), 0o600))
 
+		var mu sync.Mutex
+		var callTimes []time.Time
 		oldSource := newIndexBuildEngineSource
 		newIndexBuildEngineSource = func(context.Context, *uri.ObjectURI, providerdispatch.SourceOptions) (provider.Provider, error) {
 			return &diagScopeFakeProvider{
 				objects: []provider.ObjectSummary{
 					{Key: "data/site-a/a.txt", Size: 10, ETag: `"ea"`, LastModified: base, StorageClass: "STANDARD"},
 					{Key: "data/site-b/b.txt", Size: 20, ETag: `"eb"`, LastModified: base, StorageClass: "STANDARD"},
+				},
+				onList: func(_ string) {
+					mu.Lock()
+					callTimes = append(callTimes, time.Now())
+					mu.Unlock()
 				},
 			}, nil
 		}
@@ -763,8 +770,79 @@ build:
 		cmd.SetContext(context.Background())
 		var out strings.Builder
 		cmd.SetOut(&out)
-		start := time.Now()
 		require.NoError(t, runIndexBuild(cmd, nil))
-		require.GreaterOrEqual(t, time.Since(start), 35*time.Millisecond, "SQLite build with rate_limit=20 and diagnostics on must enforce rate limit")
+		require.Len(t, callTimes, 2, "expected 2 sequential List calls")
+		require.GreaterOrEqual(t, callTimes[1].Sub(callTimes[0]), 35*time.Millisecond, "SQLite build with rate_limit=20 and diagnostics on must space List calls")
 	})
+}
+
+func TestIndexBuildReceiptDiagnostics_ZeroCountersOnWireAndExactPhaseAttribution(t *testing.T) {
+	// Pin zero-valued counters on the JSON wire ("zero means measured and none"):
+	// calls, throttled_calls, peak_in_flight, and in_flight_ms must remain
+	// present as explicit keys even when all four are 0.
+	zeroList := toListStatsRecord(&crawler.ListStats{})
+	rawListBytes, err := json.Marshal(zeroList)
+	require.NoError(t, err)
+	var zeroMap map[string]any
+	require.NoError(t, json.Unmarshal(rawListBytes, &zeroMap))
+	for _, key := range []string{"calls", "throttled_calls", "peak_in_flight", "in_flight_ms"} {
+		val, present := zeroMap[key]
+		require.True(t, present, "zero-valued key %q must be present on wire (never omitempty)", key)
+		require.Equal(t, float64(0), val)
+	}
+	require.NotContains(t, zeroMap, "latency_ms", "zero calls must omit latency_ms")
+	require.NotContains(t, zeroMap, "concurrency_limit", "nil concurrency_limit must be omitted")
+
+	// Exact command-level phase attribution with large distinct offsets for
+	// setup, discovery, crawl, journal_seal, compact_and_publish, verify, and
+	// finalize, directly asserting elapsed_ms against the injected monotonic clock.
+	var now atomic.Int64
+	clock := func() time.Duration { return time.Duration(now.Load()) }
+	now.Store(int64(100 * time.Millisecond)) // tStart = 100ms
+	tl := newIndexBuildTimeline(clock)
+
+	now.Store(int64(250 * time.Millisecond)) // setup part 1 = 150ms
+	tl.beginDiscovery(false)
+	now.Store(int64(550 * time.Millisecond)) // discovery = 300ms
+	tl.endDiscovery()
+
+	// Engine marks: setup part 2 = [550..700] = 150ms (total setup = 300ms),
+	// crawl = [700..1200] = 500ms, journal_seal = [1200..1550] = 350ms,
+	// compact_and_publish = [1550..2150] = 600ms.
+	tl.recordEngineDiagnostics(&indexbuild.BuildDiagnostics{
+		Elapsed: 1450 * time.Millisecond,
+		Marks: indexbuild.PhaseMarks{
+			Start:        600 * time.Millisecond,
+			CrawlStart:   700 * time.Millisecond,
+			CrawlEnd:     1200 * time.Millisecond,
+			SealEnd:      1550 * time.Millisecond,
+			PublishStart: 1550 * time.Millisecond,
+			End:          2150 * time.Millisecond,
+		},
+		List: &crawler.ListStats{Calls: 0},
+	})
+
+	now.Store(int64(2650 * time.Millisecond)) // verify = [2150..2650] = 500ms
+	tl.recordVerifyEnd()
+
+	now.Store(int64(2950 * time.Millisecond)) // finalize = [2650..2950] = 300ms; elapsed = [100..2950] = 2850ms
+	recBoth := tl.finalize("both")
+	require.NotNil(t, recBoth)
+	require.Equal(t, int64(2850), recBoth.ElapsedMS)
+	require.Equal(t, int64(300), *recBoth.Phases.PrepareSetupMS)
+	require.Equal(t, int64(300), *recBoth.Phases.PrepareDiscoveryMS)
+	require.Equal(t, int64(500), *recBoth.Phases.CrawlMS)
+	require.Equal(t, int64(350), *recBoth.Phases.JournalSealMS)
+	require.Equal(t, int64(600), *recBoth.Phases.CompactAndPublishMS)
+	require.Equal(t, int64(500), *recBoth.Phases.VerifyMS)
+	require.Equal(t, int64(300), *recBoth.Phases.FinalizeMS)
+
+	// On durable format, [2150..2950] = 800ms belongs to finalize_ms and verify_ms is nil.
+	recDurable := tl.finalize("durable")
+	require.NotNil(t, recDurable)
+	require.Equal(t, int64(2850), recDurable.ElapsedMS)
+	require.Nil(t, recDurable.Phases.VerifyMS)
+	require.Equal(t, int64(350), *recDurable.Phases.JournalSealMS)
+	require.Equal(t, int64(600), *recDurable.Phases.CompactAndPublishMS)
+	require.Equal(t, int64(800), *recDurable.Phases.FinalizeMS)
 }

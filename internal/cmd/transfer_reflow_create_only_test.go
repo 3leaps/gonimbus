@@ -1012,6 +1012,26 @@ func TestTransferReflow_RequireCreateOnlyPoolCoverageAndCheckpointBinding(t *tes
 		require.Equal(t, "create_only_unsupported", opErrDst.Data.Cause.Reason)
 		require.Empty(t, noCondDst.inner.conditionalPutCalls)
 
+		// Sibling sidecar (no --provenance-sidecar-root) on destination lacking
+		// ObjectGetter -> refused on root=destination before any probe or write.
+		noGetSiblingDst := &poolNoObjectGetterProvider{inner: newReflowMemoryProvider()}
+		stdoutSib, _, errSib := runTransferReflowWithCustomDestProvider(t, src, noGetSiblingDst, bareStdin,
+			"--stdin",
+			"--dest", "s3://dest-bucket/data/",
+			"--rewrite-from", "source/{file}",
+			"--rewrite-to", "source/{file}",
+			"--parallel", "1",
+			"--provenance", "sidecar",
+			"--require-create-only",
+		)
+		require.Error(t, errSib)
+		opErrSib := decodeOperationErrorRecord(t, stdoutSib)
+		require.NotNil(t, opErrSib)
+		require.Equal(t, output.ErrCodeCreateOnlyUnverified, opErrSib.Data.Cause.Code)
+		require.Equal(t, "create_only_unsupported", opErrSib.Data.Cause.Reason)
+		require.Contains(t, stdoutSib, `"root":"destination"`)
+		require.Empty(t, noGetSiblingDst.inner.conditionalPutCalls, "sibling sidecar ObjectGetter gate must fail before live probe")
+
 		// Distinct mirrored sidecar root lacks ObjectGetter -> destination check
 		// passes, sidecar root capability check refuses with root=sidecar.
 		noGetDst := &poolNoObjectGetterProvider{inner: newReflowMemoryProvider()}
@@ -1035,6 +1055,447 @@ func TestTransferReflow_RequireCreateOnlyPoolCoverageAndCheckpointBinding(t *tes
 		_, wroteUser := noGetDst.inner.objects["data/source/file.xml"]
 		require.False(t, wroteUser, "sidecar capability refusal must prevent user writes")
 	})
+
+	t.Run("opt-in on resume refused when unbound checkpoint has complete or skipped items across pool and engine", func(t *testing.T) {
+		envelopeStdin := `{"type":"gonimbus.reflow.input.v1","data":{"source_uri":"s3://source-bucket/source/file.xml","source_key":"source/file.xml","dest_rel_key":"source/file.xml","source_size_bytes":10}}`
+
+		for _, tc := range []struct {
+			name  string
+			stdin string
+		}{
+			{name: "command_pool", stdin: bareStdin},
+			{name: "library_engine", stdin: envelopeStdin},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cpPath := filepath.Join(t.TempDir(), tc.name+"-upgrade.db")
+				src := newReflowMemoryProvider()
+				src.putFixture("source/file.xml", "payload-v1", "etag-1", time.Time{})
+				dst := newReflowMemoryProvider()
+
+				baseArgs := []string{
+					"--stdin",
+					"--dest", "s3://dest-bucket/data/",
+					"--rewrite-from", "source/{file}",
+					"--rewrite-to", "source/{file}",
+					"--parallel", "1",
+					"--checkpoint", cpPath,
+				}
+
+				// Step 1: initial run without --require-create-only -> records status=complete.
+				_, _, err := runTransferReflowWithProviderFactory(t, src, dst, tc.stdin, baseArgs...)
+				require.NoError(t, err)
+
+				// Step 1b: resume WITH --require-create-only while row is status=complete -> must be refused.
+				stdout1b, _, err := runTransferReflowWithProviderFactory(t, src, dst, tc.stdin, append(append([]string(nil), baseArgs...), "--resume", "--require-create-only")...)
+				require.Error(t, err)
+				require.ErrorIs(t, err, opcheckpoint.ErrIdentityMismatch)
+				require.Contains(t, stdout1b, `"checkpoint_identity_mismatch"`)
+
+				// Step 2: ordinary resume without --require-create-only -> rewrites done item to status=skipped.
+				_, _, err = runTransferReflowWithProviderFactory(t, src, dst, tc.stdin, append(append([]string(nil), baseArgs...), "--resume")...)
+				require.NoError(t, err)
+
+				// Step 3: resume WITH --require-create-only -> must still be refused when rows are now skipped.
+				stdout3, _, err := runTransferReflowWithProviderFactory(t, src, dst, tc.stdin, append(append([]string(nil), baseArgs...), "--resume", "--require-create-only")...)
+				require.Error(t, err)
+				require.ErrorIs(t, err, opcheckpoint.ErrIdentityMismatch)
+				require.Contains(t, stdout3, `"checkpoint_identity_mismatch"`)
+			})
+		}
+
+		// Unbound checkpoint with ZERO completed/skipped items (only a failed row)
+		// may still opt into --require-create-only on resume and bind the checkpoint.
+		cpZeroDone := filepath.Join(t.TempDir(), "zero-done-optin.db")
+		s, err := reflowstate.Open(context.Background(), reflowstate.Config{Path: cpZeroDone})
+		require.NoError(t, err)
+		require.NoError(t, s.UpsertItem(context.Background(), reflowstate.UpsertItemParams{
+			SourceURI:    "s3://source-bucket/source/file.xml",
+			DestURI:      "s3://dest-bucket/data/source/file.xml",
+			SourceKey:    "source/file.xml",
+			DestKey:      "data/source/file.xml",
+			Status:       "failed",
+			ErrorCode:    output.ErrCodeTransient,
+			ErrorMessage: "prior transient failure",
+		}))
+		hasDone, err := s.HasDoneItems(context.Background())
+		require.NoError(t, err)
+		require.False(t, hasDone)
+		require.NoError(t, s.Close())
+
+		src := newReflowMemoryProvider()
+		src.putFixture("source/file.xml", "payload-v1", "etag-1", time.Time{})
+		dst := newReflowMemoryProvider()
+		_, _, err = runTransferReflowWithProviderFactory(t, src, dst, bareStdin,
+			"--stdin",
+			"--dest", "s3://dest-bucket/data/",
+			"--rewrite-from", "source/{file}",
+			"--rewrite-to", "source/{file}",
+			"--parallel", "1",
+			"--checkpoint", cpZeroDone,
+			"--resume",
+			"--require-create-only",
+		)
+		require.NoError(t, err, "unbound checkpoint with zero done items must allow opting into --require-create-only")
+
+		sAfter, err := reflowstate.Open(context.Background(), reflowstate.Config{Path: cpZeroDone})
+		require.NoError(t, err)
+		defer func() { _ = sAfter.Close() }()
+		bound, err := sAfter.RequireCreateOnly(context.Background())
+		require.NoError(t, err)
+		require.True(t, bound)
+		hasDoneAfter, err := sAfter.HasDoneItems(context.Background())
+		require.NoError(t, err)
+		require.True(t, hasDoneAfter)
+	})
+
+	t.Run("real require-create-only run writes require_create_only into checkpoint config fingerprint", func(t *testing.T) {
+		withTransferReflowTestState(t)
+
+		cpPath := filepath.Join(t.TempDir(), "resumable-co.db")
+		src := newReflowMemoryProvider()
+		src.putFixture("source/file.xml", "payload-v1", "etag-1", time.Now().UTC())
+		dst := newReflowMemoryProvider()
+		ctx, cancel := context.WithCancel(context.Background())
+		useTransferReflowProviderFactories(t, providerdispatch.Factories{
+			S3: func(_ context.Context, cfg s3.Config) (provider.Provider, error) {
+				if cfg.Bucket == "source-bucket" {
+					return cancelingGetProvider{Provider: src, cancel: cancel}, nil
+				}
+				return dst, nil
+			},
+		})
+
+		var stdout bytes.Buffer
+		cmd := newTransferReflowTestCommand()
+		cmd.SetContext(ctx)
+		cmd.SetOut(&stdout)
+		cmd.SetArgs([]string{
+			"--dest", "s3://dest-bucket/data/",
+			"--rewrite-from", "source/{file}",
+			"--rewrite-to", "source/{file}",
+			"--parallel", "1",
+			"--on-source-failure", "fail",
+			"--checkpoint", cpPath,
+			"--require-create-only",
+			"s3://source-bucket/source/file.xml",
+		})
+		err := cmd.Execute()
+		require.Error(t, err)
+		opErr := decodeOperationErrorRecord(t, stdout.String())
+		require.NotNil(t, opErr)
+		require.NotEmpty(t, opErr.Data.RunID)
+
+		opStore, err := openDefaultOperationCheckpointStore(context.Background())
+		require.NoError(t, err)
+		env, err := opStore.ReadCheckpoint(context.Background(), operationTransferReflow, opErr.Data.RunID)
+		require.NoError(t, err)
+		var payload transferReflowCheckpointPayload
+		require.NoError(t, json.Unmarshal(env.Payload, &payload))
+		require.True(t, payload.Config.RequireCreateOnly, "live --require-create-only run must persist require_create_only=true into checkpoint config")
+	})
+
+	t.Run("command-pool sidecar 409 exhaustion persists CONDITIONAL_REQUEST_CONFLICT in checkpoint", func(t *testing.T) {
+		cpPath := filepath.Join(t.TempDir(), "pool-409-ckpt.db")
+		src := newReflowMemoryProvider()
+		src.putFixture("source/file.xml", "payload-v1", "etag-1", time.Time{})
+		dst := &poolSidecar409Provider{reflowMemoryProvider: newReflowMemoryProvider()}
+
+		stdout, _, err := runTransferReflowWithCustomDestProvider(t, src, dst, bareStdin,
+			"--stdin",
+			"--dest", "s3://dest-bucket/data/",
+			"--rewrite-from", "source/{file}",
+			"--rewrite-to", "source/{file}",
+			"--parallel", "1",
+			"--checkpoint", cpPath,
+			"--provenance", "sidecar",
+			"--provenance-on-write-error", "warn",
+			"--require-create-only",
+		)
+		require.Error(t, err)
+		rec := soleTerminalReflowRecord(t, stdout)
+		require.Equal(t, "failed", rec.Status)
+		require.Equal(t, reflowpkg.ProvenanceSidecarConditionalConflictReason, rec.Reason)
+
+		// Inspect the SQLite checkpoint row error_code directly.
+		db, err := sql.Open("sqlite", cpPath)
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		var errCode, reason string
+		require.NoError(t, db.QueryRow(`SELECT error_code, reason FROM reflow_items WHERE dest_key = 'data/source/file.xml'`).Scan(&errCode, &reason))
+		require.Equal(t, reflowpkg.ProvenanceSidecarConditionalConflictReason, reason)
+		require.Equal(t, output.ErrCodeConditionalRequestConflict, errCode)
+
+		// Also cover the CLI pool skip-if-duplicate path (pre-existing identical
+		// destination object triggers skipped.duplicate sidecar write that hits 409).
+		cpDupPath := filepath.Join(t.TempDir(), "pool-dup-409-ckpt.db")
+		dstDup := &poolSidecar409Provider{reflowMemoryProvider: newReflowMemoryProvider()}
+		dstDup.putFixture("data/source/file.xml", "payload-v1", "etag-1", time.Time{})
+		stdoutDup, _, errDup := runTransferReflowWithCustomDestProvider(t, src, dstDup, bareStdin,
+			"--stdin",
+			"--dest", "s3://dest-bucket/data/",
+			"--rewrite-from", "source/{file}",
+			"--rewrite-to", "source/{file}",
+			"--parallel", "1",
+			"--checkpoint", cpDupPath,
+			"--on-collision", "skip-if-duplicate",
+			"--provenance", "sidecar",
+			"--provenance-on-write-error", "warn",
+			"--require-create-only",
+		)
+		require.Error(t, errDup)
+		recDup := soleTerminalReflowRecord(t, stdoutDup)
+		require.Equal(t, "failed", recDup.Status)
+		require.Equal(t, reflowpkg.ProvenanceSidecarConditionalConflictReason, recDup.Reason)
+
+		dbDup, err := sql.Open("sqlite", cpDupPath)
+		require.NoError(t, err)
+		defer func() { _ = dbDup.Close() }()
+		var dupErrCode, dupReason string
+		require.NoError(t, dbDup.QueryRow(`SELECT error_code, reason FROM reflow_items WHERE dest_key = 'data/source/file.xml'`).Scan(&dupErrCode, &dupReason))
+		require.Equal(t, reflowpkg.ProvenanceSidecarConditionalConflictReason, dupReason)
+		require.Equal(t, output.ErrCodeConditionalRequestConflict, dupErrCode)
+	})
+
+	t.Run("non-resume create-only walk-around and symmetric downgrade both refused on both routes", func(t *testing.T) {
+		bareItemA := "s3://source-bucket/source/a.xml"
+		bareItemC := "s3://source-bucket/source/c.xml"
+		engineItemA := `{"type":"gonimbus.reflow.input.v1","schema_version":"1.0.0","data":{"source_uri":"s3://source-bucket/source/a.xml","source_key":"source/a.xml","size":10,"etag":"etag-a"}}`
+		engineItemC := `{"type":"gonimbus.reflow.input.v1","schema_version":"1.0.0","data":{"source_uri":"s3://source-bucket/source/c.xml","source_key":"source/c.xml","size":10,"etag":"etag-c"}}`
+
+		cases := []struct {
+			name  string
+			itemA string
+			itemC string
+		}{
+			{name: "command_pool", itemA: bareItemA, itemC: bareItemC},
+			{name: "library_engine", itemA: engineItemA, itemC: engineItemC},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cpPath := filepath.Join(t.TempDir(), "walkaround.db")
+				src := newReflowMemoryProvider()
+				src.putFixture("source/a.xml", "payload-a!", "etag-a", time.Time{})
+				src.putFixture("source/c.xml", "payload-c!", "etag-c", time.Time{})
+				dst := newReflowMemoryProvider()
+
+				baseArgs := []string{
+					"--stdin",
+					"--dest", "s3://dest-bucket/data/",
+					"--rewrite-from", "source/{file}",
+					"--rewrite-to", "source/{file}",
+					"--parallel", "1",
+					"--checkpoint", cpPath,
+				}
+
+				// Step 1: unconditional run writes item A -> status=complete, checkpoint unbound.
+				_, _, err := runTransferReflowWithProviderFactory(t, src, dst, tc.itemA, baseArgs...)
+				require.NoError(t, err)
+
+				// Step 2: non-resume --require-create-only run on the SAME checkpoint with item C
+				// must be refused before binding, leaving require_create_only=false.
+				stdout2, _, err := runTransferReflowWithProviderFactory(t, src, dst, tc.itemC, append(append([]string(nil), baseArgs...), "--require-create-only")...)
+				require.Error(t, err)
+				require.ErrorIs(t, err, opcheckpoint.ErrIdentityMismatch)
+				require.Contains(t, stdout2, `"checkpoint_identity_mismatch"`)
+
+				st, err := reflowstate.Open(context.Background(), reflowstate.Config{Path: cpPath})
+				require.NoError(t, err)
+				bound, err := st.RequireCreateOnly(context.Background())
+				require.NoError(t, err)
+				require.False(t, bound, "refused non-resume create-only attempt must not bind checkpoint")
+				require.NoError(t, st.Close())
+
+				// Step 3: --resume --require-create-only with item A must still be refused.
+				stdout3, _, err := runTransferReflowWithProviderFactory(t, src, dst, tc.itemA, append(append([]string(nil), baseArgs...), "--resume", "--require-create-only")...)
+				require.Error(t, err)
+				require.ErrorIs(t, err, opcheckpoint.ErrIdentityMismatch)
+				require.Contains(t, stdout3, `"checkpoint_identity_mismatch"`)
+
+				// Symmetric check: bound create-only checkpoint must also refuse non-resume
+				// unconditional runs so unconditional rows cannot poison a bound checkpoint.
+				cpBound := filepath.Join(t.TempDir(), "bound-no-poison.db")
+				boundArgs := []string{
+					"--stdin",
+					"--dest", "s3://dest-bucket/data/",
+					"--rewrite-from", "source/{file}",
+					"--rewrite-to", "source/{file}",
+					"--parallel", "1",
+					"--checkpoint", cpBound,
+				}
+				dstBound := newReflowMemoryProvider()
+				_, _, err = runTransferReflowWithProviderFactory(t, src, dstBound, tc.itemA, append(append([]string(nil), boundArgs...), "--require-create-only")...)
+				require.NoError(t, err)
+
+				stdoutPoison, _, err := runTransferReflowWithProviderFactory(t, src, dstBound, tc.itemC, boundArgs...)
+				require.Error(t, err)
+				require.ErrorIs(t, err, opcheckpoint.ErrIdentityMismatch)
+				require.Contains(t, stdoutPoison, `"checkpoint_identity_mismatch"`)
+			})
+		}
+	})
+
+	t.Run("bound create-only checkpoint with done rows resumes successfully on both routes", func(t *testing.T) {
+		engineStdin := `{"type":"gonimbus.reflow.input.v1","schema_version":"1.0.0","data":{"source_uri":"s3://source-bucket/source/file.xml","source_key":"source/file.xml","size":10,"etag":"etag-1"}}`
+		cases := []struct {
+			name  string
+			stdin string
+		}{
+			{name: "command_pool", stdin: bareStdin},
+			{name: "library_engine", stdin: engineStdin},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cpPath := filepath.Join(t.TempDir(), "bound-resume.db")
+				src := newReflowMemoryProvider()
+				src.putFixture("source/file.xml", "payload-v1", "etag-1", time.Time{})
+				dst := newReflowMemoryProvider()
+
+				args := []string{
+					"--stdin",
+					"--dest", "s3://dest-bucket/data/",
+					"--rewrite-from", "source/{file}",
+					"--rewrite-to", "source/{file}",
+					"--parallel", "1",
+					"--checkpoint", cpPath,
+					"--require-create-only",
+				}
+
+				_, _, err := runTransferReflowWithProviderFactory(t, src, dst, tc.stdin, args...)
+				require.NoError(t, err)
+
+				stdoutResume, _, err := runTransferReflowWithProviderFactory(t, src, dst, tc.stdin, append(append([]string(nil), args...), "--resume")...)
+				require.NoError(t, err, "resuming a bound create-only checkpoint with done rows must succeed")
+				rec := soleTerminalReflowRecord(t, stdoutResume)
+				require.Equal(t, "skipped", rec.Status)
+				require.Equal(t, "resume.complete", rec.Reason)
+				require.Contains(t, stdoutResume, `"create_only_requested":true`)
+				require.Contains(t, stdoutResume, `"create_only_verified":true`)
+			})
+		}
+	})
+
+	t.Run("HasDoneItems error propagates from store and fails command closed", func(t *testing.T) {
+		cpPath := filepath.Join(t.TempDir(), "closed-hasdone.db")
+		st, err := reflowstate.Open(context.Background(), reflowstate.Config{Path: cpPath})
+		require.NoError(t, err)
+		require.NoError(t, st.Close())
+		_, err = st.HasDoneItems(context.Background())
+		require.Error(t, err, "HasDoneItems must surface DB errors instead of swallowing them")
+
+		origNewStore := newReflowStateStore
+		t.Cleanup(func() { newReflowStateStore = origNewStore })
+		injectedErr := errors.New("simulated HasDoneItems failure")
+		newReflowStateStore = func(ctx context.Context, cfg reflowstate.Config) (reflowStateStore, error) {
+			realStore, openErr := origNewStore(ctx, cfg)
+			if openErr != nil {
+				return nil, openErr
+			}
+			return &failingHasDoneItemsStore{reflowStateStore: realStore, err: injectedErr}, nil
+		}
+
+		src := newReflowMemoryProvider()
+		src.putFixture("source/file.xml", "payload-v1", "etag-1", time.Time{})
+		dst := newReflowMemoryProvider()
+		_, _, err = runTransferReflowWithProviderFactory(t, src, dst, bareStdin,
+			"--stdin",
+			"--dest", "s3://dest-bucket/data/",
+			"--rewrite-from", "source/{file}",
+			"--rewrite-to", "source/{file}",
+			"--parallel", "1",
+			"--checkpoint", filepath.Join(t.TempDir(), "err-hasdone.db"),
+			"--require-create-only",
+		)
+		require.Error(t, err)
+		require.ErrorIs(t, err, injectedErr)
+	})
+
+	t.Run("command-pool sidecar conflict persists ALREADY_EXISTS in checkpoint", func(t *testing.T) {
+		// Post-copy sidecar conflict (differing existing sidecar).
+		cpPath := filepath.Join(t.TempDir(), "pool-conflict-ckpt.db")
+		src := newReflowMemoryProvider()
+		src.putFixture("source/file.xml", "payload-v1", "etag-1", time.Time{})
+		dst := newReflowMemoryProvider()
+		dst.putFixture("data/source/file.xml.gnb.json", `{"schema":"other"}`, "etag-other", time.Time{})
+
+		stdout, _, err := runTransferReflowWithProviderFactory(t, src, dst, bareStdin,
+			"--stdin",
+			"--dest", "s3://dest-bucket/data/",
+			"--rewrite-from", "source/{file}",
+			"--rewrite-to", "source/{file}",
+			"--parallel", "1",
+			"--checkpoint", cpPath,
+			"--provenance", "sidecar",
+			"--provenance-on-write-error", "warn",
+			"--require-create-only",
+		)
+		require.Error(t, err)
+		rec := soleTerminalReflowRecord(t, stdout)
+		require.Equal(t, "failed", rec.Status)
+		require.Equal(t, reflowpkg.ProvenanceSidecarConflictReason, rec.Reason)
+
+		db, err := sql.Open("sqlite", cpPath)
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		var errCode, reason string
+		require.NoError(t, db.QueryRow(`SELECT error_code, reason FROM reflow_items WHERE dest_key = 'data/source/file.xml'`).Scan(&errCode, &reason))
+		require.Equal(t, reflowpkg.ProvenanceSidecarConflictReason, reason)
+		require.Equal(t, output.ErrCodeAlreadyExists, errCode)
+
+		// Skip-if-duplicate sidecar conflict (pre-existing identical dest object + differing sidecar).
+		cpDupPath := filepath.Join(t.TempDir(), "pool-dup-conflict-ckpt.db")
+		dstDup := newReflowMemoryProvider()
+		dstDup.putFixture("data/source/file.xml", "payload-v1", "etag-1", time.Time{})
+		dstDup.putFixture("data/source/file.xml.gnb.json", `{"schema":"other"}`, "etag-other", time.Time{})
+		stdoutDup, _, errDup := runTransferReflowWithProviderFactory(t, src, dstDup, bareStdin,
+			"--stdin",
+			"--dest", "s3://dest-bucket/data/",
+			"--rewrite-from", "source/{file}",
+			"--rewrite-to", "source/{file}",
+			"--parallel", "1",
+			"--checkpoint", cpDupPath,
+			"--on-collision", "skip-if-duplicate",
+			"--provenance", "sidecar",
+			"--provenance-on-write-error", "warn",
+			"--require-create-only",
+		)
+		require.Error(t, errDup)
+		recDup := soleTerminalReflowRecord(t, stdoutDup)
+		require.Equal(t, "failed", recDup.Status)
+		require.Equal(t, reflowpkg.ProvenanceSidecarConflictReason, recDup.Reason)
+
+		dbDup, err := sql.Open("sqlite", cpDupPath)
+		require.NoError(t, err)
+		defer func() { _ = dbDup.Close() }()
+		var dupErrCode, dupReason string
+		require.NoError(t, dbDup.QueryRow(`SELECT error_code, reason FROM reflow_items WHERE dest_key = 'data/source/file.xml'`).Scan(&dupErrCode, &dupReason))
+		require.Equal(t, reflowpkg.ProvenanceSidecarConflictReason, dupReason)
+		require.Equal(t, output.ErrCodeAlreadyExists, dupErrCode)
+	})
+}
+
+type failingHasDoneItemsStore struct {
+	reflowStateStore
+	err error
+}
+
+func (s *failingHasDoneItemsStore) HasDoneItems(context.Context) (bool, error) {
+	return false, s.err
+}
+
+type poolSidecar409Provider struct {
+	*reflowMemoryProvider
+}
+
+func (p *poolSidecar409Provider) PutObjectConditional(ctx context.Context, key string, r io.Reader, size int64, precond provider.PutPrecondition) (provider.PutResult, error) {
+	if strings.HasSuffix(key, ".gnb.json") {
+		return provider.PutResult{}, &provider.ProviderError{
+			Op:       "PutObjectConditional",
+			Provider: provider.ProviderS3,
+			Key:      key,
+			Err:      provider.ErrConditionalRequestConflict,
+		}
+	}
+	return p.reflowMemoryProvider.PutObjectConditional(ctx, key, r, size, precond)
 }
 
 func runTransferReflowWithCustomDestProvider(t *testing.T, src *reflowMemoryProvider, dst provider.Provider, input string, args ...string) (string, string, error) {

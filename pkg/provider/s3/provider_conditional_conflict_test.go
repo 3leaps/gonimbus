@@ -24,6 +24,13 @@ type stubHTTPStatusError struct {
 func (e stubHTTPStatusError) Error() string       { return e.msg }
 func (e stubHTTPStatusError) HTTPStatusCode() int { return e.code }
 
+type stubAPIWithHTTPStatusError struct {
+	*smithy.GenericAPIError
+	statusCode int
+}
+
+func (e stubAPIWithHTTPStatusError) HTTPStatusCode() int { return e.statusCode }
+
 func TestWrapConditionalPutError_StructuredClassificationOnly(t *testing.T) {
 	p := &Provider{bucket: "test-bucket"}
 
@@ -46,16 +53,34 @@ func TestWrapConditionalPutError_StructuredClassificationOnly(t *testing.T) {
 		require.False(t, provider.IsPreconditionFailed(err))
 	})
 
-	t.Run("unstructured text mentioning 409 or PreconditionFailed never upgrades", func(t *testing.T) {
+	t.Run("unstructured text mentioning 409, ConditionalRequestConflict, or PreconditionFailed never upgrades", func(t *testing.T) {
 		text409 := errors.New("operation error S3: PutObject, https response error StatusCode: 409, RequestID: req-1")
 		err409 := p.wrapConditionalPutError("data/key", provider.PutPrecondition{IfAbsent: true}, text409)
 		require.False(t, provider.IsConditionalRequestConflict(err409))
 		require.False(t, provider.IsAlreadyExists(err409))
 
+		textConflict := errors.New("Put \"https://example.invalid/test-bucket/ConditionalRequestConflict/key\": dial tcp: timeout")
+		errConflict := p.wrapConditionalPutError("ConditionalRequestConflict/key", provider.PutPrecondition{IfAbsent: true}, textConflict)
+		require.False(t, provider.IsConditionalRequestConflict(errConflict))
+		require.False(t, provider.IsAlreadyExists(errConflict))
+
 		text412 := errors.New("Put \"https://example.invalid/test-bucket/PreconditionFailed/.gonimbus-preflight/probe\": dial tcp: status code: 412")
 		err412 := p.wrapConditionalPutError("PreconditionFailed/key", provider.PutPrecondition{IfAbsent: true}, text412)
 		require.False(t, provider.IsAlreadyExists(err412))
 		require.False(t, provider.IsPreconditionFailed(err412))
+	})
+
+	t.Run("HTTP 412 with unrecognized explicit API error code stays conservative", func(t *testing.T) {
+		err412Other := stubAPIWithHTTPStatusError{
+			GenericAPIError: &smithy.GenericAPIError{
+				Code:    "UnrecognizedCustomCode",
+				Message: "unexpected 412 response with non-precondition API error code",
+			},
+			statusCode: http.StatusPreconditionFailed,
+		}
+		err := p.wrapConditionalPutError("data/key", provider.PutPrecondition{IfAbsent: true}, err412Other)
+		require.False(t, provider.IsAlreadyExists(err), "explicit unrecognized API error code must not upgrade to ErrAlreadyExists on HTTP 412")
+		require.False(t, provider.IsPreconditionFailed(err), "explicit unrecognized API error code must not upgrade to ErrPreconditionFailed on HTTP 412")
 	})
 
 	t.Run("412 PreconditionFailed API error maps to ErrAlreadyExists for IfAbsent", func(t *testing.T) {

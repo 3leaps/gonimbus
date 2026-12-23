@@ -448,13 +448,22 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	state := reflowStateStore(&sanitizingReflowStateStore{reflowStateStore: rawState})
 	defer func() { _ = state.Close() }()
 
-	if reflowResume {
-		cpCreateOnly, cpErr := state.RequireCreateOnly(ctx)
-		if cpErr != nil {
-			return exitError(foundry.ExitFileWriteError, "Failed to read checkpoint create-only state", cpErr)
+	cpCreateOnly, cpErr := state.RequireCreateOnly(ctx)
+	if cpErr != nil {
+		return exitError(foundry.ExitFileWriteError, "Failed to read checkpoint create-only state", cpErr)
+	}
+	if cpCreateOnly && !reflowRequireCreateOnly {
+		return emitReflowConfigError(ctx, w, "Checkpoint requires --require-create-only; refusing to use without it", opcheckpoint.ErrIdentityMismatch, map[string]any{
+			"reason": "checkpoint_identity_mismatch",
+		})
+	}
+	if !cpCreateOnly && reflowRequireCreateOnly {
+		hasDone, doneErr := state.HasDoneItems(ctx)
+		if doneErr != nil {
+			return exitError(foundry.ExitFileWriteError, "Failed to inspect checkpoint completion state", doneErr)
 		}
-		if cpCreateOnly && !reflowRequireCreateOnly {
-			return emitReflowConfigError(ctx, w, "Checkpoint requires --require-create-only; refusing to resume without it", opcheckpoint.ErrIdentityMismatch, map[string]any{
+		if hasDone {
+			return emitReflowConfigError(ctx, w, "Checkpoint already has completed or skipped items written without --require-create-only; refusing to use with --require-create-only", opcheckpoint.ErrIdentityMismatch, map[string]any{
 				"reason": "checkpoint_identity_mismatch",
 			})
 		}
@@ -1446,10 +1455,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 								sidecarRef, sidecarFailReason := writeProvenanceSidecarWithMode(ctx, w, sidecarDst, provCfg, destSpec, task.withSourceMeta(srcETag, srcSize), destRel, dstKey, dstURI, dstMeta, reflowRewriteTo, "skipped.duplicate", jobID, collision, reflowRequireCreateOnly)
 								if sidecarFailReason != "" {
 									noteRunError(errReflowSidecarWriteFailed)
-									sidecarErrCode := output.ErrCodeInternal
-									if sidecarFailReason == reflowpkg.ProvenanceSidecarConflictReason {
-										sidecarErrCode = output.ErrCodeAlreadyExists
-									}
+									sidecarErrCode := reflowSidecarCheckpointErrorCode(sidecarFailReason)
 									if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: srcETag, SourceSize: srcSize, Status: "failed", Reason: sidecarFailReason, ErrorCode: sidecarErrCode, ErrorMessage: "provenance sidecar write failed"}); werr != nil {
 										checkpointWriteFailed(werr)
 									}
@@ -1719,10 +1725,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 				sidecarRef, sidecarFailReason := writeProvenanceSidecarWithMode(ctx, w, sidecarDst, provCfg, destSpec, task.withSourceMeta(srcETag, srcSize), destRel, dstKey, dstURI, destMeta, reflowRewriteTo, reflowActionForTask(task), jobID, collision, reflowRequireCreateOnly)
 				if sidecarFailReason != "" {
 					noteRunError(errReflowSidecarWriteFailed)
-					sidecarErrCode := output.ErrCodeInternal
-					if sidecarFailReason == reflowpkg.ProvenanceSidecarConflictReason {
-						sidecarErrCode = output.ErrCodeAlreadyExists
-					}
+					sidecarErrCode := reflowSidecarCheckpointErrorCode(sidecarFailReason)
 					if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: srcETag, SourceSize: srcSize, Status: "failed", Reason: sidecarFailReason, ErrorCode: sidecarErrCode, ErrorMessage: "provenance sidecar write failed"}); werr != nil {
 						checkpointWriteFailed(werr)
 					}
@@ -1904,4 +1907,15 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 		return exitError(foundry.ExitExternalServiceUnavailable, "reflow completed with errors", fmt.Errorf("errors=%d", errorCount.Load()))
 	}
 	return nil
+}
+
+func reflowSidecarCheckpointErrorCode(sidecarFailReason string) string {
+	switch sidecarFailReason {
+	case reflowpkg.ProvenanceSidecarConflictReason:
+		return output.ErrCodeAlreadyExists
+	case reflowpkg.ProvenanceSidecarConditionalConflictReason:
+		return output.ErrCodeConditionalRequestConflict
+	default:
+		return output.ErrCodeInternal
+	}
 }

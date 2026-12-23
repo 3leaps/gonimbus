@@ -1247,7 +1247,7 @@ func RequireCreateOnlyCollisionMode(mode string) error {
 
 // RequireCreateOnlyCapability validates, from a destination or sidecar
 // provider's capability declaration and callable interfaces, that it can honor
-// create-only (If-Absent) publication before any live probe or user-key write:
+// create-only (If-Absent) publication before any user-key write:
 //   - declared IfAbsent capability backed by a callable ConditionalPutter;
 //   - when the provider supports multipart uploads (implements
 //     MultipartUploader), declared ConditionalMultipartCompletion backed by a

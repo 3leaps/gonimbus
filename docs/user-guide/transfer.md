@@ -794,9 +794,18 @@ must refuse up front rather than falling back to HEAD-then-PUT.
   report `create_only_requested: true`, `create_only_verified: true`. Without
   `--require-create-only`, both fields are omitted.
 - **Checkpoint and resume:** `--require-create-only` is bound into the
-  checkpoint config fingerprint and restored by `--resume-run`. Resuming a
-  create-only checkpoint without `--require-create-only` is refused as an
-  identity mismatch, and every live resume re-probes all enabled roots.
+  checkpoint config fingerprint and restored by `--resume-run`. A bound
+  create-only checkpoint cannot be used without `--require-create-only`
+  (refused as `checkpoint_identity_mismatch`, with or without `--resume`), and
+  a checkpoint that already records completed or skipped items cannot be used
+  with `--require-create-only` unless it was create-only from the start (with
+  or without `--resume`; an unbound checkpoint with zero completed/skipped
+  items may still opt in). Every live resume re-probes all enabled roots.
+- **Matching item-level conflicts:** Match item-level collisions on the closed
+  `reason` field (`collision.exists.conflict`, `collision.exists.duplicate`,
+  `provenance.sidecar_conflict`, `provenance.sidecar_conditional_conflict`)
+  rather than `error_code`, since ordinary item-level conflicts record
+  `error_code: "INTERNAL"`.
 
 **Conditional sidecars and byte-compare rule:**
 
