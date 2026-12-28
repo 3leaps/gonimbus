@@ -388,6 +388,36 @@ gonimbus content probe 's3://bucket/prefix/**/*.dat{,/}' \
   --include-hidden --config probe.yaml
 ```
 
+#### Per-object idle read timeout (`--read-timeout`)
+
+By default (`--read-timeout 0`), `content probe` waits until the provider
+endpoint responds or the caller cancels the run. Pass `--read-timeout` (for
+example `--read-timeout 15s`) to enforce an opt-in per-object idle progress
+bound:
+
+- Covers waiting for `HEAD` metadata, waiting for the `GET` / ranged `GET`
+  response headers and first payload byte, and mid-body stalls where zero bytes
+  arrive within the configured window.
+- Resets whenever payload bytes arrive (`n > 0`), so a slow transfer that keeps
+  making forward progress is not timed out even when its total read time exceeds
+  `--read-timeout`.
+- Cancels only the stalled object's request context: emits a `gonimbus.error.v1`
+  record with `"code": "TIMEOUT"` naming the object key, skips mid-body retry on
+  that stalled object, continues probing the remaining inputs, and exits with
+  the standard provider read-failure status.
+- The idle time for `HEAD` and initial `GET` / ranged `GET` includes the
+  provider SDK's own retries and the waits between them. If `--read-timeout` is
+  short, an object that is being throttled can expire while the SDK is still
+  retrying and be reported as `"code": "TIMEOUT"` rather than
+  `"code": "THROTTLED"`; allow enough time for those retries.
+
+```bash
+gonimbus content probe --stdin \
+  --config probe.yaml \
+  --read-timeout 15s \
+  --emit reflow-input < uris.txt
+```
+
 #### Probe termination and process result
 
 Handled invocations end with one `gonimbus.content.probe.summary.v1` record,

@@ -113,6 +113,12 @@ Extractor structure limits and cost:
 Use --rewrite-from when derived fields reference source-key captures. The
 template is applied to the parsed object key, not the full URI, and its captures
 seed the variable map before content extraction and derived evaluation.
+
+Pass --read-timeout (for example 15s) to bound per-object idle waits when no
+bytes arrive across HEAD, initial GET response and first body byte, or a
+mid-body stall. Slow reads that continue delivering bytes are not interrupted.
+A timed-out object emits a per-object TIMEOUT error record and probing continues
+for remaining inputs.
 `,
 	Args: validateContentProbeArgs,
 	RunE: runContentProbe,
@@ -130,6 +136,7 @@ var (
 	contentProbeGCPProject    string
 	contentProbeRewriteFrom   string
 	contentProbeIncludeHidden bool
+	contentProbeReadTimeout   time.Duration
 )
 
 func init() {
@@ -145,6 +152,7 @@ func init() {
 	contentProbeCmd.Flags().StringVar(&contentProbeGCPProject, "gcp-project", "", "GCP project hint for GCS")
 	contentProbeCmd.Flags().StringVar(&contentProbeRewriteFrom, "rewrite-from", "", "Rewrite source template used to seed path captures before derived evaluation")
 	contentProbeCmd.Flags().BoolVar(&contentProbeIncludeHidden, "include-hidden", false, "Include hidden keys (dot-prefixed path segments) when matching pattern inputs")
+	contentProbeCmd.Flags().DurationVar(&contentProbeReadTimeout, "read-timeout", 0, "Per-object idle read timeout (e.g. 15s; 0 disables)")
 	_ = contentProbeCmd.MarkFlagRequired("config")
 }
 
@@ -197,6 +205,9 @@ type reflowInputRecord struct {
 func runContentProbeWork(cmd *cobra.Command, args []string, ctx context.Context, w *probeTerminalWriter) error {
 	if contentProbeConcurrency < 1 {
 		return probeSetupExit(foundry.ExitInvalidArgument, "Invalid probe concurrency")
+	}
+	if contentProbeReadTimeout < 0 {
+		return probeSetupExit(foundry.ExitInvalidArgument, "Invalid probe read timeout")
 	}
 	if err := validateContentProbeBytes(contentProbeBytes); err != nil {
 		return probeSetupExit(foundry.ExitInvalidArgument, "Invalid probe read budget")
@@ -438,6 +449,7 @@ type contentProbeTaskResult struct {
 }
 
 func runContentProbeTask(ctx context.Context, prov contentProbeProvider, task probeTask, prober *probe.Prober, cfg *probe.Config, rewriteCapture *transfer.ReflowCapture) (*contentProbeTaskResult, error) {
+	prov = wrapContentProbeReadTimeout(prov, contentProbeReadTimeout)
 	initialVars, err := contentProbeInitialVars(task, rewriteCapture)
 	if err != nil {
 		return &contentProbeTaskResult{meta: &provider.ObjectMeta{}, bytesRequested: contentProbeBytes, routingClass: "normal", extractErr: err}, nil

@@ -925,18 +925,44 @@ func wrapS3Error(op, bucket, key string, err error) error {
 			wrapped.Err = provider.ErrNotFound
 		case "NoSuchBucket":
 			wrapped.Err = provider.ErrBucketNotFound
-		case "AccessDenied", "Forbidden":
+		case "AccessDenied", "Forbidden", "AllAccessDisabled", "AccountProblem":
 			wrapped.Err = provider.ErrAccessDenied
-		case "InvalidAccessKeyId", "SignatureDoesNotMatch":
+		case "InvalidAccessKeyId", "SignatureDoesNotMatch", "InvalidToken":
 			wrapped.Err = provider.ErrInvalidCredentials
 		case "ExpiredToken", "ExpiredTokenException", "TokenRefreshRequired":
 			wrapped.Err = provider.ErrCredentialsExpired
-		case "SlowDown", "Throttling", "RequestLimitExceeded":
+		case "SlowDown", "Throttling", "ThrottlingException", "RequestLimitExceeded", "TooManyRequests", "TooManyRequestsException", "RateLimitExceeded":
 			wrapped.Err = provider.ErrThrottled
 		case "ServiceUnavailable", "InternalError":
 			wrapped.Err = provider.ErrProviderUnavailable
+		default:
+			var respErr interface{ HTTPStatusCode() int }
+			if errors.As(err, &respErr) {
+				switch respErr.HTTPStatusCode() {
+				case http.StatusTooManyRequests:
+					if code == "" || code == "429" || code == "UnknownError" {
+						wrapped.Err = provider.ErrThrottled
+					}
+				case http.StatusServiceUnavailable:
+					if code == "" || code == "503" || code == "UnknownError" {
+						wrapped.Err = provider.ErrProviderUnavailable
+					}
+				}
+			}
 		}
 		return wrapped
+	}
+
+	var respErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &respErr) {
+		switch respErr.HTTPStatusCode() {
+		case http.StatusTooManyRequests:
+			wrapped.Err = provider.ErrThrottled
+			return wrapped
+		case http.StatusServiceUnavailable:
+			wrapped.Err = provider.ErrProviderUnavailable
+			return wrapped
+		}
 	}
 
 	// Fallback: check error message for common cases
