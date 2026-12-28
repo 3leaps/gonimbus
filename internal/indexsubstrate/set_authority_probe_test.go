@@ -3,6 +3,8 @@ package indexsubstrate
 import (
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -234,4 +236,42 @@ func TestSetAuthorityEnumerate_MissingRootIsEmpty(t *testing.T) {
 	leases, err := EnumerateSetAuthorityLeases(authorityRoot)
 	require.NoError(t, err)
 	require.Empty(t, leases)
+}
+
+func TestSetAuthorityProbe_ConcurrentProbesNeverReportFalseHeld(t *testing.T) {
+	segmentRoot := t.TempDir()
+	id := fixtureIndexSetID('d')
+	authorityRoot := authorityRootFor(t, segmentRoot)
+
+	unheldHolder := spawnAuthorityHolder(t, segmentRoot, id)
+	unheldHolder.killAndWaitUnheld(authorityRoot, id)
+
+	const (
+		workers    = 64
+		iterations = 40
+	)
+	var (
+		wg        sync.WaitGroup
+		falseHeld atomic.Int64
+		probeErrs atomic.Int64
+	)
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				lease, err := ProbeSetAuthorityLease(authorityRoot, id)
+				if err != nil {
+					probeErrs.Add(1)
+					return
+				}
+				if lease.Verdict != LeaseUnheld {
+					falseHeld.Add(1)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	require.Zero(t, probeErrs.Load())
+	require.Zero(t, falseHeld.Load(), "concurrent read-only shared-lock probes must never falsely report LeaseHeld against each other")
 }

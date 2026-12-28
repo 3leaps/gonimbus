@@ -94,6 +94,11 @@ func resolveAuthorityRootForRead(authorityRoot string) (string, error) {
 	return filepath.Clean(resolved), nil
 }
 
+// openAfterLstatHook is a test-only seam invoked between root.Lstat and
+// root.OpenFile inside openBoundSetAuthority so tests can deterministically
+// exercise concurrent unlink or pathname-replacement windows during open.
+var openAfterLstatHook func()
+
 // openBoundSetAuthority opens an existing set-authority lock file inside a
 // freshly resolved, rooted authority directory and binds the returned fd to the
 // named inode. It opens read-only (no O_CREATE, no O_TRUNC, no write access):
@@ -103,35 +108,64 @@ func resolveAuthorityRootForRead(authorityRoot string) (string, error) {
 // caller owns both the *os.Root and the *os.File and must close them. A missing
 // lock file returns os.ErrNotExist.
 //
+// Transient pathname-binding swaps during open and Windows delete-pending open
+// contention are retried within a tight bound; genuine persistent permission or
+// non-regular-file errors fail closed unchanged.
+//
 // This is the shared open+bind seam under both the read-only probe and the
 // mutating reclaim path; owner-cleanup instead calls unlinkUnderHeldLock on the
 // descriptor it already holds.
 func openBoundSetAuthority(resolvedRoot, name string) (root *os.Root, f *os.File, named os.FileInfo, err error) {
-	root, err = os.OpenRoot(resolvedRoot)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("open set authority root: %w", err)
+	maxAttempts := setAuthorityAcquireAttempts + reclaimSharedProbeDrainRetries
+	for attempt := 1; ; attempt++ {
+		root, err = os.OpenRoot(resolvedRoot)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("open set authority root: %w", err)
+		}
+		named, err = root.Lstat(name)
+		if err != nil {
+			_ = root.Close()
+			if isTransientDeletePendingOpenErr(err) && attempt < maxAttempts {
+				time.Sleep(reclaimSharedProbeDrainDelayForAttempt(attempt - 1))
+				continue
+			}
+			return nil, nil, nil, err // os.ErrNotExist flows through
+		}
+		if named.Mode()&os.ModeSymlink != 0 || !named.Mode().IsRegular() {
+			_ = root.Close()
+			return nil, nil, nil, fmt.Errorf("set authority lock must be a regular non-symlink file")
+		}
+		if openAfterLstatHook != nil {
+			openAfterLstatHook()
+		}
+		f, err = root.OpenFile(name, os.O_RDONLY, 0)
+		if err != nil {
+			_ = root.Close()
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil, nil, err
+			}
+			if isTransientDeletePendingOpenErr(err) && attempt < maxAttempts {
+				time.Sleep(reclaimSharedProbeDrainDelayForAttempt(attempt - 1))
+				continue
+			}
+			return nil, nil, nil, fmt.Errorf("open set authority lock: %w", err)
+		}
+		bound, statErr := f.Stat()
+		if statErr != nil || !bound.Mode().IsRegular() {
+			_ = f.Close()
+			_ = root.Close()
+			return nil, nil, nil, fmt.Errorf("set authority lock binding changed during open")
+		}
+		if !os.SameFile(named, bound) {
+			_ = f.Close()
+			_ = root.Close()
+			if attempt < setAuthorityAcquireAttempts {
+				continue
+			}
+			return nil, nil, nil, fmt.Errorf("%w: during open", errSetAuthorityBindingChanged)
+		}
+		return root, f, named, nil
 	}
-	named, err = root.Lstat(name)
-	if err != nil {
-		_ = root.Close()
-		return nil, nil, nil, err // os.ErrNotExist flows through
-	}
-	if named.Mode()&os.ModeSymlink != 0 || !named.Mode().IsRegular() {
-		_ = root.Close()
-		return nil, nil, nil, fmt.Errorf("set authority lock must be a regular non-symlink file")
-	}
-	f, err = root.OpenFile(name, os.O_RDONLY, 0)
-	if err != nil {
-		_ = root.Close()
-		return nil, nil, nil, fmt.Errorf("open set authority lock: %w", err)
-	}
-	bound, err := f.Stat()
-	if err != nil || !bound.Mode().IsRegular() || !os.SameFile(named, bound) {
-		_ = f.Close()
-		_ = root.Close()
-		return nil, nil, nil, fmt.Errorf("set authority lock binding changed during open")
-	}
-	return root, f, named, nil
 }
 
 // readSetAuthorityDoc reads and parses the on-disk authority doc for attribution
@@ -216,30 +250,45 @@ func ProbeSetAuthorityLease(authorityRoot, indexSetID string) (SetAuthorityLease
 	defer func() { _ = f.Close() }()
 	lease.ModTime = named.ModTime()
 
-	// Attribution only — parsed before any lock attempt, never gates the verdict.
+	// Use a shared non-blocking lock probe first: an active writer or reclaimer
+	// holds an exclusive lock (which blocks LOCK_SH / non-exclusive LockFileEx
+	// with errLockWouldBlock -> LeaseHeld), whereas concurrent read-only probes
+	// share the lock and never report false LeaseHeld contention against each
+	// other. Reading the doc UNDER the shared lock guarantees a mandatory lock
+	// releasing right before lockFileShared cannot taint the unheld doc read.
+	lockErr := lockFileShared(f)
+	if lockErr != nil {
+		if errors.Is(lockErr, errLockWouldBlock) {
+			// Best-effort attribution read for platforms with advisory locks;
+			// under mandatory locks the held range is unreadable and attribution
+			// stays empty without affecting LeaseHeld.
+			if doc, docErr := readSetAuthorityDoc(f); docErr == nil {
+				lease.Holder = doc.Holder
+				lease.AcquiredAt = doc.AcquiredAt
+				lease.DocType = doc.Type
+			}
+			lease.Verdict = LeaseHeld
+			return lease, nil
+		}
+		return SetAuthorityLease{}, fmt.Errorf("probe set authority lock: %w", lockErr)
+	}
+
+	// We momentarily hold the shared lock, so no exclusive writer holds it.
+	// Read the authority doc and re-verify pathname binding under the shared
+	// lock, then release at once so the probe leaves no residual hold.
 	doc, docErr := readSetAuthorityDoc(f)
+	after, statErr := root.Lstat(name)
+	_ = unlockFile(f)
+
 	if docErr == nil {
 		lease.Holder = doc.Holder
 		lease.AcquiredAt = doc.AcquiredAt
 		lease.DocType = doc.Type
 	}
 
-	lockErr := lockFileExclusive(f)
-	if lockErr != nil {
-		if errors.Is(lockErr, errLockWouldBlock) {
-			lease.Verdict = LeaseHeld
-			return lease, nil
-		}
-		return SetAuthorityLease{}, fmt.Errorf("probe set authority lock: %w", lockErr)
-	}
-	// We momentarily hold the lock, so no live holder exists. Release at once —
-	// the probe must leave no residual hold.
-	_ = unlockFile(f)
-
 	// Re-verify the pathname still names the probed inode; a swap under the probe
 	// is indeterminate, not "unheld".
-	after, err := root.Lstat(name)
-	if err != nil || after.Mode()&os.ModeSymlink != 0 || !after.Mode().IsRegular() || !os.SameFile(named, after) {
+	if statErr != nil || after.Mode()&os.ModeSymlink != 0 || !after.Mode().IsRegular() || !os.SameFile(named, after) {
 		lease.Verdict = LeaseInvalid
 		lease.Detail = "authority lock binding changed during probe"
 		return lease, nil
