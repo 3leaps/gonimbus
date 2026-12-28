@@ -172,6 +172,7 @@ func planTransferReflowEngineAdapter(ctx context.Context, input io.Reader, first
 			Mode:             collCfg.Mode,
 			QuarantinePrefix: collCfg.QuarantinePrefix,
 		},
+		DestPrecheck:       reflowDestPrecheck,
 		Concurrency:        concurrencyCfg,
 		DryRun:             reflowDryRun,
 		ReadOnly:           IsReadOnly(),

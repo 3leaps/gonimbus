@@ -147,6 +147,7 @@ func sanitizeCollisionInfo(in *CollisionInfo) *CollisionInfo {
 	}
 	cp := *in
 	cp.DestETagObserved = SafeReceiptHandle(cp.DestETagObserved)
+	cp.SrcETagCompared = SafeReceiptHandle(cp.SrcETagCompared)
 	return &cp
 }
 

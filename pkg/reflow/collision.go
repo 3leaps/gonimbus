@@ -25,6 +25,13 @@ const (
 	decisionHeadCompare  = "head_compare_then_conditional_overwrite"
 	decisionHeadFallback = "head_compare_fallback"
 
+	// DecisionHeadPrecheck marks collision outcomes resolved via pre-copy
+	// destination HEAD against listed/input metadata (--dest-precheck head).
+	DecisionHeadPrecheck = "head_precheck"
+	// SourceBasisListedMetadata states that precheck comparison used the
+	// listed/input metadata without reading the source object.
+	SourceBasisListedMetadata = "listed_metadata"
+
 	reasonSrcNewer         = "src_newer"
 	reasonSrcOlder         = "src_older"
 	reasonEqualSizeDiffers = "equal_time_size_differs"
@@ -39,6 +46,98 @@ func newCollisionInfo(kind string, destMeta *provider.ObjectMeta, decisionPath s
 		info.DestSizeObserved = &size
 	}
 	return info
+}
+
+// normalizeStrongPrecheckETag validates and normalizes an ETag for strong
+// metadata-only duplicate comparison (--dest-precheck head). It rejects:
+//   - empty or whitespace-only values (including quoted whitespace "\"   \"")
+//   - RFC 9110 weak entity-tags (W/"..." or w/"...", including post-cleanETag W/"...)
+//   - unbalanced or nested quotes ("\"", "\"\"", "\"\"\"\"")
+//   - multipart ETags (-<digits>)
+//   - values rejected or altered by SafeReceiptHandle (control chars, invalid UTF-8,
+//     credential/query needles, or leading/trailing inner whitespace).
+func normalizeStrongPrecheckETag(etag string) (string, bool) {
+	trimmed := strings.TrimSpace(etag)
+	if trimmed == "" || SafeReceiptHandle(trimmed) == "" {
+		return "", false
+	}
+	if len(trimmed) >= 2 && (trimmed[:2] == "W/" || trimmed[:2] == "w/") {
+		return "", false
+	}
+	inner := trimmed
+	if strings.Contains(trimmed, "\"") {
+		if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+			return "", false
+		}
+		inner = trimmed[1 : len(trimmed)-1]
+	}
+	if inner == "" || strings.Contains(inner, "\"") || strings.TrimSpace(inner) != inner {
+		return "", false
+	}
+	if len(inner) >= 2 && (inner[:2] == "W/" || inner[:2] == "w/") {
+		return "", false
+	}
+	if isMultipartETag(inner) {
+		return "", false
+	}
+	if SafeReceiptHandle(inner) != inner {
+		return "", false
+	}
+	return inner, true
+}
+
+// NewPrecheckCollisionInfo builds the collision block for a head_precheck
+// decision, recording both the observed destination size/ETag and the compared
+// listed source size/ETag (including 0-byte sizes) with explicit
+// listed_metadata basis.
+func NewPrecheckCollisionInfo(kind, listedETag string, listedSize int64, destMeta *provider.ObjectMeta) *CollisionInfo {
+	info := newCollisionInfo(kind, destMeta, DecisionHeadPrecheck)
+	srcSize := listedSize
+	if norm, ok := normalizeStrongPrecheckETag(listedETag); ok {
+		info.SrcETagCompared = norm
+	} else {
+		info.SrcETagCompared = SafeReceiptHandle(NormalizeETagForCompare(listedETag))
+	}
+	info.SrcSizeCompared = &srcSize
+	info.SourceBasis = SourceBasisListedMetadata
+	return info
+}
+
+// CanPrecheckDestinationMetadata reports whether an input item carries
+// trustworthy, comparable listed/input metadata eligible for --dest-precheck
+// head. Unknown sizes, empty, weak, malformed, or multipart ETags,
+// non-comparable provider pairs, native version pins, and items where a
+// mandatory source HEAD already saw the source change must take the standard
+// copy/collision path instead.
+func CanPrecheckDestinationMetadata(sourceProvider, destProvider, listedETag string, listedSize int64, listedSizeKnown, sourceChangedObserved, hasNativeVersionPin bool) bool {
+	if sourceChangedObserved || hasNativeVersionPin || !listedSizeKnown || listedSize < 0 {
+		return false
+	}
+	if !collisionETagsComparable(sourceProvider, destProvider) {
+		return false
+	}
+	_, ok := normalizeStrongPrecheckETag(listedETag)
+	return ok
+}
+
+// IsPrecheckDuplicateMatch reports whether destination HEAD metadata proves
+// equality against the listed source size and strong single-part ETag. Unlike
+// post-PUT isDuplicateCollision, sizes <= 0 are never treated as wildcards:
+// both sizes must be known (>= 0) and equal (0 matches only 0), and both ETags
+// must be strong, receipt-safe, non-multipart validators.
+func IsPrecheckDuplicateMatch(sourceProvider, destProvider, listedETag string, listedSize int64, listedSizeKnown bool, destMeta *provider.ObjectMeta) bool {
+	if destMeta == nil || destMeta.Size < 0 || !listedSizeKnown || listedSize < 0 || listedSize != destMeta.Size {
+		return false
+	}
+	if !collisionETagsComparable(sourceProvider, destProvider) {
+		return false
+	}
+	normSrc, okSrc := normalizeStrongPrecheckETag(listedETag)
+	normDst, okDst := normalizeStrongPrecheckETag(destMeta.ETag)
+	if !okSrc || !okDst || normSrc != normDst {
+		return false
+	}
+	return true
 }
 
 // newSourceNewerCollisionInfo extends newCollisionInfo with the source and
@@ -74,8 +173,23 @@ func isConditionalExists(err error) bool {
 	return provider.IsAlreadyExists(err) || provider.IsPreconditionFailed(err)
 }
 
+// IsWeakCollisionETag reports whether etag carries an RFC 9110 weak validator
+// prefix (W/ or w/), before or after outer quote unwrapping. Weak validators
+// must never prove byte-for-byte duplicate identity without reading bodies.
+func IsWeakCollisionETag(etag string) bool {
+	trimmed := strings.TrimSpace(etag)
+	if len(trimmed) >= 2 && (trimmed[:2] == "W/" || trimmed[:2] == "w/") {
+		return true
+	}
+	unquoted := strings.Trim(trimmed, `"`)
+	return len(unquoted) >= 2 && (unquoted[:2] == "W/" || unquoted[:2] == "w/")
+}
+
 func isDuplicateCollision(sourceProvider, destProvider, sourceETag string, sourceSize int64, destMeta *provider.ObjectMeta) bool {
 	if !collisionETagsComparable(sourceProvider, destProvider) || destMeta == nil || sourceETag == "" || destMeta.ETag == "" || sourceETag != destMeta.ETag {
+		return false
+	}
+	if IsWeakCollisionETag(sourceETag) || IsWeakCollisionETag(destMeta.ETag) {
 		return false
 	}
 	if isMultipartETag(sourceETag) || isMultipartETag(destMeta.ETag) {

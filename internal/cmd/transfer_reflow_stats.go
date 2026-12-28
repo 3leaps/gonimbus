@@ -7,10 +7,13 @@ import (
 )
 
 type reflowRunStats struct {
-	mu              sync.Mutex
-	statuses        map[string]int64
-	collisions      map[string]int64
-	fallbackObjects int64
+	mu                   sync.Mutex
+	statuses             map[string]int64
+	collisions           map[string]int64
+	fallbackObjects      int64
+	prechecks            int64
+	precheckSkips        int64
+	precheckBytesAvoided int64
 }
 
 func newReflowRunStats() *reflowRunStats {
@@ -37,13 +40,29 @@ func (s *reflowRunStats) recordFallbackObject() {
 	s.fallbackObjects++
 }
 
-func (s *reflowRunStats) summary(destURI string, dryRun bool, collCfg collisionConfig, capability reflowIfAbsentCapability, concurrency reflowpkg.ConcurrencyStats, invalidCount, errorCount int64) reflowpkg.SummaryRecord {
+func (s *reflowRunStats) recordPrecheck() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return reflowpkg.SummaryRecord{
+	s.prechecks++
+}
+
+func (s *reflowRunStats) recordPrecheckSkip(avoidedBytes int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.precheckSkips++
+	if avoidedBytes > 0 {
+		s.precheckBytesAvoided += avoidedBytes
+	}
+}
+
+func (s *reflowRunStats) summary(destURI string, dryRun bool, collCfg collisionConfig, destPrecheck string, capability reflowIfAbsentCapability, concurrency reflowpkg.ConcurrencyStats, invalidCount, errorCount int64) reflowpkg.SummaryRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := reflowpkg.SummaryRecord{
 		DestURI:                 destURI,
 		DryRun:                  dryRun,
 		OnCollision:             collCfg.Mode,
+		DestPrecheck:            reflowpkg.DestPrecheckRecordValue(destPrecheck),
 		ExecutionPath:           reflowpkg.ExecutionPathCLIPool,
 		ConcurrencyStats:        concurrency,
 		CreateOnlyRequested:     capability.CreateOnlyRequested,
@@ -59,6 +78,15 @@ func (s *reflowRunStats) summary(destURI string, dryRun bool, collCfg collisionC
 		InvalidInputs:           invalidCount,
 		Errors:                  errorCount,
 	}
+	if out.DestPrecheck == reflowpkg.DestPrecheckHead {
+		prechecks := s.prechecks
+		skips := s.precheckSkips
+		avoided := s.precheckBytesAvoided
+		out.Prechecks = &prechecks
+		out.PrecheckSkips = &skips
+		out.PrecheckBytesAvoided = &avoided
+	}
+	return out
 }
 
 func cloneInt64Map(in map[string]int64) map[string]int64 {

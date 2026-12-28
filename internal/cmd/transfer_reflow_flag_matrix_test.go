@@ -437,6 +437,47 @@ var reflowFlagMatrix = map[string]reflowFlagBehavior{
 			require.False(t, wrote)
 		}},
 	},
+	"dest-precheck": {
+		note: "opt-in destination HEAD precheck before opening source body on both engine and cli-pool paths, skipping proven metadata-equal duplicates with decision_path=head_precheck and reporting prechecks/precheck_skips/precheck_bytes_avoided",
+		engine: flagPathCell{disposition: flagHonored, probe: func(t *testing.T) {
+			envRefuse := newFlagProbeEnv(t)
+			_, refuseErr := envRefuse.run(t, "--dest-precheck", "bogus")
+			require.Error(t, refuseErr)
+
+			env := newFlagProbeEnv(t)
+			env.dst.putFixture("data/source/file.xml", "<root/>", "src-etag", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			stdout, err := env.run(t, "--dest-precheck", "head")
+			require.NoError(t, err)
+			requireReflowStatusReasonCount(t, requireReflowRecords(t, stdout), "skipped", "collision.duplicate", 1)
+			require.Equal(t, reflowpkg.ExecutionPathEngine, executionPathOf(t, stdout))
+			require.Empty(t, env.dst.putCalls)
+			rec := requireRecord(t, stdout, reflowpkg.RecordType, "skipped")
+			require.Contains(t, string(rec.Data), `"decision_path":"head_precheck"`)
+			require.Contains(t, string(rec.Data), `"source_basis":"listed_metadata"`)
+			sum := requireRecord(t, stdout, reflowpkg.SummaryRecordType, "")
+			require.Contains(t, string(sum.Data), `"dest_precheck":"head"`)
+			require.Contains(t, string(sum.Data), `"precheck_skips":1`)
+		}},
+		cliPool: flagPathCell{disposition: flagHonored, probe: func(t *testing.T) {
+			envRefuse := newFlagProbeEnv(t)
+			_, refuseErr := envRefuse.runPool(t, "--dest-precheck", "bogus")
+			require.Error(t, refuseErr)
+
+			env := newFlagProbeEnv(t)
+			env.dst.putFixture("data/source/file.xml", "<root/>", "src-etag", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			stdout, err := env.runPool(t, "--dest-precheck", "head")
+			require.NoError(t, err)
+			requireReflowStatusReasonCount(t, requireReflowRecords(t, stdout), "skipped", "collision.duplicate", 1)
+			require.Equal(t, reflowpkg.ExecutionPathCLIPool, executionPathOf(t, stdout))
+			require.Empty(t, env.dst.putCalls)
+			rec := requireRecord(t, stdout, reflowpkg.RecordType, "skipped")
+			require.Contains(t, string(rec.Data), `"decision_path":"head_precheck"`)
+			require.Contains(t, string(rec.Data), `"source_basis":"listed_metadata"`)
+			sum := requireRecord(t, stdout, reflowpkg.SummaryRecordType, "")
+			require.Contains(t, string(sum.Data), `"dest_precheck":"head"`)
+			require.Contains(t, string(sum.Data), `"precheck_skips":1`)
+		}},
+	},
 	"memory-budget": {
 		note: "operator budget replaces the fraction-derived memory budget; resolved before dispatch, shared by both paths; invalid values refuse before any provider work; values above the detected limit clamp to it with recorded source",
 		engine: flagPathCell{disposition: flagHonored, probe: func(t *testing.T) {

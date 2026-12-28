@@ -15,6 +15,10 @@ changes.
 
 ## [Unreleased]
 
+### Added
+
+- **Pre-copy destination `HEAD` precheck for `transfer reflow` (`--dest-precheck head`, `reflow.Config.DestPrecheck`):** opt-in mode (default `none`) that `HEAD`s the destination key before opening the source body and skips (or fails under `--on-collision=fail`) proven metadata-equal duplicates (`known size >= 0` with `0` matching only `0`, plus equal comparable single-part ETags) with zero source body read and zero destination `PUT`. Emits `collision.decision_path: "head_precheck"` with `src_etag_compared`, `src_size_compared`, and `source_basis: "listed_metadata"` alongside `dest_etag_observed` / `dest_size_observed`, reports `dest_precheck: "head"` plus `prechecks`, `precheck_skips`, and `precheck_bytes_avoided` on `gonimbus.reflow.summary.v1`, preserves `If-Absent` and `--require-create-only` write protection on `NotFound` and fallback paths, and never converts non-`NotFound` `HEAD` errors into skips.
+
 ## [0.6.3] - 2026-12-23
 
 **Create-only publication mode (`transfer reflow --require-create-only`), S3 HTTP `409` (`ConditionalRequestConflict`) handling and structured `409`/`412` classification, If-Absent probe cleanup isolation, and opt-out `index build` receipt phase timing and listing diagnostics.**

@@ -208,7 +208,7 @@ func readBoundedPreflightLine(r *bufio.Reader, limit int) (line []byte, exceeded
 // every source form so one summary and terminal contract cannot drift between
 // execution paths.
 func (r *Runner) finishRun(ctx context.Context, plan runPlan) (Summary, error) {
-	summary := plan.stats.summary(plan.layout.BaseURI, r.cfg.Collision.Mode, r.cfg.DryRun, plan.capability, plan.limiter.Snapshot())
+	summary := plan.stats.summary(plan.layout.BaseURI, r.cfg.Collision.Mode, r.cfg.DestPrecheck, r.cfg.DryRun, plan.capability, plan.limiter.Snapshot())
 	summary.ExecutionPath = ExecutionPathEngine
 	if err := r.emitSummary(ctx, summary); err != nil {
 		return Summary{}, err
@@ -733,7 +733,14 @@ func listedObjectInput(parsed *uri.ObjectURI, obj provider.ObjectSummary) reflow
 // Source-form checks (a record stream's Records/Resolve, a positional source's
 // URI and provider) are NOT here: they stay with their source, in that source's
 // established order relative to these gates.
+func (r *Runner) destPrecheckHeadEnabled() bool {
+	return strings.TrimSpace(r.cfg.DestPrecheck) == DestPrecheckHead
+}
+
 func (r *Runner) validateRunGates() error {
+	if _, err := NormalizeDestPrecheck(r.cfg.DestPrecheck); err != nil {
+		return fmt.Errorf("reflow: %w", err)
+	}
 	if r.cfg.RequireCreateOnly {
 		if err := RequireCreateOnlyCollisionMode(r.cfg.Collision.Mode); err != nil {
 			return fmt.Errorf("reflow: %w", err)
@@ -936,6 +943,7 @@ func (r *Runner) prepareRun(ctx context.Context) (runPlan, error) {
 		Parallel:            r.cfg.Concurrency.RequestedCeiling,
 		ExecutionPath:       ExecutionPathEngine,
 		ConcurrencyStats:    runConcurrency,
+		DestPrecheck:        DestPrecheckRecordValue(r.cfg.DestPrecheck),
 		CreateOnlyRequested: capability.CreateOnlyRequested,
 		CreateOnlyVerified:  capability.CreateOnlyVerified,
 		Provenance:          r.cfg.Provenance.RunConfig(),
@@ -1547,9 +1555,10 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 	bindingRequired := r.cfg.RequireSourceMatch
 	expectedETag := NormalizeETagForCompare(in.SourceETag)
 	expectedVersionID := in.SourceVersionID
-	hasVersionPin := in.SourceVersionIDPresent || expectedVersionID != ""
+	hasExplicitVersionInput := in.SourceVersionIDPresent || expectedVersionID != ""
+	hasVersionPin := hasExplicitVersionInput || in.SourceRevision.Kind == provider.RevisionNative
 	bindingApplied := bindingRequired || hasVersionPin
-	if hasVersionPin {
+	if hasExplicitVersionInput {
 		if strings.TrimSpace(expectedVersionID) == "" || expectedVersionID == "null" || !ProviderSupportsNativeVersion(in.SourceProvider) {
 			return r.recordObjectErrorWithMatch(ctx, stats, in, destURI, destKey, "source provider does not support native source_version_id", provider.ErrReplayUnverifiable, map[string]any{"source_uri": sourceURI, "dest_uri": destURI}, nil, nil)
 		}
@@ -1562,6 +1571,11 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 			in.SourceRevision = provider.SourceRevision{Kind: provider.RevisionETag, Value: expectedETag}
 		}
 	}
+
+	listedETag := in.SourceETag
+	listedSize := in.SourceSize
+	listedSizeKnown := in.SourceSizeKnown
+	var sourceChangedObserved bool
 
 	sourceETag := in.SourceETag
 	sourceSize := in.SourceSize
@@ -1580,6 +1594,17 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 	// HEAD of the current object: skip optional HEADs and resolve mandatory
 	// metadata/timestamps strictly from the pinned version via RevisionHeader.
 	mandatorySourceHead := r.cfg.Metadata.NeedsSourceHead() || needsSourceHeadForCollision
+	// Under --dest-precheck head, a declared/listed zero-byte object that is
+	// actually eligible for destination HEAD precheck defers its optional
+	// zero-size source HEAD until precheck falls through, keeping confirmed 0==0
+	// precheck skips free of source requests while preserving live-metadata
+	// recovery if precheck does not match.
+	skipOptionalZeroSizeHead := r.destPrecheckHeadEnabled() &&
+		r.cfg.Collision.Mode != CollisionOverwrite &&
+		!mandatorySourceHead &&
+		listedSizeKnown &&
+		listedSize == 0 &&
+		CanPrecheckDestinationMetadata(in.SourceProvider, layout.ProviderID, listedETag, listedSize, listedSizeKnown, false, hasVersionPin)
 	if hasVersionPin {
 		if mandatorySourceHead {
 			meta, err := limitedHeadRevision(ctx, limiter, stages, sourceProvider, in.SourceKey, in.SourceRevision)
@@ -1594,6 +1619,9 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 						ObservedVersionID: SafeSourceVersionID(meta.Version),
 					}
 					return r.recordObjectErrorWithMatch(ctx, stats, in.withSourceMeta(expectedETag, sourceSize), destURI, destKey, "source changed before copy", provider.ErrSourceChanged, map[string]any{"source_uri": sourceURI, "dest_uri": destURI}, nil, match)
+				}
+				if (listedETag != "" && meta.ETag != "" && NormalizeETagForCompare(meta.ETag) != NormalizeETagForCompare(listedETag)) || (listedSizeKnown && meta.Size != listedSize) {
+					sourceChangedObserved = true
 				}
 				sourceSize = meta.Size
 				sourceSizeKnown = true
@@ -1619,7 +1647,7 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 				return r.recordObjectErrorWithMatch(ctx, stats, in.withSourceMeta(sourceETag, sourceSize), destURI, destKey, "source metadata read failed", err, map[string]any{"source_uri": sourceURI, "dest_uri": destURI}, nil, sourceMatch)
 			}
 		}
-	} else if mandatorySourceHead || sourceETag == "" || sourceSize == 0 {
+	} else if mandatorySourceHead || (!skipOptionalZeroSizeHead && (sourceETag == "" || sourceSize == 0)) {
 		meta, err := limitedHead(ctx, limiter, stages, sourceProvider, in.SourceKey)
 		switch {
 		case err == nil:
@@ -1631,6 +1659,9 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 					ObservedVersionID: SafeSourceVersionID(meta.Version),
 				}
 				return r.recordObjectErrorWithMatch(ctx, stats, in.withSourceMeta(expectedETag, sourceSize), destURI, destKey, "source changed before copy", provider.ErrSourceChanged, map[string]any{"source_uri": sourceURI, "dest_uri": destURI}, nil, match)
+			}
+			if (listedETag != "" && meta.ETag != "" && NormalizeETagForCompare(meta.ETag) != NormalizeETagForCompare(listedETag)) || (listedSizeKnown && meta.Size != listedSize) {
+				sourceChangedObserved = true
 			}
 			if !bindingApplied {
 				sourceETag = meta.ETag
@@ -1682,6 +1713,11 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 	copyInput := in.withSourceMeta(sourceETag, sourceSize)
 	copyInput.SourceLastMod = sourceLastMod
 	copyInput.SourceSizeKnown = sourceSizeKnown
+	copyInput.ListedETag = listedETag
+	copyInput.ListedSize = listedSize
+	copyInput.ListedSizeKnown = listedSizeKnown
+	copyInput.SourceChangedObserved = sourceChangedObserved
+	copyInput.HasNativeVersionPin = hasVersionPin
 
 	// Per-key linearization for the enabled-provenance path: hold the
 	// destination-key gate across the land, the sidecar write, and the strict
@@ -1698,8 +1734,39 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 		defer releaseHeld()
 	}
 
+	recoverZeroSizeSourceOnFallthrough := func() (reflowInput, error) {
+		if !skipOptionalZeroSizeHead {
+			return copyInput, nil
+		}
+		skipOptionalZeroSizeHead = false
+		meta, headErr := limitedHead(ctx, limiter, stages, sourceProvider, in.SourceKey)
+		switch {
+		case headErr == nil && meta != nil:
+			if bindingRequired && expectedETag != "" && meta.ETag != "" && NormalizeETagForCompare(meta.ETag) != NormalizeETagForCompare(expectedETag) {
+				return copyInput, provider.ErrSourceChanged
+			}
+			if !bindingApplied {
+				sourceETag = meta.ETag
+			}
+			sourceSize = meta.Size
+			sourceSizeKnown = true
+			if !meta.LastModified.IsZero() {
+				sourceLastMod = meta.LastModified
+				in.SourceLastMod = sourceLastMod
+			}
+			copyInput = copyInput.withSourceMeta(sourceETag, sourceSize)
+			copyInput.SourceLastMod = sourceLastMod
+			copyInput.SourceSizeKnown = sourceSizeKnown
+		case ctx.Err() != nil:
+			return copyInput, ctx.Err()
+		case isFatalWorkerError(headErr):
+			return copyInput, headErr
+		}
+		return copyInput, nil
+	}
+
 	var receipt transfer.CopyReceipt
-	bytes, putResult, collision, status, reason, err := r.copyWithCollision(ctx, sourceProvider, layout, stats, stages, capability, limiter, arbiter, copyInput, destKey, putOptions, heldGate, &receipt)
+	bytes, putResult, collision, status, reason, err := r.copyWithCollision(ctx, sourceProvider, layout, stats, stages, capability, limiter, arbiter, copyInput, destKey, putOptions, heldGate, &receipt, recoverZeroSizeSourceOnFallthrough)
 	if err != nil {
 		// A run-fatal failure during the copy (for example credentials that can
 		// no longer be refreshed) aborts the run, as it does on the metadata
@@ -1790,6 +1857,9 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 	rec.Bytes = bytes
 	rec.Provenance = provenanceRef
 	rec = recordWithCollision(rec, collision)
+	if rec.Status == "skipped" && collision != nil && collision.DecisionPath == DecisionHeadPrecheck {
+		stats.recordPrecheckSkip(listedSize)
+	}
 	stats.record(rec)
 	return r.emitRecord(ctx, rec)
 }
@@ -1807,7 +1877,7 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 // copyUnconditionalOverwrite) may call arbiter.acquire(destKey) again — that would
 // self-deadlock. Any future collision path that needs the gate must reuse heldGate,
 // never re-acquire.
-func (r *Runner) copyWithCollision(ctx context.Context, src provider.Provider, layout DestLayout, stats *runStats, stages *StageStats, capability IfAbsentCapability, limiter *ConcurrencyLimiter, arbiter *destKeyArbiter, in reflowInput, destKey string, opts provider.PutOptions, heldGate *destKeyGate, receipt *transfer.CopyReceipt) (int64, provider.PutResult, *CollisionInfo, string, string, error) {
+func (r *Runner) copyWithCollision(ctx context.Context, src provider.Provider, layout DestLayout, stats *runStats, stages *StageStats, capability IfAbsentCapability, limiter *ConcurrencyLimiter, arbiter *destKeyArbiter, in reflowInput, destKey string, opts provider.PutOptions, heldGate *destKeyGate, receipt *transfer.CopyReceipt, onPrecheckFallthrough func() (reflowInput, error)) (int64, provider.PutResult, *CollisionInfo, string, string, error) {
 	dst := r.cfg.Destination.Provider
 	if r.cfg.Collision.Mode == CollisionOverwrite {
 		return r.copyUnconditionalOverwrite(ctx, src, layout, limiter, stages, in, destKey, opts, receipt)
@@ -1854,6 +1924,13 @@ func (r *Runner) copyWithCollision(ctx context.Context, src provider.Provider, l
 	}
 	if known {
 		release()
+		if onPrecheckFallthrough != nil {
+			var recovErr error
+			in, recovErr = onPrecheckFallthrough()
+			if recovErr != nil {
+				return 0, provider.PutResult{}, nil, "", "", recovErr
+			}
+		}
 		dstMeta, headErr := limitedHead(ctx, limiter, stages, dst, destKey)
 		if headErr != nil {
 			return 0, provider.PutResult{}, nil, "", "", headErr
@@ -1882,6 +1959,44 @@ func (r *Runner) copyWithCollision(ctx context.Context, src provider.Provider, l
 			return r.emitCheckpointWriteWarning(ctx, warningCodeArbitrationStateWrite, destKey, "", err)
 		}
 		return nil
+	}
+
+	if r.destPrecheckHeadEnabled() && CanPrecheckDestinationMetadata(in.SourceProvider, layout.ProviderID, in.ListedETag, in.ListedSize, in.ListedSizeKnown, in.SourceChangedObserved, in.HasNativeVersionPin) {
+		stats.recordPrecheck()
+		dstMeta, headErr := limitedHead(ctx, limiter, stages, dst, destKey)
+		switch {
+		case headErr == nil:
+			if IsPrecheckDuplicateMatch(in.SourceProvider, layout.ProviderID, in.ListedETag, in.ListedSize, in.ListedSizeKnown, dstMeta) {
+				markErr := markObserved()
+				release()
+				if markErr != nil {
+					return 0, provider.PutResult{}, nil, "", "", markErr
+				}
+				collision := NewPrecheckCollisionInfo(collisionDuplicate, in.ListedETag, in.ListedSize, dstMeta)
+				listedIn := in.withSourceMeta(in.ListedETag, in.ListedSize)
+				if err := r.noteCollisionBestEffort(ctx, destKey, "duplicate", listedIn, dstMeta); err != nil {
+					return 0, provider.PutResult{}, nil, "", "", err
+				}
+				if r.cfg.Collision.Mode == CollisionSkipIfDuplicate || r.cfg.Collision.Mode == CollisionQuarantine || r.cfg.Collision.Mode == CollisionOverwriteIfSourceNewer {
+					return 0, provider.PutResult{}, collision, "skipped", "collision.duplicate", nil
+				}
+				return 0, provider.PutResult{}, collision, "", "", fmt.Errorf("destination key exists with identical content: %s", destKey)
+			}
+		case provider.IsNotFound(headErr):
+			// Destination absent: fall through to conditional PUT under held gate.
+		default:
+			release()
+			return 0, provider.PutResult{}, nil, "", "", headErr
+		}
+	}
+
+	if onPrecheckFallthrough != nil {
+		var recovErr error
+		in, recovErr = onPrecheckFallthrough()
+		if recovErr != nil {
+			release()
+			return 0, provider.PutResult{}, nil, "", "", recovErr
+		}
 	}
 
 	if capability.FallbackActive {

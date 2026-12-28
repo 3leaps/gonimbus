@@ -3781,6 +3781,7 @@ func newTransferReflowTestCommand() *cobra.Command {
 	cmd.Flags().StringVar(&reflowCheckpoint, "checkpoint", "", "")
 	cmd.Flags().BoolVar(&reflowOverwrite, "overwrite", false, "")
 	cmd.Flags().StringVar(&reflowOnCollision, "on-collision", reflowCollisionSkip, "")
+	cmd.Flags().StringVar(&reflowDestPrecheck, "dest-precheck", reflowpkg.DestPrecheckNone, "")
 	cmd.Flags().StringVar(&reflowCollQuar, "collision-quarantine-prefix", "", "")
 	cmd.Flags().StringVar(&reflowProvenance, "provenance", provenanceModeNone, "")
 	cmd.Flags().StringVar(&reflowProvRoot, "provenance-sidecar-root", "", "")
@@ -3831,6 +3832,7 @@ func withTransferReflowTestState(t *testing.T) {
 	oldCheckpoint := reflowCheckpoint
 	oldOverwrite := reflowOverwrite
 	oldOnCollision := reflowOnCollision
+	oldDestPrecheck := reflowDestPrecheck
 	oldCollQuar := reflowCollQuar
 	oldProvenance := reflowProvenance
 	oldProvRoot := reflowProvRoot
@@ -3884,6 +3886,7 @@ func withTransferReflowTestState(t *testing.T) {
 	reflowCheckpoint = ""
 	reflowOverwrite = false
 	reflowOnCollision = reflowCollisionSkip
+	reflowDestPrecheck = reflowpkg.DestPrecheckNone
 	reflowCollQuar = ""
 	reflowProvenance = provenanceModeNone
 	reflowProvRoot = ""
@@ -3929,6 +3932,7 @@ func withTransferReflowTestState(t *testing.T) {
 		reflowCheckpoint = oldCheckpoint
 		reflowOverwrite = oldOverwrite
 		reflowOnCollision = oldOnCollision
+		reflowDestPrecheck = oldDestPrecheck
 		reflowCollQuar = oldCollQuar
 		reflowProvenance = oldProvenance
 		reflowProvRoot = oldProvRoot

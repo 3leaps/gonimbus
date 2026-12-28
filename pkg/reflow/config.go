@@ -1,6 +1,42 @@
 package reflow
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
+
+const (
+	// DestPrecheckNone disables pre-copy destination HEAD checks (default).
+	DestPrecheckNone = "none"
+	// DestPrecheckHead HEADs the destination key before opening the source body
+	// and resolves proven metadata-equal duplicates without reading or uploading
+	// payload bytes.
+	DestPrecheckHead = "head"
+)
+
+// NormalizeDestPrecheck validates and normalizes a destination precheck mode.
+// Empty and "none" normalize to DestPrecheckNone; "head" normalizes to
+// DestPrecheckHead; any other value returns an error.
+func NormalizeDestPrecheck(raw string) (string, error) {
+	switch strings.TrimSpace(raw) {
+	case "", DestPrecheckNone:
+		return DestPrecheckNone, nil
+	case DestPrecheckHead:
+		return DestPrecheckHead, nil
+	default:
+		return "", fmt.Errorf("--dest-precheck must be one of: none, head (got %q)", raw)
+	}
+}
+
+// DestPrecheckRecordValue returns the wire value emitted on RunRecord and
+// SummaryRecord ("head" when enabled, "" when disabled so omitempty preserves
+// default output byte-for-byte).
+func DestPrecheckRecordValue(raw string) string {
+	if strings.TrimSpace(raw) == DestPrecheckHead {
+		return DestPrecheckHead
+	}
+	return ""
+}
 
 // Config configures a reflow Runner. It holds injected provider handles and
 // policy; provider construction and credential resolution are caller concerns.
@@ -18,6 +54,9 @@ type Config struct {
 	Rewrite RewriteConfig
 	// Collision selects the destination collision policy.
 	Collision CollisionPolicy
+	// DestPrecheck selects optional pre-copy destination checks ("none" or
+	// "head"; empty defaults to "none").
+	DestPrecheck string
 	// Concurrency bounds the adaptive copy ceiling. The zero value is resolved to
 	// defaults by the runner.
 	Concurrency ConcurrencyConfig
@@ -71,8 +110,12 @@ type CollisionPolicy struct {
 // String returns a redacted summary; it never recurses into the injected
 // provider handle or the checkpoint/event sinks.
 func (c Config) String() string {
-	return fmt.Sprintf("reflow.Config{Destination:%s, Rewrite:%+v, Collision:%+v, DryRun:%t, ReadOnly:%t, RequireSourceMatch:%t, RequireCreateOnly:%t, Metadata:%+v, Provenance:%s, Checkpoint:%s, Events:%s}",
-		c.Destination, c.Rewrite, c.Collision, c.DryRun, c.ReadOnly, c.RequireSourceMatch, c.RequireCreateOnly, c.Metadata, c.Provenance,
+	mode := "<invalid>"
+	if m, err := NormalizeDestPrecheck(c.DestPrecheck); err == nil {
+		mode = m
+	}
+	return fmt.Sprintf("reflow.Config{Destination:%s, Rewrite:%+v, Collision:%+v, DestPrecheck:%q, DryRun:%t, ReadOnly:%t, RequireSourceMatch:%t, RequireCreateOnly:%t, Metadata:%+v, Provenance:%s, Checkpoint:%s, Events:%s}",
+		c.Destination, c.Rewrite, c.Collision, mode, c.DryRun, c.ReadOnly, c.RequireSourceMatch, c.RequireCreateOnly, c.Metadata, c.Provenance,
 		ifacePresence(c.Checkpoint == nil), ifacePresence(c.Events == nil))
 }
 

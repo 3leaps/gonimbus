@@ -123,6 +123,7 @@ var (
 	reflowCheckpoint          string
 	reflowOverwrite           bool
 	reflowOnCollision         string
+	reflowDestPrecheck        string
 	reflowCollQuar            string
 	reflowProvenance          string
 	reflowProvRoot            string
@@ -178,6 +179,7 @@ func init() {
 	transferReflowCmd.Flags().StringVar(&reflowCheckpoint, "checkpoint", "", "Item-checkpoint SQLite DB path; pair with --resume and the full original args (not with --resume-run)")
 	transferReflowCmd.Flags().BoolVar(&reflowOverwrite, "overwrite", false, "Allow overwriting destination objects")
 	transferReflowCmd.Flags().StringVar(&reflowOnCollision, "on-collision", reflowCollisionSkip, "Collision policy: skip-if-duplicate|fail|overwrite|quarantine|overwrite-if-source-newer (log is a deprecated alias)")
+	transferReflowCmd.Flags().StringVar(&reflowDestPrecheck, "dest-precheck", reflowpkg.DestPrecheckNone, "Pre-copy destination check: none|head (head checks destination metadata before opening source body)")
 	transferReflowCmd.Flags().StringVar(&reflowCollQuar, "collision-quarantine-prefix", "", "Relative destination prefix for --on-collision=quarantine")
 	transferReflowCmd.Flags().StringVar(&reflowProvenance, "provenance", provenanceModeNone, "Provenance mode: none|sidecar")
 	transferReflowCmd.Flags().StringVar(&reflowProvRoot, "provenance-sidecar-root", "", "Sidecar root URI for mirrored-root provenance placement (must end in /)")
@@ -342,6 +344,10 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 	collCfg, err := resolveCollisionConfig(cmd)
 	if err != nil {
 		return exitError(foundry.ExitInvalidArgument, "Invalid collision configuration", err)
+	}
+	destPrecheckMode, err := reflowpkg.NormalizeDestPrecheck(reflowDestPrecheck)
+	if err != nil {
+		return exitError(foundry.ExitInvalidArgument, "Invalid --dest-precheck value", err)
 	}
 	if collCfg.DeprecatedLog {
 		_, _ = fmt.Fprintln(cmd.ErrOrStderr(), "warning: --on-collision=log is deprecated; use --on-collision=skip-if-duplicate")
@@ -735,6 +741,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 		Parallel:            reflowParallel,
 		ExecutionPath:       reflowpkg.ExecutionPathCLIPool,
 		ConcurrencyStats:    concurrencyLimiter.Snapshot(),
+		DestPrecheck:        reflowpkg.DestPrecheckRecordValue(destPrecheckMode),
 		CreateOnlyRequested: ifAbsentCapability.CreateOnlyRequested,
 		CreateOnlyVerified:  ifAbsentCapability.CreateOnlyVerified,
 		Provenance:          provCfg.runConfig(),
@@ -1125,12 +1132,23 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 					sourceRevision = &provider.SourceRevision{Kind: provider.RevisionETag, Value: expectedETag}
 				}
 
+				listedETag := task.SourceETag
+				listedSize := task.SourceSize
+				listedSizeKnown := task.SourceSizeKnown
+				var sourceChangedObserved bool
+
 				srcETag := task.SourceETag
 				srcSize := task.SourceSize
 				srcSizeKnown := task.SourceSizeKnown
 				var sourceMeta *provider.ObjectMeta
 				needsSourceHeadForCollision := collCfg.Mode == reflowCollisionSrcNew && task.SourceLastMod.IsZero()
 				mandatorySourceHead := metaCfg.NeedsSourceHead() || needsSourceHeadForCollision
+				skipOptionalZeroSizeHead := destPrecheckMode == reflowpkg.DestPrecheckHead &&
+					collCfg.Mode != reflowCollisionOver &&
+					!mandatorySourceHead &&
+					listedSizeKnown &&
+					listedSize == 0 &&
+					reflowpkg.CanPrecheckDestinationMetadata(task.SourceProvider, destSpec.Provider, listedETag, listedSize, listedSizeKnown, false, hasVersionPin)
 				if hasVersionPin {
 					if mandatorySourceHead {
 						meta, err := retryProbeHeadRevision(ctx, src, task.SourceKey, *sourceRevision)
@@ -1153,6 +1171,9 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 								rec.SourceMatch = match
 								writeReflowRecord(ctx, rec)
 								continue
+							}
+							if (listedETag != "" && meta.ETag != "" && reflowpkg.NormalizeETagForCompare(meta.ETag) != reflowpkg.NormalizeETagForCompare(listedETag)) || (listedSizeKnown && meta.Size != listedSize) {
+								sourceChangedObserved = true
 							}
 							srcSize = meta.Size
 							srcSizeKnown = true
@@ -1177,7 +1198,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 							continue
 						}
 					}
-				} else if mandatorySourceHead || srcETag == "" || srcSize == 0 {
+				} else if mandatorySourceHead || (!skipOptionalZeroSizeHead && (srcETag == "" || srcSize == 0)) {
 					meta, err := retryProbeHead(ctx, src, task.SourceKey)
 					if err == nil {
 						sourceMeta = meta
@@ -1197,6 +1218,9 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 							rec.SourceMatch = match
 							writeReflowRecord(ctx, rec)
 							continue
+						}
+						if (listedETag != "" && meta.ETag != "" && reflowpkg.NormalizeETagForCompare(meta.ETag) != reflowpkg.NormalizeETagForCompare(listedETag)) || (listedSizeKnown && meta.Size != listedSize) {
+							sourceChangedObserved = true
 						}
 						if !bindingApplied {
 							srcETag = meta.ETag
@@ -1356,7 +1380,49 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 					gate, releaseGate := destArbiter.acquire(dstKey)
 					// Keep active mutexes bounded to in-flight keys; durable per-run
 					// destination observations live in the checkpoint DB.
+					recoverDeferredZeroSizeSource := func() (aborted bool) {
+						if !skipOptionalZeroSizeHead {
+							return false
+						}
+						skipOptionalZeroSizeHead = false
+						meta, headErr := retryProbeHead(ctx, src, task.SourceKey)
+						if headErr == nil && meta != nil {
+							if reflowRequireSourceMatch && expectedETag != "" && meta.ETag != "" && reflowpkg.NormalizeETagForCompare(meta.ETag) != reflowpkg.NormalizeETagForCompare(expectedETag) {
+								releaseGate()
+								noteRunError(provider.ErrSourceChanged)
+								match := &reflowpkg.SourceMatchInfo{
+									ExpectedETag:      reflowpkg.SafeReceiptHandle(expectedETag),
+									ObservedETag:      reflowpkg.SafeReceiptHandle(meta.ETag),
+									ObservedVersionID: reflowpkg.SafeSourceVersionID(meta.Version),
+								}
+								_ = emitReflowError(context.Background(), w, task.SourceKey, "source changed before copy", provider.ErrSourceChanged, map[string]any{"source_uri": srcAuditURI, "dest_uri": dstURI, "reason": "source_changed"})
+								if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: expectedETag, SourceSize: srcSize, Status: "failed", Reason: "source_changed", ErrorCode: output.ErrCodeInvalidInput, ErrorMessage: reflowpkg.SanitizeOperationCauseMessage(provider.ErrSourceChanged)}); werr != nil {
+									checkpointWriteFailed(werr)
+								}
+								rec := task.withSourceMeta(expectedETag, srcSize).reflowRecord(dstURI, dstKey, "failed")
+								rec.Reason = "source_changed"
+								rec.SourceMatch = match
+								writeReflowRecord(ctx, rec)
+								return true
+							}
+							if !bindingApplied {
+								srcETag = meta.ETag
+							}
+							srcSize = meta.Size
+							srcSizeKnown = true
+							if !meta.LastModified.IsZero() {
+								task.SourceLastMod = meta.LastModified
+							}
+						} else if headErr != nil && recordFatalReflowError(headErr) {
+							releaseGate()
+							return true
+						}
+						return false
+					}
 					if gate.observed {
+						if recoverDeferredZeroSizeSource() {
+							continue
+						}
 						err = &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderType(destSpec.Provider), Key: dstKey, Err: provider.ErrAlreadyExists}
 					} else {
 						observed, observedErr := state.DestKeyObserved(ctx, dstKey)
@@ -1371,8 +1437,124 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 						}
 						if observed {
 							gate.observed = true
+							if recoverDeferredZeroSizeSource() {
+								continue
+							}
 							err = &provider.ProviderError{Op: "PutObjectConditional", Provider: provider.ProviderType(destSpec.Provider), Key: dstKey, Err: provider.ErrAlreadyExists}
 						} else {
+							var precheckResolved bool
+							var precheckSkip bool
+							var precheckFail error
+							if destPrecheckMode == reflowpkg.DestPrecheckHead && reflowpkg.CanPrecheckDestinationMetadata(task.SourceProvider, destSpec.Provider, listedETag, listedSize, listedSizeKnown, sourceChangedObserved, hasVersionPin) {
+								stats.recordPrecheck()
+								dstMeta, headErr := retryProbeHead(ctx, dst, dstKey)
+								switch {
+								case headErr == nil:
+									if reflowpkg.IsPrecheckDuplicateMatch(task.SourceProvider, destSpec.Provider, listedETag, listedSize, listedSizeKnown, dstMeta) {
+										gate.observed = true
+										if markErr := state.MarkDestKeyObserved(ctx, dstKey); markErr != nil {
+											checkpointWriteFailed(markErr)
+											_ = w.WriteAny(ctx, reflowpkg.WarningRecordType, reflowpkg.Warning{
+												Code:    "REFLOW_ARBITRATION_STATE_WRITE_FAILED",
+												Message: fmt.Sprintf("destination arbitration state write failed: %s", reflowpkg.SanitizeOperationCauseMessage(markErr)),
+												Key:     dstKey,
+												Details: map[string]any{"source_uri": srcAuditURI, "dest_uri": dstURI},
+											})
+										}
+										collision = reflowpkg.NewPrecheckCollisionInfo(collisionDuplicate, listedETag, listedSize, dstMeta)
+										precheckResolved = true
+										precheckSkip = true
+									}
+								case provider.IsNotFound(headErr):
+									// Destination absent: proceed with standard write path under held gate.
+								default:
+									precheckResolved = true
+									precheckFail = headErr
+								}
+							}
+							if precheckResolved {
+								releaseGate()
+								if precheckFail != nil {
+									if recordFatalReflowError(precheckFail) {
+										continue
+									}
+									noteRunError(precheckFail)
+									code := reflowErrCode(precheckFail)
+									reason := reflowReasonForErr(precheckFail, code)
+									_ = emitReflowError(context.Background(), w, task.SourceKey, "destination head failed", precheckFail, map[string]any{"source_uri": srcAuditURI, "dest_uri": dstURI, "reason": reason})
+									if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: srcETag, SourceSize: srcSize, Status: "failed", Reason: reason, ErrorCode: code, ErrorMessage: reflowpkg.SanitizeOperationCauseMessage(precheckFail)}); werr != nil {
+										checkpointWriteFailed(werr)
+									}
+									rec := task.withSourceMeta(srcETag, srcSize).reflowRecord(dstURI, dstKey, "failed")
+									rec.Reason = reason
+									writeReflowRecord(ctx, rec)
+									continue
+								}
+								if precheckSkip {
+									dstMetaSize := int64(0)
+									dstMetaETag := ""
+									if collision.DestSizeObserved != nil {
+										dstMetaSize = *collision.DestSizeObserved
+									}
+									dstMetaETag = collision.DestETagObserved
+									dstMetaForSidecar := &provider.ObjectMeta{
+										ObjectSummary: provider.ObjectSummary{
+											Key:  dstKey,
+											Size: dstMetaSize,
+											ETag: dstMetaETag,
+										},
+									}
+									if werr := state.NoteCollision(context.Background(), dstKey, reflowstate.CollisionDuplicate, srcCheckpointURI, listedETag, listedSize, dstMetaETag, dstMetaSize); werr != nil {
+										checkpointWriteFailed(werr)
+									}
+									if collCfg.Mode == reflowCollisionSkip || collCfg.Mode == reflowCollisionQuar || collCfg.Mode == reflowCollisionSrcNew {
+										sidecarRef, sidecarFailReason := writeProvenanceSidecarWithMode(ctx, w, sidecarDst, provCfg, destSpec, task.withSourceMeta(listedETag, listedSize), destRel, dstKey, dstURI, dstMetaForSidecar, reflowRewriteTo, "skipped.duplicate", jobID, collision, reflowRequireCreateOnly)
+										if sidecarFailReason != "" {
+											noteRunError(errReflowSidecarWriteFailed)
+											sidecarErrCode := reflowSidecarCheckpointErrorCode(sidecarFailReason)
+											if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: listedETag, SourceSize: listedSize, Status: "failed", Reason: sidecarFailReason, ErrorCode: sidecarErrCode, ErrorMessage: "provenance sidecar write failed"}); werr != nil {
+												checkpointWriteFailed(werr)
+											}
+											rec := task.withSourceMeta(listedETag, listedSize).reflowRecord(dstURI, dstKey, "failed")
+											rec.Reason = sidecarFailReason
+											rec.Provenance = sidecarRef
+											writeReflowRecord(ctx, recordWithCollision(rec, collision))
+											continue
+										}
+										if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: listedETag, SourceSize: listedSize, Status: "skipped", Reason: "collision.duplicate"}); werr != nil {
+											noteRunError(werr)
+											_ = emitReflowError(context.Background(), w, task.SourceKey, "checkpoint write failed", werr, map[string]any{"source_uri": srcAuditURI, "dest_uri": dstURI})
+											rec := task.withSourceMeta(listedETag, listedSize).reflowRecord(dstURI, dstKey, "failed")
+											rec.Reason = "checkpoint.write_failed"
+											rec.Provenance = sidecarRef
+											writeReflowRecord(ctx, recordWithCollision(rec, collision))
+											continue
+										}
+										stats.recordPrecheckSkip(listedSize)
+										if werr := state.NoteDestKeySource(context.Background(), dstKey, srcCheckpointURI, listedETag, listedSize); werr != nil {
+											checkpointWriteFailed(werr)
+										}
+										rec := task.withSourceMeta(listedETag, listedSize).reflowRecord(dstURI, dstKey, "skipped")
+										rec.Reason = "collision.duplicate"
+										rec.Provenance = sidecarRef
+										writeReflowRecord(ctx, recordWithCollision(rec, collision))
+										continue
+									}
+									dupFailErr := fmt.Errorf("destination key exists with identical content: %s", dstKey)
+									noteRunError(dupFailErr)
+									_ = emitReflowError(context.Background(), w, task.SourceKey, "collision duplicate", dupFailErr, map[string]any{"source_uri": srcAuditURI, "dest_uri": dstURI, "collision": collision})
+									if werr := state.UpsertItem(context.Background(), reflowstate.UpsertItemParams{SourceURI: srcCheckpointURI, DestURI: dstURI, SourceKey: task.SourceKey, DestKey: dstKey, SourceETag: listedETag, SourceSize: listedSize, Status: "failed", ErrorCode: output.ErrCodeAlreadyExists, ErrorMessage: dupFailErr.Error()}); werr != nil {
+										checkpointWriteFailed(werr)
+									}
+									rec := task.withSourceMeta(listedETag, listedSize).reflowRecord(dstURI, dstKey, "failed")
+									rec.Reason = "collision.exists.duplicate"
+									writeReflowRecord(ctx, recordWithCollision(rec, collision))
+									continue
+								}
+							}
+							if recoverDeferredZeroSizeSource() {
+								continue
+							}
 							if ifAbsentCapability.FallbackActive {
 								if reflowRequireCreateOnly {
 									err = &reflowpkg.CreateOnlyUnverifiedError{
@@ -1402,7 +1584,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 									checkpointWriteFailed(markErr)
 									_ = w.WriteAny(ctx, reflowpkg.WarningRecordType, reflowpkg.Warning{
 										Code:    "REFLOW_ARBITRATION_STATE_WRITE_FAILED",
-										Message: fmt.Sprintf("destination arbitration state write failed: %s", markErr.Error()),
+										Message: fmt.Sprintf("destination arbitration state write failed: %s", reflowpkg.SanitizeOperationCauseMessage(markErr)),
 										Key:     dstKey,
 										Details: map[string]any{"source_uri": srcAuditURI, "dest_uri": dstURI},
 									})
@@ -1831,7 +2013,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 		}
 		return emitReflowConfigError(context.Background(), w, "Source provider does not support pinned revision reads", preflightReplayErr, details)
 	}
-	_ = w.WriteAny(context.Background(), reflowpkg.SummaryRecordType, stats.summary(destURI, reflowDryRun, collCfg, ifAbsentCapability, concurrencyLimiter.Snapshot(), invalidCount.Load(), errorCount.Load()))
+	_ = w.WriteAny(context.Background(), reflowpkg.SummaryRecordType, stats.summary(destURI, reflowDryRun, collCfg, destPrecheckMode, ifAbsentCapability, concurrencyLimiter.Snapshot(), invalidCount.Load(), errorCount.Load()))
 	// Sterile object-path stage attribution (permit wait / source read / dest write).
 	stageStats.AttachLimiterPeaks(concurrencyLimiter)
 	_ = w.WriteAny(context.Background(), reflowpkg.ObjectPathStageStatsRecordType, stageStats.Snapshot())

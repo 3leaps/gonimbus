@@ -57,6 +57,16 @@ type reflowInput struct {
 	// Probe carries the content-probe audit block through to the provenance
 	// sidecar (audit-trail fidelity); nil when the input record had none.
 	Probe *probe.ProbeAudit
+
+	// Listed* and SourceChangedObserved preserve the original input/listing
+	// metadata before any mandatory source HEAD so --dest-precheck head compares
+	// strictly against listed tokens and falls back when a mandatory source HEAD
+	// already observed a mutation.
+	ListedETag            string
+	ListedSize            int64
+	ListedSizeKnown       bool
+	SourceChangedObserved bool
+	HasNativeVersionPin   bool
 }
 
 // parseReflowInputLine parses a single reflow-input JSONL line into the engine's

@@ -16,6 +16,12 @@
     "source_uri": {
       "type": "string"
     },
+    "source_bucket": {
+      "type": "string"
+    },
+    "source_root": {
+      "type": "string"
+    },
     "source_key": {
       "type": "string"
     },
@@ -167,6 +173,23 @@
           "type": "integer",
           "minimum": 0
         },
+        "src_etag_compared": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Sanitized source ETag from the listed/input record compared during head_precheck."
+        },
+        "src_size_compared": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Known source byte size (including 0) from the listed/input record compared during head_precheck."
+        },
+        "source_basis": {
+          "type": "string",
+          "enum": [
+            "listed_metadata"
+          ],
+          "description": "Indicates that comparison used listed/input metadata without reading the source object."
+        },
         "src_last_modified": {
           "type": "string",
           "format": "date-time"
@@ -192,7 +215,8 @@
             "unconditional_overwrite",
             "quarantine_routed",
             "head_compare_then_conditional_overwrite",
-            "head_compare_fallback"
+            "head_compare_fallback",
+            "head_precheck"
           ],
           "description": "ifabsent_succeeded is reserved and not emitted by the MVP happy path."
         }

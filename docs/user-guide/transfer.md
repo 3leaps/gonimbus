@@ -740,6 +740,46 @@ and `probe_error_code` is omitted. When the probe succeeds (`honored`, or
 `probe_error_code` and `probe_error_reason` fields rather than parsing the
 free-text `probe_error` message.
 
+### Destination HEAD Precheck (`--dest-precheck head`)
+
+By default (`--dest-precheck none`), `transfer reflow` on a destination that
+honors `If-Absent` streams each source object with a conditional `PUT` and only
+`HEAD`s the destination after a precondition refusal (`ifabsent_then_head`).
+When most objects in a batch are already present at the destination with
+identical content, pass `--dest-precheck head` (`Config.DestPrecheck = "head"`
+in `pkg/reflow`) to check the destination key before opening the source body:
+
+- **Duplicate skip without body transfer:** when the input or listing record
+  carries a known byte size (`>= 0`, including `0`) and a comparable single-part
+  ETag, and destination `HEAD` reports an existing object with equal byte size
+  and equal normalized single-part ETag (`0` matches only `0`), Gonimbus
+  resolves the duplicate immediately (`skipped` / `collision.duplicate` under
+  `skip-if-duplicate`, `quarantine`, and `overwrite-if-source-newer`; `failed` /
+  `collision.exists.duplicate` under `fail`) with zero source body read and zero
+  destination `PUT`.
+- **Record and summary provenance:** `head_precheck` collision records carry
+  `collision.decision_path: "head_precheck"`, `collision.src_etag_compared`,
+  `collision.src_size_compared`, `collision.source_basis: "listed_metadata"`,
+  `collision.dest_etag_observed`, and `collision.dest_size_observed`. Because
+  the source object was not opened, `source_match`, `dest_etag`, and
+  `dest_sha256` remain omitted: a `head_precheck` skip states that the
+  destination already holds the listed object version, not that the live source
+  was re-read during this run. If a mandatory source `HEAD` (such as
+  `--metadata-policy preserve`) ran before the precheck and observed that the
+  source changed relative to the listed token, precheck is bypassed in favor of
+  the standard copy/source-binding path. `gonimbus.reflow.run.v1` and
+  `gonimbus.reflow.summary.v1` emit `dest_precheck: "head"`, and the summary
+  reports `prechecks`, `precheck_skips`, and `precheck_bytes_avoided`.
+- **Write protection and fallbacks preserved:** when destination `HEAD` returns
+  `NotFound`, or when equality cannot be proven from metadata (unknown size on
+  either side, empty or multipart `-N` ETag, encrypted/non-matching ETag, or
+  non-comparable providers), Gonimbus takes the standard write and collision
+  path unchanged—keeping `If-Absent` conditional `PUT`s and
+  `--require-create-only` guarantees intact against concurrent writers arriving
+  between `HEAD` and `PUT`. Non-`NotFound` `HEAD` failures (`AccessDenied`,
+  `Throttled`, `Timeout`, transient network errors) follow the probe retry
+  budget and fail the item or run, never producing a skip.
+
 ### Create-Only Publication (`--require-create-only`)
 
 Pass `--require-create-only` (`Config.RequireCreateOnly` in `pkg/reflow`) when a
@@ -892,7 +932,7 @@ This mode uses object-store `LastModified`, which is a provider write timestamp,
 
 The `collision` object also includes `src_last_modified`, `dest_last_modified_observed`, and `decision_reason` for this mode. Existing modes omit those fields.
 
-`decision_path` values are `ifabsent_then_head`, `unconditional_overwrite`, `quarantine_routed`, `head_compare_then_conditional_overwrite`, and `head_compare_fallback`. `ifabsent_succeeded` is reserved in schemas but not emitted by the default happy path.
+`decision_path` values are `ifabsent_then_head`, `head_precheck`, `unconditional_overwrite`, `quarantine_routed`, `head_compare_then_conditional_overwrite`, and `head_compare_fallback`. `ifabsent_succeeded` is reserved in schemas but not emitted by the default happy path.
 
 ### Source-Read Binding (`--require-source-match`)
 

@@ -64,6 +64,9 @@ func isDuplicateCollision(srcProvider string, destProvider string, srcETag strin
 	if !collisionETagsComparable(srcProvider, destProvider) || dstMeta == nil || srcETag == "" || dstMeta.ETag == "" || srcETag != dstMeta.ETag {
 		return false
 	}
+	if reflowpkg.IsWeakCollisionETag(srcETag) || reflowpkg.IsWeakCollisionETag(dstMeta.ETag) {
+		return false
+	}
 	if isMultipartCollisionETag(srcETag) || isMultipartCollisionETag(dstMeta.ETag) {
 		return false
 	}
