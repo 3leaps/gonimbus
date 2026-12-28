@@ -3,12 +3,18 @@ package cmd
 import (
 	"context"
 	"errors"
+	"net/http"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/fulmenhq/gofulmen/signals"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	errwrap "github.com/3leaps/gonimbus/internal/errors"
 	"github.com/3leaps/gonimbus/internal/observability"
+	"github.com/3leaps/gonimbus/internal/server"
 )
 
 func TestSignalHealthChecker(t *testing.T) {
@@ -157,4 +163,146 @@ func TestServeServerOptionsRejectsNonLoopbackHost(t *testing.T) {
 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "local job control API requires a loopback serve host")
+}
+
+func TestRunServeSignalManagerStopsOnContextCancel(t *testing.T) {
+	mgr, err := newServeSignalManager(12 * time.Second)
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	var cancelled atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		done <- runServeSignalManager(ctx, mgr, func() {
+			cancelled.Store(true)
+		})
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for runServeSignalManager to stop after context cancellation")
+	}
+	require.True(t, cancelled.Load())
+	require.True(t, mgr.Stopped())
+}
+
+func TestNewServeSignalManagerGraceBounds(t *testing.T) {
+	tests := []struct {
+		name            string
+		shutdownTimeout time.Duration
+		wantIntGrace    uint64
+		wantTermGrace   uint64
+	}{
+		{
+			name:            "non-positive keeps fulmen defaults",
+			shutdownTimeout: 0,
+			wantIntGrace:    signals.FulmenDefaultIntGraceMs,
+			wantTermGrace:   signals.FulmenDefaultTermGraceMs,
+		},
+		{
+			name:            "negative keeps fulmen defaults",
+			shutdownTimeout: -5 * time.Second,
+			wantIntGrace:    signals.FulmenDefaultIntGraceMs,
+			wantTermGrace:   signals.FulmenDefaultTermGraceMs,
+		},
+		{
+			name:            "10s raises int grace above 5s default while preserving 30s term grace",
+			shutdownTimeout: 10 * time.Second,
+			wantIntGrace:    12_000,
+			wantTermGrace:   signals.FulmenDefaultTermGraceMs,
+		},
+		{
+			name:            "45s raises both int and term grace",
+			shutdownTimeout: 45 * time.Second,
+			wantIntGrace:    47_000,
+			wantTermGrace:   47_000,
+		},
+		{
+			name:            "clamps at MaxGraceMs boundary without overflow",
+			shutdownTimeout: time.Duration(signals.MaxGraceMs)*time.Millisecond + 10*time.Minute,
+			wantIntGrace:    signals.MaxGraceMs,
+			wantTermGrace:   signals.FulmenDefaultTermGraceMs,
+		},
+	}
+	// Fix expected term grace for max case (MaxGraceMs > FulmenDefaultTermGraceMs).
+	tests[len(tests)-1].wantTermGrace = signals.MaxGraceMs
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy, err := newServeSignalPolicy(tt.shutdownTimeout)
+			require.NoError(t, err)
+			mgr, err := newServeSignalManager(tt.shutdownTimeout)
+			require.NoError(t, err)
+			require.NotNil(t, mgr)
+			grace := policy.GraceMs()
+			require.NotNil(t, grace.Int)
+			require.NotNil(t, grace.Term)
+			require.Equal(t, tt.wantIntGrace, *grace.Int)
+			require.Equal(t, tt.wantTermGrace, *grace.Term)
+		})
+	}
+}
+
+func TestRunServeLifecyclePreservesServerStartupErrorWhenSignalsExitFirst(t *testing.T) {
+	bindErr := errors.New("listen tcp 127.0.0.1:8080: bind: address already in use")
+
+	for i := 0; i < 64; i++ {
+		mgr, err := newServeSignalManager(5 * time.Second)
+		require.NoError(t, err)
+
+		gotErr := runServeLifecycle(
+			t.Context(),
+			func() error {
+				return bindErr
+			},
+			func(ctx context.Context) error {
+				return runServeSignalManager(ctx, mgr, nil)
+			},
+			mgr.Stop,
+			nil,
+		)
+		require.Error(t, gotErr)
+		env := errwrap.EnsureEnvelope(gotErr)
+		require.Equal(t, "server error", env.Message)
+		require.Equal(t, bindErr.Error(), env.Context["wrapped_error"])
+	}
+}
+
+func TestRunServeLifecycleShutsDownServerOnSignalStartFailure(t *testing.T) {
+	sigStartErr := errors.New("signal registration failed")
+	serverStopped := make(chan struct{})
+	var shutdownCalled atomic.Bool
+
+	gotErr := runServeLifecycle(
+		t.Context(),
+		func() error {
+			<-serverStopped
+			return http.ErrServerClosed
+		},
+		func(context.Context) error {
+			return sigStartErr
+		},
+		func() {},
+		func() {
+			if shutdownCalled.CompareAndSwap(false, true) {
+				close(serverStopped)
+			}
+		},
+	)
+	require.Error(t, gotErr)
+	env := errwrap.EnsureEnvelope(gotErr)
+	require.Equal(t, "signal handler error", env.Message)
+	require.Equal(t, sigStartErr.Error(), env.Context["wrapped_error"])
+	require.True(t, shutdownCalled.Load())
+}
+
+func TestServerShutdownBeforeStartIsRaceSafe(t *testing.T) {
+	observability.InitServerLogger("gonimbus-test", "error", "gonimbus_test")
+	srv := server.New("127.0.0.1", 0)
+	require.NoError(t, srv.Shutdown(t.Context()))
 }

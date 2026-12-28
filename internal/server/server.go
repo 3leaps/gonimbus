@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/fulmenhq/gofulmen/signals"
 	"github.com/go-chi/chi/v5"
 	"go.uber.org/zap"
 
@@ -25,8 +26,9 @@ type Server struct {
 }
 
 type Options struct {
-	JobsRoot       string
-	JobsInvocation *jobregistry.IndexBuildInvocation
+	JobsRoot         string
+	JobsInvocation   *jobregistry.IndexBuildInvocation
+	SignalDispatcher signals.AdminSignalDispatchFn
 }
 
 // New creates a new HTTP server instance
@@ -59,10 +61,19 @@ func NewWithOptions(host string, port int, opts Options) *Server {
 		HandleError(w, req, err)
 	})
 
+	addr := fmt.Sprintf("%s:%d", host, port)
+
 	s := &Server{
 		router: r,
 		host:   host,
 		port:   port,
+		server: &http.Server{
+			Addr:         addr,
+			Handler:      r,
+			ReadTimeout:  30 * time.Second,
+			WriteTimeout: 30 * time.Second,
+			IdleTimeout:  120 * time.Second,
+		},
 	}
 
 	// Ensure handlers use the centralized error responder
@@ -76,26 +87,19 @@ func NewWithOptions(host string, port int, opts Options) *Server {
 
 // Start starts the HTTP server
 func (s *Server) Start() error {
-	addr := fmt.Sprintf("%s:%d", s.host, s.port)
-
-	s.server = &http.Server{
-		Addr:         addr,
-		Handler:      s.router,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 30 * time.Second,
-		IdleTimeout:  120 * time.Second,
-	}
-
 	observability.ServerLogger.Info("Starting HTTP server",
 		zap.String("host", s.host),
 		zap.Int("port", s.port),
-		zap.String("addr", addr))
+		zap.String("addr", s.server.Addr))
 
 	return s.server.ListenAndServe()
 }
 
 // Shutdown gracefully shuts down the HTTP server
 func (s *Server) Shutdown(ctx context.Context) error {
+	if s.server == nil {
+		return nil
+	}
 	observability.ServerLogger.Info("Shutting down HTTP server")
 	return s.server.Shutdown(ctx)
 }
