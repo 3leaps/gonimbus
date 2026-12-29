@@ -4,6 +4,28 @@ This file contains release notes for up to the three most recent releases in rev
 
 ---
 
+## [0.6.4] - 2026-12-29
+
+**Pre-copy destination `HEAD` precheck and S3 ETag qualification (`transfer reflow --dest-precheck head`, `--s3-etag-semantics auto|md5`), per-object idle read timeout (`content probe --read-timeout`), S3 HTTP `429` (`THROTTLED`) and account/token error classification, concurrent stalled-job recovery convergence, and `gofulmen v0.4.0`**
+
+v0.6.4 adds opt-in pre-copy destination `HEAD` prechecking and explicit S3 single-part ETag qualification to `transfer reflow` (`--dest-precheck head`, `--s3-etag-semantics auto|md5`) to skip verified single-part duplicates with zero source reads and zero destination `PUT`s while keeping `If-Absent` and `--require-create-only` safety intact; hardens metadata-only duplicate checks and equal-timestamp `overwrite-if-source-newer` ties against unproven ETags and omitted `Content-Length`; adds an opt-in per-object idle read timeout to `content probe` (`--read-timeout`); classifies structured and bare S3 HTTP `429` responses as `THROTTLED` across all S3 commands; converges concurrent stalled-job recovery under parallel read-only lease probes; and upgrades `gofulmen` to `v0.4.0`.
+
+- **Destination `HEAD` precheck & S3 ETag qualification (`--dest-precheck head`, `--s3-etag-semantics auto|md5`).** Pair `--dest-precheck head` with `--s3-etag-semantics md5` on eligible plaintext/SSE-S3 (`AES256`) S3 `LIST`, JSONL, and S3-compatible pipelines to resolve existing single-part duplicates via destination `HEAD` (`decision_path: "head_precheck"`, `source_basis: "listed_metadata"`, `etag_basis: "asserted_s3_md5"` or `"proven_s3_md5"`) with zero source reads and zero destination `PUT`s. Under default `--s3-etag-semantics auto`, unqualified 32-hex candidate ETags emit one `REFLOW_DEST_PRECHECK_UNQUALIFIED_ETAG` warning per run and fall back to `If-Absent` + SHA-256 stream comparison; any live `HEAD` reporting SSE-KMS, SSE-C, or `*--x-s3`/`*--table-s3` buckets always overrides `md5` fail-closed.
+- **Upgrade & compatibility notes (`transfer reflow`).** Update closed (`additionalProperties: false`) copies of `schemas/gonimbus/v1.0.0/reflow.v1.schema.json` and `schemas/gonimbus/v1.0.0/provenance.v1.schema.json` **before upgrading** (`collision.etag_basis: "proven_s3_md5"` can appear on post-PUT native-S3 duplicates when a source `HEAD` ran even without the new flags; custom closed validators for `run`/`summary` records should add the new precheck fields before opting in). Without `--s3-etag-semantics md5`, post-PUT duplicate resolution on S3 `LIST` and JSONL inputs now streams and compares both object bodies (`2` source + `1` destination reads vs. `1` source + `0` destination in `v0.6.3`); passing `--s3-etag-semantics md5` alone restores the `1`-source / `0`-destination post-PUT cost on plaintext-MD5 S3 stores. Equal-timestamp `overwrite-if-source-newer` conflicts with omitted destination `Content-Length` now fail closed with `collision.dest_size_unavailable`.
+- **`content probe --read-timeout` & S3 HTTP `429` classification.** `--read-timeout <duration>` bounds zero-byte-progress waits across `HEAD`, initial `GET` / ranged `GET` headers through first payload byte, and mid-body stalls without interrupting progressing streams (emitting `TIMEOUT` and exiting `32`; size `--read-timeout` with headroom for provider SDK HTTP retries so throttled objects surface `THROTTLED` rather than `TIMEOUT`). Across all S3 commands, structured `TooManyRequests` / `TooManyRequestsException` / `ThrottlingException` / `RateLimitExceeded` and bare HTTP `429` responses now classify as `THROTTLED` (previously `INTERNAL`), unretried `503` `UnknownError`/empty-code responses classify as `PROVIDER_UNAVAILABLE`, `AllAccessDisabled`/`AccountProblem` map to `ACCESS_DENIED`, and `InvalidToken` maps to invalid-credentials.
+- **Concurrent stalled-job recovery, Stable `pkg/provider` additions & `gofulmen v0.4.0`.** Read-only set-authority lease probes now use shared non-blocking OS file locks with stepped drain/revalidation retries and active sibling recovery signal checks (`pkg/indexcoord`, `internal/indexsubstrate`). Added non-breaking Stable `pkg/provider` size-presence and S3 MD5 digest-qualification exports, and upgraded `github.com/fulmenhq/gofulmen` to `v0.4.0`.
+
+### Upgrade
+
+```bash
+brew install 3leaps/tap/gonimbus
+go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.6.4
+```
+
+See [docs/releases/v0.6.4.md](docs/releases/v0.6.4.md) for the complete release notes.
+
+---
+
 ## [0.6.3] - 2026-12-23
 
 **Create-only publication mode (`transfer reflow --require-create-only`), S3 HTTP `409` (`ConditionalRequestConflict`) handling and structured `409`/`412` classification, If-Absent probe cleanup isolation, and opt-out `index build` receipt phase timing and listing diagnostics**
@@ -45,24 +67,3 @@ go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.6.2
 ```
 
 See [docs/releases/v0.6.2.md](docs/releases/v0.6.2.md) for the complete release notes.
-
----
-
-## [0.6.1] - 2026-12-10
-
-**`content probe --include-hidden` for dot-prefixed glob matches, zero-byte object read fix in `content probe`, and release-script and test stability fixes**
-
-v0.6.1 adds `--include-hidden` on `content probe` for pattern inputs (with documented `{,/}` trailing-slash marker matching), fixes `content probe` reads on zero-byte objects in both `fixed_window` and `until_resolved` modes so S3 and S3-compatible stores no longer fail with HTTP 416 `InvalidRange`, and includes release-script fixes and CI test timing hardening.
-
-- **`content probe --include-hidden`.** Pattern inputs skip dot-prefixed path segments by default; pass `--include-hidden` to include them command-wide across positional arguments and `--stdin` (no-op for prefix and exact-key inputs). Pattern matching also documents and pins `{,/}` brace alternatives for trailing-slash directory-marker keys alongside sibling objects.
-- **Zero-byte object reads in `content probe`.** Objects whose metadata reports `size == 0` are now read via a single unranged, length-limited `GetObject` instead of an unsatisfiable `bytes=0-...` range request in both `fixed_window` and `until_resolved` modes, avoiding HTTP 416 `InvalidRange` errors on S3 and S3-compatible stores while still reading bounded bytes if an object's length was absent from `Head`.
-- **Release-script and test stability fixes.** Release scripts bind drafts to `--target "$anchor_commit"`, accept string or integer `predicate.databaseId` values, and prioritize `GONIMBUS_RELEASE_RUN_*`; `test/integration/metrics_test.go` and `test/indexlanethroughput/sweep_test.go` are hardened against scheduling jitter.
-
-### Upgrade
-
-```bash
-brew install 3leaps/tap/gonimbus
-go install github.com/3leaps/gonimbus/cmd/gonimbus@v0.6.1
-```
-
-See [docs/releases/v0.6.1.md](docs/releases/v0.6.1.md) for the complete release notes.

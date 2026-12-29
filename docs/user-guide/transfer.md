@@ -750,11 +750,16 @@ attempts by checking destination `HEAD` metadata before opening the source body.
 
 By default (`--dest-precheck none`), `transfer reflow` on a destination that
 honors `If-Absent` streams each source object into a conditional `PUT` and only
-`HEAD`s the destination after a precondition refusal (`ifabsent_then_head`). To
-enable metadata-first duplicate skips on S3 `LIST`, JSONL inputs, or eligible
-S3-compatible endpoints, pair `--dest-precheck head` with
-`--s3-etag-semantics md5` (`Config.DestPrecheck = "head"` and
-`Config.S3ETagSemantics = "md5"` in `pkg/reflow`):
+`HEAD`s the destination after a precondition refusal (`ifabsent_then_head`),
+settling duplicates from metadata alone only when both sides carry qualified
+S3 plaintext-MD5 ETag evidence (otherwise streaming and SHA-256-comparing both
+object bodies; passing `--s3-etag-semantics md5` even without
+`--dest-precheck head` avoids that post-PUT body comparison on eligible S3
+`LIST`/JSONL inputs). To enable metadata-first duplicate skips before opening
+the source body on S3 `LIST`, JSONL inputs, or eligible S3-compatible
+endpoints, pair `--dest-precheck head` with `--s3-etag-semantics md5`
+(`Config.DestPrecheck = "head"` and `Config.S3ETagSemantics = "md5"` in
+`pkg/reflow`):
 
 ```bash
 gonimbus transfer reflow --stdin \
@@ -793,7 +798,7 @@ gonimbus transfer reflow --stdin \
     (`etag_basis: "asserted_s3_md5"`).
   - **When NOT to assert `md5`:** do **not** pass `--s3-etag-semantics md5` when
     either source or destination uses SSE-KMS, SSE-C, S3 Express One Zone
-    directory or table buckets (`--x-s3`, `--table-s3`), or an S3-compatible
+    directory or table buckets (`*--x-s3`, `*--table-s3`), or an S3-compatible
     object store whose single-part 32-hex ETags are opaque tokens or non-MD5
     hashes. As defense in depth, any live destination or mandatory source `HEAD`
     that reports SSE-KMS, SSE-C, or a directory/table bucket—as well as GCS,
@@ -815,10 +820,12 @@ gonimbus transfer reflow --stdin \
   `collision.src_etag_compared`, `collision.src_size_compared`,
   `collision.source_basis: "listed_metadata"`, `collision.etag_basis`
   (`"proven_s3_md5"` or `"asserted_s3_md5"`), `collision.dest_etag_observed`,
-  and `collision.dest_size_observed` (downstream consumers validating closed
-  `gonimbus.reflow.v1` or `gonimbus.provenance.v1` schemas must ensure their
-  validator definitions include these additive `collision` fields before
-  enabling `--dest-precheck head` or `--s3-etag-semantics md5`). Because the
+  and `collision.dest_size_observed` (`collision.etag_basis` is also recorded
+  on post-PUT `ifabsent_then_head` / `head_compare_fallback` duplicate records
+  whenever equality was proven from qualified metadata without reading object
+  bodies, so closed `gonimbus.reflow.v1` and `gonimbus.provenance.v1` schema
+  validators should include the current `collision` schema fields regardless of
+  whether `--dest-precheck head` is enabled). Because the
   source object is not opened, `source_match`, `dest_etag`, and `dest_sha256`
   remain omitted: a `head_precheck` skip attests that the destination already
   matches the listed metadata, not that the live source was re-read during the
