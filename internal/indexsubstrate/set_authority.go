@@ -178,7 +178,17 @@ func AcquireSetAuthority(ctx context.Context, segmentSetRoot, indexSetID, holder
 // the entry was removed or replaced in the window, the caller must not treat the
 // lock as authority over the pathname — it retries instead.
 func openAndLockSetAuthority(root *os.Root, name string) (*os.File, error) {
-	f, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o600)
+	var (
+		f   *os.File
+		err error
+	)
+	for attempt := 0; ; attempt++ {
+		f, err = root.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o600)
+		if err == nil || !isTransientDeletePendingOpenErr(err) || attempt >= reclaimSharedProbeDrainRetries {
+			break
+		}
+		time.Sleep(reclaimSharedProbeDrainDelayForAttempt(attempt))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("open set authority: %w", err)
 	}
@@ -187,12 +197,24 @@ func openAndLockSetAuthority(root *os.Root, name string) (*os.File, error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("set authority must be a regular file")
 	}
-	if err := lockFileExclusive(f); err != nil {
+	var lockErr error
+	for attempt := 0; ; attempt++ {
+		lockErr = lockFileExclusive(f)
+		if lockErr == nil || !errors.Is(lockErr, errLockWouldBlock) || attempt >= reclaimSharedProbeDrainRetries {
+			break
+		}
+		time.Sleep(reclaimSharedProbeDrainDelayForAttempt(attempt))
+	}
+	if lockErr != nil {
 		_ = f.Close()
-		if errors.Is(err, errLockWouldBlock) {
+		if errors.Is(lockErr, errLockWouldBlock) {
+			if named, statErr := root.Lstat(name); errors.Is(statErr, os.ErrNotExist) ||
+				(statErr == nil && !os.SameFile(bound, named)) {
+				return nil, errSetAuthorityBindingChanged
+			}
 			return nil, fmt.Errorf("%w by concurrent set operation", ErrSetAuthorityHeld)
 		}
-		return nil, fmt.Errorf("lock set authority: %w", err)
+		return nil, fmt.Errorf("lock set authority: %w", lockErr)
 	}
 	if acquireAfterLockHook != nil {
 		acquireAfterLockHook()

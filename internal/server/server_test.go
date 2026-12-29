@@ -1,9 +1,11 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	apperrors "github.com/3leaps/gonimbus/internal/errors"
@@ -146,7 +148,60 @@ func TestServer_AdminEndpointDisabledByDefault(t *testing.T) {
 	assert.Equal(t, http.StatusNotFound, rec.Code)
 }
 
-// Note: TestServer_AdminEndpointEnabled is skipped because it requires
-// controlling appid.Get() return value which depends on global state.
-// The registerAdminEndpoint function is tested implicitly through
-// TestServer_AdminEndpointDisabledByDefault which covers the "no token" path.
+// TestServer_AdminEndpointAuthRateLimitAndDispatch exercises bearer auth,
+// allowed-signal filtering, dispatch callback, and separate rate limiters.
+func TestServer_AdminEndpointAuthRateLimitAndDispatch(t *testing.T) {
+	t.Setenv("GONIMBUS_ADMIN_TOKEN", "secret-admin-token-123")
+	t.Setenv("WORKHORSE_ADMIN_TOKEN", "secret-admin-token-123")
+
+	var dispatched []string
+	srv := NewWithOptions("127.0.0.1", 0, Options{
+		SignalDispatcher: func(_ context.Context, signalID string) error {
+			dispatched = append(dispatched, signalID)
+			return nil
+		},
+	})
+
+	// 1. Missing/wrong bearer token -> 401 (up to burst=5, then 429 on unauth limiter).
+	for i := 0; i < 5; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/admin/signal", strings.NewReader(`{"signal":"HUP"}`))
+		req.Header.Set("Authorization", "Bearer wrong-token")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		require.Equal(t, http.StatusUnauthorized, rec.Code)
+	}
+	reqUnauthBurst := httptest.NewRequest(http.MethodPost, "/admin/signal", strings.NewReader(`{"signal":"HUP"}`))
+	reqUnauthBurst.Header.Set("Authorization", "Bearer wrong-token")
+	recUnauthBurst := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recUnauthBurst, reqUnauthBurst)
+	require.Equal(t, http.StatusTooManyRequests, recUnauthBurst.Code)
+
+	// 2. Unauthenticated flood does NOT starve authenticated admin requests!
+	reqValid := httptest.NewRequest(http.MethodPost, "/admin/signal", strings.NewReader(`{"signal":"HUP"}`))
+	reqValid.Header.Set("Authorization", "Bearer secret-admin-token-123")
+	recValid := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recValid, reqValid)
+	require.Equal(t, http.StatusAccepted, recValid.Code)
+	require.Equal(t, []string{"hup"}, dispatched)
+
+	// 3. Disallowed signal (USR1) -> 400 Bad Request.
+	reqDisallowed := httptest.NewRequest(http.MethodPost, "/admin/signal", strings.NewReader(`{"signal":"USR1"}`))
+	reqDisallowed.Header.Set("Authorization", "Bearer secret-admin-token-123")
+	recDisallowed := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recDisallowed, reqDisallowed)
+	require.Equal(t, http.StatusBadRequest, recDisallowed.Code)
+
+	// 4. Exhaust remaining authenticated burst (3 more requests after the 2 above -> 429 on 6th).
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/admin/signal", strings.NewReader(`{"signal":"TERM"}`))
+		req.Header.Set("Authorization", "Bearer secret-admin-token-123")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		require.Equal(t, http.StatusAccepted, rec.Code)
+	}
+	reqAuthBurst := httptest.NewRequest(http.MethodPost, "/admin/signal", strings.NewReader(`{"signal":"TERM"}`))
+	reqAuthBurst.Header.Set("Authorization", "Bearer secret-admin-token-123")
+	recAuthBurst := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recAuthBurst, reqAuthBurst)
+	require.Equal(t, http.StatusTooManyRequests, recAuthBurst.Code)
+}

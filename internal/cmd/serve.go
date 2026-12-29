@@ -2,9 +2,12 @@ package cmd
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fulmenhq/gofulmen/signals"
@@ -117,49 +120,29 @@ The server will cleanly shut down the HTTP server and flush logs on shutdown.`,
 			return err
 		}
 
-		// Create server
-		srv := server.NewWithOptions(serverHost, serverPort, serverOpts)
-
-		// Set app identity for handlers
-		handlers.SetAppIdentity(identity)
-
 		// Get shutdown timeout from config
 		shutdownTimeout := viper.GetDuration("server.shutdown_timeout")
 		if shutdownTimeout == 0 {
 			shutdownTimeout = 10 * time.Second
 		}
 
-		// Register graceful shutdown handlers (LIFO order - last registered, first executed)
-		// Handler 1: Flush logger (executed last)
-		signals.OnShutdown(func(ctx context.Context) error {
-			observability.ServerLogger.Info("Flushing logger...")
-			if err := observability.ServerLogger.Sync(); err != nil {
-				// Sync errors are often benign (stdout/stderr already closed)
-				observability.ServerLogger.Warn("Logger sync returned error (may be benign)",
-					zap.Error(err))
-			}
-			return nil
-		})
+		sigMgr, err := newServeSignalManager(shutdownTimeout)
+		if err != nil {
+			return errwrap.WrapInternal(cmd.Context(), err, "signal manager initialization failed")
+		}
 
-		// Handler 2: Shutdown HTTP server (executed first)
-		signals.OnShutdown(func(ctx context.Context) error {
-			observability.ServerLogger.Info("Shutting down HTTP server...")
-			shutdownCtx, cancel := context.WithTimeout(ctx, shutdownTimeout)
-			defer cancel()
+		var (
+			srv          *server.Server
+			reloadMu     sync.Mutex
+			shutdownOnce sync.Once
+			shutdownErr  error
+		)
 
-			if err := srv.Shutdown(shutdownCtx); err != nil {
-				return errwrap.WrapInternal(ctx, err, "server shutdown failed")
-			}
+		reloadConfig := func(ctx context.Context) error {
+			reloadMu.Lock()
+			defer reloadMu.Unlock()
 
-			observability.ServerLogger.Info("HTTP server stopped gracefully")
-			return nil
-		})
-
-		// Register config reload handler (SIGHUP)
-		signals.OnReload(func(ctx context.Context) error {
 			observability.ServerLogger.Info("Received SIGHUP: attempting config reload")
-
-			// Attempt to reload configuration
 			if err := viper.ReadInConfig(); err != nil {
 				if _, ok := err.(viper.ConfigFileNotFoundError); ok {
 					observability.ServerLogger.Info("No config file found - using defaults and environment variables")
@@ -173,54 +156,229 @@ The server will cleanly shut down the HTTP server and flush logs on shutdown.`,
 
 			observability.ServerLogger.Info("Configuration reloaded successfully",
 				zap.String("file", viper.ConfigFileUsed()))
-
-			// TODO: Add hooks for components that need to react to config changes
-			// - Update log levels if changed
-			// - Update metrics configuration if changed
-			// - Notify other components of config changes
-
 			return nil
-		})
-
-		// Enable double-tap force quit (Ctrl+C within 2 seconds)
-		if err := signals.EnableDoubleTap(signals.DoubleTapConfig{
-			Window:  2 * time.Second,
-			Message: "Press Ctrl+C again within 2 seconds to force quit",
-		}); err != nil {
-			observability.ServerLogger.Warn("Failed to enable double-tap force quit",
-				zap.Error(err))
 		}
 
-		// Start server in background goroutine
-		errChan := make(chan error, 1)
-		go func() {
-			observability.ServerLogger.Info("Starting HTTP server...",
-				zap.String("host", serverHost),
-				zap.Int("port", serverPort))
-			if err := srv.Start(); err != nil && err != http.ErrServerClosed {
-				errChan <- err
+		flushLogs := func() {
+			observability.ServerLogger.Info("Flushing logger...")
+			if err := observability.ServerLogger.Sync(); err != nil {
+				// Sync errors are often benign (stdout/stderr already closed)
+				observability.ServerLogger.Warn("Logger sync returned error (may be benign)",
+					zap.Error(err))
 			}
-		}()
+		}
 
-		// Start signal listener in background
-		go func() {
-			if err := listenForServeSignals(cmd.Context(), errChan, signals.Listen); err != nil {
-				observability.ServerLogger.Error("Signal handler error", zap.Error(err))
+		shutdownServer := func() {
+			if srv == nil {
+				return
 			}
-		}()
+			observability.ServerLogger.Info("Shutting down HTTP server...")
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+			defer cancel()
 
-		// Wait for error or shutdown completion
-		if err := <-errChan; err != nil {
-			return errwrap.WrapInternal(cmd.Context(), err, "server error")
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				shutdownErr = errwrap.WrapInternal(shutdownCtx, err, "server shutdown failed")
+				return
+			}
+			observability.ServerLogger.Info("HTTP server stopped gracefully")
+		}
+
+		gracefulShutdown := func() {
+			shutdownOnce.Do(func() {
+				shutdownServer()
+				flushLogs()
+			})
+		}
+
+		// Register graceful shutdown hook (idempotent with admin/context shutdown).
+		sigMgr.OnShutdown(gracefulShutdown)
+
+		// Register config reload handler (SIGHUP) on platforms that subscribe to "hup".
+		_, _ = sigMgr.Handle("hup", func(_ string) {
+			_ = reloadConfig(cmd.Context())
+		})
+
+		serverOpts.SignalDispatcher = func(ctx context.Context, signalID string) error {
+			switch signalID {
+			case "hup":
+				return reloadConfig(ctx)
+			case "term", "int":
+				go func() {
+					gracefulShutdown()
+					sigMgr.Stop()
+				}()
+				return nil
+			default:
+				return fmt.Errorf("unsupported signal %q", signalID)
+			}
+		}
+
+		// Create server
+		srv = server.NewWithOptions(serverHost, serverPort, serverOpts)
+
+		// Set app identity for handlers
+		handlers.SetAppIdentity(identity)
+
+		if err := runServeLifecycle(
+			cmd.Context(),
+			func() error {
+				observability.ServerLogger.Info("Starting HTTP server...",
+					zap.String("host", serverHost),
+					zap.Int("port", serverPort))
+				return srv.Start()
+			},
+			func(ctx context.Context) error {
+				return runServeSignalManager(ctx, sigMgr, gracefulShutdown)
+			},
+			sigMgr.Stop,
+			gracefulShutdown,
+		); err != nil {
+			return err
+		}
+		if shutdownErr != nil {
+			return shutdownErr
 		}
 
 		return nil
 	},
 }
 
+func newServeSignalPolicy(shutdownTimeout time.Duration) (*signals.ManagerPolicy, error) {
+	base, err := signals.FulmenDefaultPolicy()
+	if err != nil {
+		return nil, err
+	}
+	intGrace := signals.FulmenDefaultIntGraceMs
+	termGrace := signals.FulmenDefaultTermGraceMs
+	if ms := shutdownTimeout.Milliseconds(); ms > 0 {
+		var minGrace uint64
+		if uint64(ms) >= signals.MaxGraceMs-2_000 { // #nosec G115 -- ms > 0 checked above
+			minGrace = signals.MaxGraceMs
+		} else {
+			minGrace = uint64(ms) + 2_000 // #nosec G115 -- ms > 0 and bounded below MaxGraceMs above
+		}
+		if minGrace > intGrace {
+			intGrace = minGrace
+		}
+		if minGrace > termGrace {
+			termGrace = minGrace
+		}
+	}
+	var dtPtr *signals.DoubleTap
+	if dt, ok := base.DoubleTap(); ok {
+		dtCopy := dt
+		dtPtr = &dtCopy
+	}
+	return signals.NewManagerPolicy(
+		base.Subscriptions(),
+		dtPtr,
+		signals.GraceMs{
+			Int:  &intGrace,
+			Term: &termGrace,
+		},
+	)
+}
+
+func newServeSignalManager(shutdownTimeout time.Duration) (*signals.Manager, error) {
+	policy, err := newServeSignalPolicy(shutdownTimeout)
+	if err != nil {
+		return nil, err
+	}
+	mgr := signals.NewManager(policy)
+	mgr.SetExitAdapter(signals.ProcessExitAdapter)
+	return mgr, nil
+}
+
+func runServeSignalManager(ctx context.Context, mgr *signals.Manager, onContextCancel func()) error {
+	if _, err := mgr.Start(); err != nil {
+		if errors.Is(err, signals.ErrStopped) {
+			return nil
+		}
+		return err
+	}
+	stopDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			if onContextCancel != nil {
+				onContextCancel()
+			}
+			mgr.Stop()
+		case <-stopDone:
+		}
+	}()
+	mgr.Wait()
+	close(stopDone)
+	return nil
+}
+
+func runServeLifecycle(
+	ctx context.Context,
+	startServer func() error,
+	runSignals func(context.Context) error,
+	stopSignals func(),
+	gracefulShutdown func(),
+) error {
+	serverErrCh := make(chan error, 1)
+	sigErrCh := make(chan error, 1)
+
+	go func() {
+		err := startServer()
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErrCh <- err
+			if stopSignals != nil {
+				stopSignals()
+			}
+			return
+		}
+		serverErrCh <- nil
+	}()
+
+	go func() {
+		err := runSignals(ctx)
+		if errors.Is(err, signals.ErrStopped) {
+			err = nil
+		}
+		if err != nil && observability.ServerLogger != nil {
+			observability.ServerLogger.Error("Signal handler error", zap.Error(err))
+		}
+		sigErrCh <- err
+	}()
+
+	var srvErr, sigErr error
+	select {
+	case srvErr = <-serverErrCh:
+		if srvErr != nil {
+			if stopSignals != nil {
+				stopSignals()
+			}
+			if err := <-sigErrCh; err != nil {
+				srvErr = errors.Join(srvErr, err)
+			}
+			return errwrap.WrapInternal(ctx, srvErr, "server error")
+		}
+		sigErr = <-sigErrCh
+	case sigErr = <-sigErrCh:
+		if gracefulShutdown != nil {
+			gracefulShutdown()
+		}
+		srvErr = <-serverErrCh
+		if srvErr != nil {
+			return errwrap.WrapInternal(ctx, srvErr, "server error")
+		}
+	}
+	if sigErr != nil {
+		return errwrap.WrapInternal(ctx, sigErr, "signal handler error")
+	}
+	return nil
+}
+
 func listenForServeSignals(ctx context.Context, errChan chan<- error, listen func(context.Context) error) error {
 	err := listen(ctx)
-	errChan <- err
+	select {
+	case errChan <- err:
+	default:
+	}
 	return err
 }
 

@@ -6,7 +6,38 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+const (
+	// reclaimSharedProbeDrainRetries bounds stepped retries that absorb
+	// transient lock overlap against concurrent read-only ProbeSetAuthorityLease
+	// shared probes or a winning concurrent reclaimer unlinking under heavy CPU
+	// scheduling contention (~31.75ms nominal backoff per binding attempt; 250µs on first retry).
+	reclaimSharedProbeDrainRetries = 8
+	reclaimSharedProbeDrainDelay   = 500 * time.Microsecond
+)
+
+func reclaimSharedProbeDrainDelayForAttempt(attempt int) time.Duration {
+	switch attempt {
+	case 0:
+		return 250 * time.Microsecond
+	case 1:
+		return reclaimSharedProbeDrainDelay
+	case 2:
+		return time.Millisecond
+	case 3:
+		return 2 * time.Millisecond
+	case 4:
+		return 4 * time.Millisecond
+	case 5:
+		return 6 * time.Millisecond
+	case 6:
+		return 8 * time.Millisecond
+	default:
+		return 10 * time.Millisecond
+	}
+}
 
 // reclaimAfterLockHook is a test-only seam invoked immediately after the reclaim
 // path acquires the OS file lock and before it re-reads the doc for validation.
@@ -141,35 +172,103 @@ func ReclaimUnheldSetAuthorityLease(authorityRoot, indexSetID string) (ReclaimRe
 	}
 	result.Path = filepath.Join(resolved, name)
 
-	root, f, _, err := openBoundSetAuthority(resolved, name)
-	if errors.Is(err, os.ErrNotExist) {
-		result.Verdict = LeaseMissing
-		return result, nil
-	}
-	if err != nil {
-		result.Verdict = LeaseInvalid
-		return result, fmt.Errorf("reclaim set authority lease: %w", err)
+	var (
+		root       *os.Root
+		f          *os.File
+		boundNamed os.FileInfo
+	)
+	for bindAttempt := 1; ; bindAttempt++ {
+		var openErr error
+		root, f, boundNamed, openErr = openBoundSetAuthority(resolved, name)
+		if errors.Is(openErr, os.ErrNotExist) {
+			result.Verdict = LeaseMissing
+			result.Holder = ""
+			return result, nil
+		}
+		if openErr != nil {
+			result.Verdict = LeaseInvalid
+			return result, fmt.Errorf("reclaim set authority lease: %w", openErr)
+		}
+
+		// Holder attribution, best-effort. Where locks are advisory the doc stays
+		// readable while another process holds the lock, so a refused reclaim can
+		// name the holder. Where they are mandatory the held range is unreadable and
+		// attribution is simply absent until the holder exits. Either way this never
+		// touches the verdict — the lock decides that alone.
+		if doc, docErr := readSetAuthorityDoc(f); docErr == nil {
+			result.Holder = doc.Holder
+		}
+
+		var lockErr error
+		for attempt := 0; ; attempt++ {
+			lockErr = lockFileExclusive(f)
+			if lockErr == nil || !errors.Is(lockErr, errLockWouldBlock) || attempt >= reclaimSharedProbeDrainRetries {
+				break
+			}
+			time.Sleep(reclaimSharedProbeDrainDelayForAttempt(attempt))
+		}
+		if lockErr != nil {
+			if errors.Is(lockErr, errLockWouldBlock) {
+				after, statErr := root.Lstat(name)
+				if errors.Is(statErr, os.ErrNotExist) {
+					_ = f.Close()
+					_ = root.Close()
+					result.Verdict = LeaseMissing
+					result.Holder = ""
+					return result, nil
+				}
+				if statErr == nil && after.Mode()&os.ModeSymlink == 0 && after.Mode().IsRegular() && !os.SameFile(boundNamed, after) {
+					_ = f.Close()
+					_ = root.Close()
+					if bindAttempt < setAuthorityAcquireAttempts {
+						result.Holder = ""
+						continue
+					}
+				}
+				if result.Holder == "" {
+					if doc, docErr := readSetAuthorityDoc(f); docErr == nil {
+						result.Holder = doc.Holder
+					}
+				}
+				_ = f.Close()
+				_ = root.Close()
+				result.Verdict = LeaseHeld
+				return result, fmt.Errorf("%w: holder %q", ErrSetAuthorityHeld, result.Holder)
+			}
+			_ = f.Close()
+			_ = root.Close()
+			return ReclaimResult{}, fmt.Errorf("lock set authority for reclaim: %w", lockErr)
+		}
+
+		// Re-verify pathname<->inode binding after acquiring the lock: during the
+		// shared-probe drain window a concurrent reclaimer or departing owner may
+		// have unlinked the inode we opened (or a successor may have replaced it).
+		// Releasing our descriptor allows any Windows delete-pending entry to
+		// finalize so a fresh open observes LeaseMissing (or LeaseHeld against a
+		// new successor).
+		after, statErr := root.Lstat(name)
+		if errors.Is(statErr, os.ErrNotExist) {
+			_ = unlockFile(f)
+			_ = f.Close()
+			_ = root.Close()
+			result.Verdict = LeaseMissing
+			result.Holder = ""
+			return result, nil
+		}
+		if statErr != nil || after.Mode()&os.ModeSymlink != 0 || !after.Mode().IsRegular() || !os.SameFile(boundNamed, after) {
+			_ = unlockFile(f)
+			_ = f.Close()
+			_ = root.Close()
+			if bindAttempt < setAuthorityAcquireAttempts {
+				result.Holder = ""
+				continue
+			}
+			result.Verdict = LeaseInvalid
+			return result, fmt.Errorf("reclaim set authority lease: pathname binding changed under each of %d attempts", setAuthorityAcquireAttempts)
+		}
+		break
 	}
 	defer func() { _ = root.Close() }()
-
-	// Holder attribution, best-effort. Where locks are advisory the doc stays
-	// readable while another process holds the lock, so a refused reclaim can
-	// name the holder. Where they are mandatory the held range is unreadable and
-	// attribution is simply absent until the holder exits. Either way this never
-	// touches the verdict — the lock decides that alone.
-	if doc, docErr := readSetAuthorityDoc(f); docErr == nil {
-		result.Holder = doc.Holder
-	}
-
-	lockErr := lockFileExclusive(f)
-	if lockErr != nil {
-		_ = f.Close()
-		if errors.Is(lockErr, errLockWouldBlock) {
-			result.Verdict = LeaseHeld
-			return result, fmt.Errorf("%w: holder %q", ErrSetAuthorityHeld, result.Holder)
-		}
-		return result, fmt.Errorf("lock set authority for reclaim: %w", lockErr)
-	}
 
 	// Lock acquired => no live holder. Re-read and validate the doc UNDER the held
 	// lock: the artifact may have changed since enumeration, and the lock proves
@@ -195,7 +294,7 @@ func ReclaimUnheldSetAuthorityLease(authorityRoot, indexSetID string) (ReclaimRe
 	// Exact, valid, unheld: unlink under the held lock (consumes f).
 	removed, err := unlinkUnderHeldLock(root, name, f)
 	if !removed {
-		return result, fmt.Errorf("reclaim set authority lease: %w", err)
+		return ReclaimResult{}, fmt.Errorf("reclaim set authority lease: %w", err)
 	}
 	// Removed: the reclaim succeeded even if a best-effort cleanup step warned.
 	result.Verdict = LeaseUnheld

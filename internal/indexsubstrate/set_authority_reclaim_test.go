@@ -260,3 +260,130 @@ func TestReclaim_AdversarialRaceNeverDeletesHeldSuccessor(t *testing.T) {
 	require.Positive(t, atomic.LoadInt64(&acquisitions),
 		"the successor must have actually acquired at least once for the race to be meaningful")
 }
+
+func TestReclaim_ConcurrentContentionIsIdempotent(t *testing.T) {
+	segmentRoot := t.TempDir()
+	authorityRoot := authorityRootFor(t, segmentRoot)
+	id := fixtureIndexSetID('e')
+
+	const (
+		rounds  = 15
+		workers = 24
+	)
+	for round := 0; round < rounds; round++ {
+		path := seedUnheldResidue(t, segmentRoot, authorityRoot, id)
+
+		start := make(chan struct{})
+		var (
+			wg             sync.WaitGroup
+			reclaimedCount atomic.Int64
+			missingCount   atomic.Int64
+			errCount       atomic.Int64
+		)
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				<-start
+				res, err := ReclaimUnheldSetAuthorityLease(authorityRoot, id)
+				if err != nil {
+					errCount.Add(1)
+					return
+				}
+				switch {
+				case res.Reclaimed && res.Verdict == LeaseUnheld:
+					reclaimedCount.Add(1)
+				case !res.Reclaimed && res.Verdict == LeaseMissing:
+					missingCount.Add(1)
+				default:
+					errCount.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		require.Zero(t, errCount.Load(), "concurrent reclaim on unheld residue must never fail on an unlinked inode")
+		require.Equal(t, int64(1), reclaimedCount.Load(), "exactly one concurrent reclaimer must reap the residue")
+		require.Equal(t, int64(workers-1), missingCount.Load(), "remaining concurrent reclaimers must observe idempotent LeaseMissing")
+		require.NoFileExists(t, path)
+	}
+}
+
+func TestOpenBoundSetAuthority_UnlinkAndSwapDuringOpen(t *testing.T) {
+	t.Run("unlink during open with outstanding open descriptor yields LeaseMissing", func(t *testing.T) {
+		segmentRoot := t.TempDir()
+		authorityRoot := authorityRootFor(t, segmentRoot)
+		id := fixtureIndexSetID('a')
+		_ = seedUnheldResidue(t, segmentRoot, authorityRoot, id)
+		lockName := id + ".lock"
+
+		// Open through os.Root so Windows sets FILE_SHARE_DELETE (matching how
+		// probes and reclaimers open lease descriptors) and allows rooted unlink
+		// while the lingering handle is still open.
+		lingeringRoot, err := os.OpenRoot(authorityRoot)
+		require.NoError(t, err)
+		defer func() { _ = lingeringRoot.Close() }()
+		lingering, err := lingeringRoot.OpenFile(lockName, os.O_RDONLY, 0)
+		require.NoError(t, err)
+		defer func() { _ = lingering.Close() }()
+
+		var (
+			once      sync.Once
+			removeErr error
+		)
+		openAfterLstatHook = func() {
+			once.Do(func() {
+				removeErr = lingeringRoot.Remove(lockName)
+				// Close lingering handle promptly after removal so Windows
+				// delete-pending entries finalize within the bounded retry window.
+				_ = lingering.Close()
+			})
+		}
+		t.Cleanup(func() { openAfterLstatHook = nil })
+
+		res, err := ReclaimUnheldSetAuthorityLease(authorityRoot, id)
+		require.NoError(t, removeErr, "rooted unlink with FILE_SHARE_DELETE handle must succeed")
+		require.NoError(t, err)
+		require.False(t, res.Reclaimed)
+		require.Equal(t, LeaseMissing, res.Verdict)
+	})
+
+	t.Run("single pathname replacement during open retries cleanly instead of false LeaseInvalid", func(t *testing.T) {
+		segmentRoot := t.TempDir()
+		authorityRoot := authorityRootFor(t, segmentRoot)
+		id := fixtureIndexSetID('b')
+		path := seedUnheldResidue(t, segmentRoot, authorityRoot, id)
+
+		rawDoc, err := os.ReadFile(path) // #nosec G304 -- test temp path
+		require.NoError(t, err)
+		replacement := path + ".replacement"
+		require.NoError(t, os.WriteFile(replacement, rawDoc, 0o600))
+
+		var (
+			swapped   atomic.Bool
+			renameErr error
+		)
+		openAfterLstatHook = func() {
+			if swapped.CompareAndSwap(false, true) {
+				renameErr = os.Rename(replacement, path)
+			}
+		}
+		t.Cleanup(func() { openAfterLstatHook = nil })
+
+		lease, err := ProbeSetAuthorityLease(authorityRoot, id)
+		require.NoError(t, renameErr, "pathname swap inside openAfterLstatHook must succeed")
+		require.NoError(t, err)
+		require.Equal(t, LeaseUnheld, lease.Verdict)
+
+		// Reset the one-shot swap to exercise ReclaimUnheldSetAuthorityLease as well.
+		require.NoError(t, os.WriteFile(replacement, rawDoc, 0o600))
+		renameErr = nil
+		swapped.Store(false)
+		res, err := ReclaimUnheldSetAuthorityLease(authorityRoot, id)
+		require.NoError(t, renameErr, "pathname swap inside openAfterLstatHook must succeed")
+		require.NoError(t, err)
+		require.True(t, res.Reclaimed)
+		require.Equal(t, LeaseUnheld, res.Verdict)
+	})
+}

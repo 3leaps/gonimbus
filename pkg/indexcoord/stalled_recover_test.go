@@ -570,3 +570,89 @@ func setupSuspectJob(t *testing.T) (*jobregistry.Store, *jobregistry.JobRecord, 
 }
 
 func ptrTime(t time.Time) *time.Time { return &t }
+
+func TestRecoverTerminalContradiction_FailedPriorRecoveryVsActiveSibling(t *testing.T) {
+	store := jobregistry.NewStore(t.TempDir())
+	now := time.Now().UTC()
+	start := uint64(1)
+	indexSetID := "idx_" + strings.Repeat("f", 64)
+	jobID := "ffffffff-ffff-ffff-ffff-ffffffffffff"
+	claimedAt := now.Add(-time.Minute)
+	rec := &jobregistry.JobRecord{
+		JobID: jobID, Type: jobregistry.JobTypeIndexBuild, State: jobregistry.JobStateStopping,
+		PID: 1 << 28, ProcessStartTimeUnixMS: &start, ProcessTokenVersion: 1,
+		ProcessStartTicks: 42, ProcessBootID: "boot-test",
+		IndexSetID: indexSetID, CreatedAt: now, StartedAt: &now,
+		LastHeartbeat:     ptrTime(now.Add(-10 * time.Minute)),
+		RecoveryIntent:    jobregistry.RecoveryIntentStalled,
+		RecoveryOwner:     "owner-1",
+		RecoveryStartedAt: &claimedAt, RecoveryGeneration: 1,
+		RecoveryPhase:             jobregistry.RecoveryPhaseFenced,
+		RecoveryBoundPID:          1 << 28,
+		RecoveryBoundTokenVersion: 1,
+		RecoveryBoundStartMS:      start,
+		RecoveryBoundBootID:       "boot-test",
+		RecoveryBoundStartTicks:   42,
+		RecoveryBoundFenceOwner:   "owner-1",
+		RecoveryBoundGeneration:   1,
+		RecoveryBoundIndexSetID:   indexSetID,
+		RecoveryBoundJobID:        jobID,
+	}
+	if err := store.Write(rec); err != nil {
+		t.Fatal(err)
+	}
+	authority := writeHeldLease(t, indexSetID, "index-build-live-holder")
+	lockPath := authority + "/" + indexSetID + ".lock"
+	if got, gerr := store.GetReadOnlyStrict(jobID); gerr == nil {
+		applyAuthorityIdentity(t, got, authority)
+		if err := store.Write(got); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.ClaimStalledRecoverySignal(jobID, "owner-1", "attempt-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	heldPlan := StalledRecoveryPlan{
+		JobID:         jobID,
+		IndexSetID:    indexSetID,
+		Class:         PlanTerminalContradiction,
+		LeaseVerdict:  LeaseHeld,
+		MayReapUnheld: false,
+	}
+
+	// 1. Active live sibling holding signal claim -> OutcomeRefused (contention).
+	activeRes, err := recoverTerminalContradiction(store, RecoverStalledResult{JobID: jobID, Plan: heldPlan}, heldPlan, RecoverStalledOptions{
+		AuthorityRoot: authority,
+		Confirm:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if activeRes.Outcome != OutcomeRefused {
+		t.Fatalf("active sibling signal claim must classify as OutcomeRefused, got %#v", activeRes)
+	}
+	if _, statErr := os.Stat(lockPath); statErr != nil {
+		t.Fatalf("held lease file must remain intact: %v", statErr)
+	}
+
+	// 2. FailStalledRecovery retains RecoveryIntentStalled + stopping while clearing
+	// RecoverySignalOwner; a real live holder on the lease must still report
+	// OutcomeLeaseStillHeld (never misclassified as active sibling contention).
+	if _, err := store.FailStalledRecovery(jobID, "owner-1", "attempt-1", "simulated transport failure"); err != nil {
+		t.Fatal(err)
+	}
+	failedRes, err := recoverTerminalContradiction(store, RecoverStalledResult{JobID: jobID, Plan: heldPlan}, heldPlan, RecoverStalledOptions{
+		AuthorityRoot: authority,
+		Confirm:       true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failedRes.Outcome != OutcomeLeaseStillHeld {
+		t.Fatalf("failed prior recovery + empty signal claim + real holder must report OutcomeLeaseStillHeld, got %#v", failedRes)
+	}
+	if _, statErr := os.Stat(lockPath); statErr != nil {
+		t.Fatalf("held lease file must remain intact without unlink: %v", statErr)
+	}
+}

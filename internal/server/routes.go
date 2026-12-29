@@ -2,14 +2,18 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"net/http"
 	"os"
 	"strings"
 
 	"github.com/fulmenhq/gofulmen/signals"
+	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 
 	"github.com/3leaps/gonimbus/internal/appid"
-	"go.uber.org/zap"
-
 	"github.com/3leaps/gonimbus/internal/observability"
 	"github.com/3leaps/gonimbus/internal/server/handlers"
 )
@@ -29,7 +33,7 @@ func (s *Server) registerRoutes(opts Options) {
 	s.router.Get("/metrics", MetricsHandler)
 
 	// Admin signal endpoint (optional, requires GONIMBUS_ADMIN_TOKEN)
-	s.registerAdminEndpoint()
+	s.registerAdminEndpoint(opts)
 
 	if strings.TrimSpace(opts.JobsRoot) != "" {
 		jobs := handlers.NewJobsHandler(opts.JobsRoot, opts.JobsInvocation)
@@ -41,7 +45,7 @@ func (s *Server) registerRoutes(opts Options) {
 }
 
 // registerAdminEndpoint optionally registers the admin signal endpoint
-func (s *Server) registerAdminEndpoint() {
+func (s *Server) registerAdminEndpoint(opts Options) {
 	// Get admin token from environment (identity-aware)
 	ctx := context.Background()
 	identity, _ := appid.Get(ctx)
@@ -60,13 +64,34 @@ func (s *Server) registerAdminEndpoint() {
 		return
 	}
 
-	// Create HTTP signal handler with bearer token auth and rate limiting
-	handler := signals.NewHTTPHandler(signals.HTTPConfig{
-		TokenAuth: adminToken,
-		RateLimit: 10,  // 10 requests per minute
-		RateBurst: 5,   // burst size
-		Manager:   nil, // use default global manager
-	})
+	endpoint := signals.NewAdminSignalEndpoint(
+		opts.SignalDispatcher,
+		signals.AdminSignalEndpointConfig{
+			AllowedSignals: []string{"HUP", "TERM", "INT"},
+			Logger: func(ev signals.SignalEndpointLogEvent) {
+				if logger == nil {
+					return
+				}
+				if ev.Status == "accepted" {
+					logger.Info("Admin signal accepted",
+						zap.String("signal", ev.Signal),
+						zap.String("correlation_id", ev.CorrelationID),
+						zap.String("source_ip", ev.SourceIP))
+					return
+				}
+				logger.Warn("Admin signal rejected",
+					zap.String("signal", ev.Signal),
+					zap.String("error", ev.Error),
+					zap.String("correlation_id", ev.CorrelationID),
+					zap.String("source_ip", ev.SourceIP))
+			},
+		},
+	)
+
+	// Wrap AdminSignalEndpoint with constant-time bearer auth and separate
+	// authenticated/unauthenticated rate limiters (10 req/min, burst 5) so
+	// unauthenticated probes cannot starve authenticated administrative requests.
+	handler := protectAdminSignalHandler(adminToken, 10, 5, endpoint)
 
 	// Register admin endpoint
 	s.router.Post("/admin/signal", handler.ServeHTTP)
@@ -78,4 +103,40 @@ func (s *Server) registerAdminEndpoint() {
 			zap.String("rate_limit", "10/min, burst 5"))
 		logger.Warn("Admin endpoint enabled - ensure this server is not exposed to public internet")
 	}
+}
+
+func protectAdminSignalHandler(adminToken string, perMinute int, burst int, next http.Handler) http.Handler {
+	expectedHash := sha256.Sum256([]byte("Bearer " + adminToken))
+	perSec := rate.Limit(float64(perMinute) / 60.0)
+	authLimiter := rate.NewLimiter(perSec, burst)
+	unauthLimiter := rate.NewLimiter(perSec, burst)
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHash := sha256.Sum256([]byte(r.Header.Get("Authorization")))
+		authorized := subtle.ConstantTimeCompare(gotHash[:], expectedHash[:]) == 1
+		if !authorized {
+			if !unauthLimiter.Allow() {
+				writeAdminSignalError(w, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
+				return
+			}
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			writeAdminSignalError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+			return
+		}
+		if !authLimiter.Allow() {
+			writeAdminSignalError(w, http.StatusTooManyRequests, "rate_limited", "rate limit exceeded")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeAdminSignalError(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(signals.SignalEndpointErrorResponse{
+		Status:  "error",
+		Error:   code,
+		Message: msg,
+	})
 }

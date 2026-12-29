@@ -182,8 +182,23 @@ func recoverTerminalContradiction(store *jobregistry.Store, res RecoverStalledRe
 	}
 	// No signal. Only reclaim when already unheld/missing via W2.
 	if !plan.MayReapUnheld {
-		// Held or invalid while process is dead: preserve / report.
+		// Held or invalid while process is dead: re-check live job record first so
+		// a sibling recoverer's active fence/W2 reclaim or completed finalization is
+		// classified as contention/already-stopped rather than a live-holder lease.
 		if plan.LeaseVerdict == LeaseHeld {
+			if rec, getErr := store.GetReadOnlyStrict(res.JobID); getErr == nil {
+				if rec.State == jobregistry.JobStateStopped {
+					res.Outcome = OutcomeAlreadyStopped
+					res.Detail = "job already stopped"
+					res.JobState = string(rec.State)
+					return res, nil
+				}
+				if hasActiveSiblingRecoveryOwner(rec) {
+					res.Outcome = OutcomeRefused
+					res.Detail = "concurrent stalled recovery is active on this job"
+					return res, nil
+				}
+			}
 			res.Outcome = OutcomeLeaseStillHeld
 			res.Detail = "process is dead but lease probe is still held; refuse unlink (possible other holder)"
 			return res, nil
@@ -1159,4 +1174,17 @@ func destructiveRecoveryPreflight(store *jobregistry.Store, jobID string, plan S
 		return true, "destructive recovery preflight: plan birth token drifted before fence"
 	}
 	return false, ""
+}
+
+func hasActiveSiblingRecoveryOwner(rec *jobregistry.JobRecord) bool {
+	if rec == nil || rec.State != jobregistry.JobStateStopping || rec.RecoveryIntent != jobregistry.RecoveryIntentStalled {
+		return false
+	}
+	if strings.TrimSpace(rec.RecoveryOwner) == "" || strings.TrimSpace(rec.RecoverySignalOwner) == "" {
+		return false
+	}
+	if rec.RecoverySignalClaimerPID > 0 && !jobregistry.IsProcessAlive(rec.RecoverySignalClaimerPID) {
+		return false
+	}
+	return true
 }
