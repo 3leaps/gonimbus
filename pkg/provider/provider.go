@@ -21,10 +21,11 @@ const (
 	ETagDigestS3MD5 = "s3-md5"
 )
 
-// IsS3PlaintextMD5ETag reports whether etag is a syntactically strong (non-weak,
-// non-multipart) 32-hex-character S3 single-part MD5 token, optionally wrapped
-// in a single pair of ASCII double quotes.
-func IsS3PlaintextMD5ETag(etag string) bool {
+// IsS3SinglePartHex32ETag reports whether etag has the syntactic form of an
+// unquoted or single-quoted 32-hex-character single-part S3 ETag (excluding
+// RFC 9110 weak W/ validators and -N multipart suffixes). Syntax alone does not
+// prove plaintext MD5 semantics; see ObjectSummary.ETagContentDigest.
+func IsS3SinglePartHex32ETag(etag string) bool {
 	trimmed := strings.TrimSpace(etag)
 	if trimmed == "" {
 		return false
@@ -50,21 +51,6 @@ func IsS3PlaintextMD5ETag(etag string) bool {
 		}
 	}
 	return true
-}
-
-// InferDeclaredETagContentDigest returns the declared content-digest scheme for
-// an input record (such as JSONL reflow-input) when the source provider is S3
-// and the declared ETag is a strong 32-hex single-part MD5 token. Opaque,
-// non-S3, weak, multipart, or non-MD5 tokens return empty.
-func InferDeclaredETagContentDigest(providerID, etag string) string {
-	p := strings.TrimSpace(providerID)
-	if p == "" {
-		p = string(ProviderS3)
-	}
-	if p != string(ProviderS3) || !IsS3PlaintextMD5ETag(etag) {
-		return ""
-	}
-	return ETagDigestS3MD5
 }
 
 // Provider abstracts cloud storage listing operations.
@@ -185,6 +171,12 @@ type ObjectMeta struct {
 	// observed via HEAD/GET (for example AES256, aws:kms, aws:kms:dsse), when
 	// supplied.
 	ServerSideEncryption string
+
+	// ETagDigestDisqualified reports that authoritative HEAD/GET metadata
+	// positively rules out plaintext-MD5 ETag semantics (for example S3 SSE-KMS,
+	// SSE-C, S3 directory buckets, GCS opaque resource ETags, or local file
+	// version tokens), overriding any operator MD5 assertion.
+	ETagDigestDisqualified bool
 }
 
 // ProviderType identifies a cloud storage provider.

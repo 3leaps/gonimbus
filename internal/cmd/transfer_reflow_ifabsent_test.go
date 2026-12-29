@@ -194,7 +194,7 @@ func TestCLIIfAbsentProbeCauseCodeAllErrorClasses(t *testing.T) {
 			require.Equal(t, tt.wantReason, details["probe_error_reason"])
 			require.Equal(t, cap.ProbeError, details["probe_error"])
 
-			summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, reflowpkg.DestPrecheckNone, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
+			summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, reflowpkg.DestPrecheckNone, reflowpkg.S3ETagSemanticsAuto, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
 			wire := marshalSummaryMap(t, summary)
 			require.Equal(t, tt.wantCode, wire["probe_error_code"])
 			require.Equal(t, tt.wantReason, wire["probe_error_reason"])
@@ -221,7 +221,7 @@ func TestCLIIfAbsentProbeDryRunAndReadOnlyEmitMutationDisabledReasonWithoutCode(
 		require.False(t, hasCode)
 		require.Equal(t, reflowpkg.ProbeErrorReasonMutationDisabled, details["probe_error_reason"])
 
-		summary := newReflowRunStats().summary("s3://dest-bucket/landing/", true, collCfg, reflowpkg.DestPrecheckNone, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
+		summary := newReflowRunStats().summary("s3://dest-bucket/landing/", true, collCfg, reflowpkg.DestPrecheckNone, reflowpkg.S3ETagSemanticsAuto, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
 		wire := marshalSummaryMap(t, summary)
 		_, hasCode = wire["probe_error_code"]
 		require.False(t, hasCode)
@@ -247,7 +247,7 @@ func TestCLIIfAbsentProbeDryRunAndReadOnlyEmitMutationDisabledReasonWithoutCode(
 		require.False(t, hasCode)
 		require.Equal(t, reflowpkg.ProbeErrorReasonMutationDisabled, details["probe_error_reason"])
 
-		summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, reflowpkg.DestPrecheckNone, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
+		summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, reflowpkg.DestPrecheckNone, reflowpkg.S3ETagSemanticsAuto, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
 		wire := marshalSummaryMap(t, summary)
 		_, hasCode = wire["probe_error_code"]
 		require.False(t, hasCode)
@@ -273,7 +273,7 @@ func TestCLIIfAbsentProbeHonoredAndErrorFreeNotHonoredOmitCauseFields(t *testing
 		_, emitted := emitWarningDetails(t, collCfg, dest, cap)
 		require.False(t, emitted)
 
-		summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, reflowpkg.DestPrecheckNone, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
+		summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, reflowpkg.DestPrecheckNone, reflowpkg.S3ETagSemanticsAuto, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
 		wire := marshalSummaryMap(t, summary)
 		_, hasCode := wire["probe_error_code"]
 		_, hasReason := wire["probe_error_reason"]
@@ -304,7 +304,7 @@ func TestCLIIfAbsentProbeHonoredAndErrorFreeNotHonoredOmitCauseFields(t *testing
 			"provider":                        string(provider.ProviderS3),
 		}, details)
 
-		summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, reflowpkg.DestPrecheckNone, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
+		summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, reflowpkg.DestPrecheckNone, reflowpkg.S3ETagSemanticsAuto, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
 		wire := marshalSummaryMap(t, summary)
 		_, hasCode := wire["probe_error_code"]
 		_, hasReason := wire["probe_error_reason"]
@@ -349,7 +349,7 @@ func TestIfAbsentProbeCauseMatchesOperationErrorVocabulary(t *testing.T) {
 			require.Equal(t, opCause.Code, details["probe_error_code"], "warning probe_error_code must match operation.error.v1 cause.code")
 			require.Equal(t, opCause.Reason, details["probe_error_reason"], "warning probe_error_reason must match operation.error.v1 cause.reason")
 
-			summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, reflowpkg.DestPrecheckNone, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
+			summary := newReflowRunStats().summary("s3://dest-bucket/landing/", false, collCfg, reflowpkg.DestPrecheckNone, reflowpkg.S3ETagSemanticsAuto, cap, reflowpkg.ConcurrencyStats{}, 0, 0)
 			require.Equal(t, opCause.Code, summary.ProbeErrorCode, "summary probe_error_code must match operation.error.v1 cause.code")
 			require.Equal(t, opCause.Reason, summary.ProbeErrorReason, "summary probe_error_reason must match operation.error.v1 cause.reason")
 		})

@@ -936,14 +936,15 @@ func objectSummaryFromAttrs(attrs *storage.ObjectAttrs) provider.ObjectSummary {
 
 func objectMetaFromAttrs(attrs *storage.ObjectAttrs) *provider.ObjectMeta {
 	if attrs == nil {
-		return &provider.ObjectMeta{}
+		return &provider.ObjectMeta{ETagDigestDisqualified: true}
 	}
 	return &provider.ObjectMeta{
-		ObjectSummary: objectSummaryFromAttrs(attrs),
-		Version:       generationString(attrs.Generation),
-		ContentType:   attrs.ContentType,
-		Metadata:      cloneStringMap(attrs.Metadata),
-		StorageClass:  attrs.StorageClass,
+		ObjectSummary:          objectSummaryFromAttrs(attrs),
+		Version:                generationString(attrs.Generation),
+		ContentType:            attrs.ContentType,
+		Metadata:               cloneStringMap(attrs.Metadata),
+		StorageClass:           attrs.StorageClass,
+		ETagDigestDisqualified: true,
 	}
 }
 

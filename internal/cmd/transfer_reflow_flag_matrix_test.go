@@ -438,7 +438,7 @@ var reflowFlagMatrix = map[string]reflowFlagBehavior{
 		}},
 	},
 	"dest-precheck": {
-		note: "opt-in destination HEAD precheck before opening source body on both engine and cli-pool paths, skipping proven metadata-equal duplicates with decision_path=head_precheck and reporting prechecks/precheck_skips/precheck_bytes_avoided",
+		note: "opt-in destination HEAD precheck before opening source body on both engine and cli-pool paths, skipping qualified metadata-equal duplicates with decision_path=head_precheck and reporting prechecks/precheck_skips/precheck_bytes_avoided",
 		engine: flagPathCell{disposition: flagHonored, probe: func(t *testing.T) {
 			envRefuse := newFlagProbeEnv(t)
 			_, refuseErr := envRefuse.run(t, "--dest-precheck", "bogus")
@@ -449,7 +449,7 @@ var reflowFlagMatrix = map[string]reflowFlagBehavior{
 			env.src.putFixture("source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 			env.dst.putFixture("data/source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 			input := reflowInputLine("source/file.xml", md5Tag, int64(len("<root/>")), "", "") + "\n"
-			stdout, err := env.runInput(t, input, "--dest-precheck", "head")
+			stdout, err := env.runInput(t, input, "--dest-precheck", "head", "--s3-etag-semantics", "md5")
 			require.NoError(t, err)
 			requireReflowStatusReasonCount(t, requireReflowRecords(t, stdout), "skipped", "collision.duplicate", 1)
 			require.Equal(t, reflowpkg.ExecutionPathEngine, executionPathOf(t, stdout))
@@ -457,6 +457,7 @@ var reflowFlagMatrix = map[string]reflowFlagBehavior{
 			rec := requireRecord(t, stdout, reflowpkg.RecordType, "skipped")
 			require.Contains(t, string(rec.Data), `"decision_path":"head_precheck"`)
 			require.Contains(t, string(rec.Data), `"source_basis":"listed_metadata"`)
+			require.Contains(t, string(rec.Data), `"etag_basis":"asserted_s3_md5"`)
 			sum := requireRecord(t, stdout, reflowpkg.SummaryRecordType, "")
 			require.Contains(t, string(sum.Data), `"dest_precheck":"head"`)
 			require.Contains(t, string(sum.Data), `"precheck_skips":1`)
@@ -471,7 +472,7 @@ var reflowFlagMatrix = map[string]reflowFlagBehavior{
 			env.src.putFixture("source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 			env.dst.putFixture("data/source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
 			input := reflowInputLine("source/file.xml", md5Tag, int64(len("<root/>")), "", "") + "\n"
-			args := append(append([]string(nil), poolRoute...), "--dest-precheck", "head")
+			args := append(append([]string(nil), poolRoute...), "--dest-precheck", "head", "--s3-etag-semantics", "md5")
 			stdout, err := env.runInput(t, input, args...)
 			require.NoError(t, err)
 			requireReflowStatusReasonCount(t, requireReflowRecords(t, stdout), "skipped", "collision.duplicate", 1)
@@ -480,9 +481,75 @@ var reflowFlagMatrix = map[string]reflowFlagBehavior{
 			rec := requireRecord(t, stdout, reflowpkg.RecordType, "skipped")
 			require.Contains(t, string(rec.Data), `"decision_path":"head_precheck"`)
 			require.Contains(t, string(rec.Data), `"source_basis":"listed_metadata"`)
+			require.Contains(t, string(rec.Data), `"etag_basis":"asserted_s3_md5"`)
 			sum := requireRecord(t, stdout, reflowpkg.SummaryRecordType, "")
 			require.Contains(t, string(sum.Data), `"dest_precheck":"head"`)
 			require.Contains(t, string(sum.Data), `"precheck_skips":1`)
+		}},
+	},
+	"s3-etag-semantics": {
+		note: "explicit operator qualification of S3 single-part 32-hex ETags as plaintext MD5 on both engine and cli-pool paths, recording s3_etag_semantics=md5 and etag_basis=asserted_s3_md5 while auto warns once and falls through on unqualified LIST/JSONL/custom-endpoint ETags",
+		engine: flagPathCell{disposition: flagHonored, probe: func(t *testing.T) {
+			envRefuse := newFlagProbeEnv(t)
+			_, refuseErr := envRefuse.run(t, "--s3-etag-semantics", "bogus")
+			require.Error(t, refuseErr)
+
+			const md5Tag = "22222222222222222222222222222222"
+			// Without --s3-etag-semantics=md5 (auto), JSONL precheck warns once and falls through (precheck_skips=0).
+			envAuto := newFlagProbeEnv(t)
+			envAuto.src.putFixture("source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			envAuto.dst.putFixture("data/source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			input := reflowInputLine("source/file.xml", md5Tag, int64(len("<root/>")), "", "") + "\n"
+			stdoutAuto, errAuto := envAuto.runInput(t, input, "--dest-precheck", "head")
+			require.NoError(t, errAuto)
+			require.Contains(t, stdoutAuto, reflowpkg.WarningCodeDestPrecheckUnqualifiedETag)
+			sumAuto := requireRecord(t, stdoutAuto, reflowpkg.SummaryRecordType, "")
+			require.Contains(t, string(sumAuto.Data), `"precheck_skips":0`)
+
+			// With --s3-etag-semantics=md5, JSONL precheck qualifies and skips with asserted_s3_md5.
+			envMD5 := newFlagProbeEnv(t)
+			envMD5.src.putFixture("source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			envMD5.dst.putFixture("data/source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			stdoutMD5, errMD5 := envMD5.runInput(t, input, "--dest-precheck", "head", "--s3-etag-semantics", "md5")
+			require.NoError(t, errMD5)
+			require.Equal(t, reflowpkg.ExecutionPathEngine, executionPathOf(t, stdoutMD5))
+			require.NotContains(t, stdoutMD5, reflowpkg.WarningCodeDestPrecheckUnqualifiedETag)
+			runMD5 := requireRecord(t, stdoutMD5, reflowpkg.RunRecordType, "")
+			require.Contains(t, string(runMD5.Data), `"s3_etag_semantics":"md5"`)
+			sumMD5 := requireRecord(t, stdoutMD5, reflowpkg.SummaryRecordType, "")
+			require.Contains(t, string(sumMD5.Data), `"s3_etag_semantics":"md5"`)
+			require.Contains(t, string(sumMD5.Data), `"precheck_skips":1`)
+		}},
+		cliPool: flagPathCell{disposition: flagHonored, probe: func(t *testing.T) {
+			envRefuse := newFlagProbeEnv(t)
+			_, refuseErr := envRefuse.runPool(t, "--s3-etag-semantics", "bogus")
+			require.Error(t, refuseErr)
+
+			const md5Tag = "22222222222222222222222222222222"
+			input := reflowInputLine("source/file.xml", md5Tag, int64(len("<root/>")), "", "") + "\n"
+			envAuto := newFlagProbeEnv(t)
+			envAuto.src.putFixture("source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			envAuto.dst.putFixture("data/source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			argsAuto := append(append([]string(nil), poolRoute...), "--dest-precheck", "head")
+			stdoutAuto, errAuto := envAuto.runInput(t, input, argsAuto...)
+			require.NoError(t, errAuto)
+			require.Contains(t, stdoutAuto, reflowpkg.WarningCodeDestPrecheckUnqualifiedETag)
+			sumAuto := requireRecord(t, stdoutAuto, reflowpkg.SummaryRecordType, "")
+			require.Contains(t, string(sumAuto.Data), `"precheck_skips":0`)
+
+			envMD5 := newFlagProbeEnv(t)
+			envMD5.src.putFixture("source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			envMD5.dst.putFixture("data/source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			argsMD5 := append(append([]string(nil), poolRoute...), "--dest-precheck", "head", "--s3-etag-semantics", "md5")
+			stdoutMD5, errMD5 := envMD5.runInput(t, input, argsMD5...)
+			require.NoError(t, errMD5)
+			require.Equal(t, reflowpkg.ExecutionPathCLIPool, executionPathOf(t, stdoutMD5))
+			require.NotContains(t, stdoutMD5, reflowpkg.WarningCodeDestPrecheckUnqualifiedETag)
+			runMD5 := requireRecord(t, stdoutMD5, reflowpkg.RunRecordType, "")
+			require.Contains(t, string(runMD5.Data), `"s3_etag_semantics":"md5"`)
+			sumMD5 := requireRecord(t, stdoutMD5, reflowpkg.SummaryRecordType, "")
+			require.Contains(t, string(sumMD5.Data), `"s3_etag_semantics":"md5"`)
+			require.Contains(t, string(sumMD5.Data), `"precheck_skips":1`)
 		}},
 	},
 	"memory-budget": {

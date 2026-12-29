@@ -177,9 +177,10 @@ func (p *Provider) Head(ctx context.Context, key string) (*provider.ObjectMeta, 
 	}
 
 	out := &provider.ObjectMeta{
-		ObjectSummary: provider.ObjectSummary{Key: strings.TrimPrefix(key, "/"), Size: st.Size(), SizeKnown: st.Size() >= 0, ETag: fileVersionToken(st), LastModified: st.ModTime()},
-		ContentType:   "",
-		Metadata:      nil,
+		ObjectSummary:          provider.ObjectSummary{Key: strings.TrimPrefix(key, "/"), Size: st.Size(), SizeKnown: st.Size() >= 0, ETag: fileVersionToken(st), LastModified: st.ModTime()},
+		ContentType:            "",
+		Metadata:               nil,
+		ETagDigestDisqualified: true,
 	}
 	sidecar, err := p.readMetadataSidecar(key)
 	if err != nil {
@@ -222,6 +223,7 @@ func (p *Provider) GetObjectVersioned(ctx context.Context, key string) (io.ReadC
 			ETag:         fileVersionToken(st),
 			LastModified: st.ModTime(),
 		},
+		ETagDigestDisqualified: true,
 	}
 	sidecar, err := p.readMetadataSidecar(key)
 	if err != nil {
@@ -258,14 +260,17 @@ func (p *Provider) GetObjectRevision(ctx context.Context, key string, revision p
 		_ = f.Close()
 		return nil, provider.ObjectMeta{}, &provider.ProviderError{Op: "GetObjectRevision", Provider: provider.ProviderFile, Key: key, Err: provider.ErrSourceChanged}
 	}
-	meta := provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{
-		Key:          strings.TrimPrefix(key, "/"),
-		Size:         st.Size(),
-		SizeKnown:    st.Size() >= 0,
-		ETag:         token,
-		Revision:     token,
-		LastModified: st.ModTime(),
-	}}
+	meta := provider.ObjectMeta{
+		ObjectSummary: provider.ObjectSummary{
+			Key:          strings.TrimPrefix(key, "/"),
+			Size:         st.Size(),
+			SizeKnown:    st.Size() >= 0,
+			ETag:         token,
+			Revision:     token,
+			LastModified: st.ModTime(),
+		},
+		ETagDigestDisqualified: true,
+	}
 	return f, meta, nil
 }
 

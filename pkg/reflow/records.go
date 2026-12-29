@@ -104,6 +104,7 @@ type RunRecord struct {
 	ExecutionPath  string `json:"execution_path"`
 	ConcurrencyStats
 	DestPrecheck        string               `json:"dest_precheck,omitempty"`
+	S3ETagSemantics     string               `json:"s3_etag_semantics,omitempty"`
 	CreateOnlyRequested bool                 `json:"create_only_requested,omitempty"`
 	CreateOnlyVerified  *bool                `json:"create_only_verified,omitempty"`
 	Provenance          *ProvenanceRunConfig `json:"provenance,omitempty"`
@@ -118,6 +119,7 @@ type SummaryRecord struct {
 	ExecutionPath string `json:"execution_path"`
 	ConcurrencyStats
 	DestPrecheck            string           `json:"dest_precheck,omitempty"`
+	S3ETagSemantics         string           `json:"s3_etag_semantics,omitempty"`
 	Prechecks               *int64           `json:"prechecks,omitempty"`
 	PrecheckSkips           *int64           `json:"precheck_skips,omitempty"`
 	PrecheckBytesAvoided    *int64           `json:"precheck_bytes_avoided,omitempty"`
@@ -272,6 +274,7 @@ type CollisionInfo struct {
 	SrcETagCompared          string     `json:"src_etag_compared,omitempty"`
 	SrcSizeCompared          *int64     `json:"src_size_compared,omitempty"`
 	SourceBasis              string     `json:"source_basis,omitempty"`
+	ETagBasis                string     `json:"etag_basis,omitempty"`
 	SrcLastModified          *time.Time `json:"src_last_modified,omitempty"`
 	DestLastModifiedObserved *time.Time `json:"dest_last_modified_observed,omitempty"`
 	DecisionReason           string     `json:"decision_reason,omitempty"`

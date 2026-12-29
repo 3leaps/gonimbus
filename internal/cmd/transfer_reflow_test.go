@@ -2644,9 +2644,18 @@ func TestTransferReflowCommand_CollisionConflictComparesBodiesForS3DestWhenETags
 }
 
 func TestTransferReflowCollisionDuplicateRejectsMultipartETagShortcut(t *testing.T) {
-	meta := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{ETag: `"abc123-2"`, Size: 12, SizeKnown: true, ETagContentDigest: provider.ETagDigestS3MD5}}
+	meta := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{ETag: `"0123456789abcdef0123456789abcdef-2"`, Size: 12, SizeKnown: true}}
 
-	require.False(t, isDuplicateCollision("s3", "s3", `"abc123-2"`, 12, true, meta))
+	matched, basis := reflowpkg.MatchVerifiedDuplicateETag(reflowpkg.SourceMetadataEvidence{
+		Provider:         "s3",
+		Bucket:           "source-bucket",
+		ETag:             `"0123456789abcdef0123456789abcdef-2"`,
+		ProvenETagDigest: provider.ETagDigestS3MD5,
+		Size:             12,
+		SizeKnown:        true,
+	}, "s3", "dest-bucket", reflowpkg.S3ETagSemanticsMD5, meta)
+	require.False(t, matched)
+	require.Empty(t, basis)
 }
 
 func TestTransferReflowCommand_ParallelConflictRaceSkipModeFailsWaiters(t *testing.T) {
@@ -3782,6 +3791,7 @@ func newTransferReflowTestCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&reflowOverwrite, "overwrite", false, "")
 	cmd.Flags().StringVar(&reflowOnCollision, "on-collision", reflowCollisionSkip, "")
 	cmd.Flags().StringVar(&reflowDestPrecheck, "dest-precheck", reflowpkg.DestPrecheckNone, "")
+	cmd.Flags().StringVar(&reflowS3ETagSemantics, "s3-etag-semantics", reflowpkg.S3ETagSemanticsAuto, "")
 	cmd.Flags().StringVar(&reflowCollQuar, "collision-quarantine-prefix", "", "")
 	cmd.Flags().StringVar(&reflowProvenance, "provenance", provenanceModeNone, "")
 	cmd.Flags().StringVar(&reflowProvRoot, "provenance-sidecar-root", "", "")
@@ -3833,6 +3843,7 @@ func withTransferReflowTestState(t *testing.T) {
 	oldOverwrite := reflowOverwrite
 	oldOnCollision := reflowOnCollision
 	oldDestPrecheck := reflowDestPrecheck
+	oldS3ETagSemantics := reflowS3ETagSemantics
 	oldCollQuar := reflowCollQuar
 	oldProvenance := reflowProvenance
 	oldProvRoot := reflowProvRoot
@@ -3887,6 +3898,7 @@ func withTransferReflowTestState(t *testing.T) {
 	reflowOverwrite = false
 	reflowOnCollision = reflowCollisionSkip
 	reflowDestPrecheck = reflowpkg.DestPrecheckNone
+	reflowS3ETagSemantics = reflowpkg.S3ETagSemanticsAuto
 	reflowCollQuar = ""
 	reflowProvenance = provenanceModeNone
 	reflowProvRoot = ""
@@ -3933,6 +3945,7 @@ func withTransferReflowTestState(t *testing.T) {
 		reflowOverwrite = oldOverwrite
 		reflowOnCollision = oldOnCollision
 		reflowDestPrecheck = oldDestPrecheck
+		reflowS3ETagSemantics = oldS3ETagSemantics
 		reflowCollQuar = oldCollQuar
 		reflowProvenance = oldProvenance
 		reflowProvRoot = oldProvRoot
@@ -4935,6 +4948,7 @@ type reflowMemoryProvider struct {
 	// provider whose in-flight listing is interrupted by cancellation.
 	listBlockAfter int
 	listBlocked    chan struct{}
+	customEndpoint bool
 }
 
 func newReflowMemoryProvider() *reflowMemoryProvider {
@@ -4945,30 +4959,48 @@ func newReflowMemoryProvider() *reflowMemoryProvider {
 	}
 }
 
-func memS3ETagDigest(etag, sse string) string {
+func memS3ETagEvidence(etag, sse string, customEndpoint bool) (digest string, disqualified bool) {
 	if sse != "" && sse != "AES256" {
-		return ""
+		return "", true
 	}
-	if etag == "" || reflowpkg.IsWeakCollisionETag(etag) || isMultipartCollisionETag(etag) {
-		return ""
+	if !provider.IsS3SinglePartHex32ETag(etag) || customEndpoint {
+		return "", false
 	}
-	return provider.ETagDigestS3MD5
+	return provider.ETagDigestS3MD5, false
+}
+
+func memS3ETagDigest(etag, sse string) string {
+	digest, _ := memS3ETagEvidence(etag, sse, false)
+	return digest
 }
 
 func (p *reflowMemoryProvider) putFixture(key string, body string, etag string, lastModified time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	digest, disqualified := memS3ETagEvidence(etag, "", p.customEndpoint)
 	p.objects[key] = []byte(body)
-	p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(body)), SizeKnown: true, ETag: etag, ETagContentDigest: memS3ETagDigest(etag, ""), LastModified: lastModified}}
+	p.meta[key] = provider.ObjectMeta{
+		ObjectSummary: provider.ObjectSummary{
+			Key:               key,
+			Size:              int64(len(body)),
+			SizeKnown:         true,
+			ETag:              etag,
+			ETagContentDigest: digest,
+			LastModified:      lastModified,
+		},
+		ETagDigestDisqualified: disqualified,
+	}
 }
 
 func (p *reflowMemoryProvider) putFixtureWithMeta(key string, body string, etag string, lastModified time.Time, meta provider.ObjectMeta) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	digest := meta.ETagContentDigest
-	if digest == "" && (meta.ServerSideEncryption == "" || meta.ServerSideEncryption == "AES256") {
-		digest = memS3ETagDigest(etag, meta.ServerSideEncryption)
+	disqualified := meta.ETagDigestDisqualified
+	if digest == "" && !disqualified {
+		digest, disqualified = memS3ETagEvidence(etag, meta.ServerSideEncryption, p.customEndpoint)
 	}
+	meta.ETagDigestDisqualified = disqualified
 	meta.ObjectSummary = provider.ObjectSummary{Key: key, Size: int64(len(body)), SizeKnown: true, ETag: etag, ETagContentDigest: digest, LastModified: lastModified}
 	p.objects[key] = []byte(body)
 	p.meta[key] = meta
@@ -5139,7 +5171,9 @@ func (p *reflowMemoryProvider) List(ctx context.Context, opts provider.ListOptio
 
 	objects := make([]provider.ObjectSummary, 0, end-start)
 	for _, key := range keys[start:end] {
-		objects = append(objects, p.meta[key].ObjectSummary)
+		summary := p.meta[key].ObjectSummary
+		summary.ETagContentDigest = "" // Mirrors real s3.Provider.List (ListObjectsV2 lacks encryption headers).
+		objects = append(objects, summary)
 	}
 	res := &provider.ListResult{Objects: objects}
 	if end < len(keys) {

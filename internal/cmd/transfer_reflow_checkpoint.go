@@ -183,6 +183,7 @@ type transferReflowCheckpointConfig struct {
 	Overwrite                 bool     `json:"overwrite"`
 	OnCollision               string   `json:"on_collision"`
 	DestPrecheck              string   `json:"dest_precheck,omitempty"`
+	S3ETagSemantics           string   `json:"s3_etag_semantics,omitempty"`
 	CollisionQuarantinePrefix string   `json:"collision_quarantine_prefix,omitempty"`
 	Provenance                string   `json:"provenance"`
 	ProvenanceSidecarRoot     string   `json:"provenance_sidecar_root,omitempty"`
@@ -241,6 +242,7 @@ func transferReflowCheckpointConfigFromEffective(
 		Overwrite:                 reflowOverwrite,
 		OnCollision:               collCfg.Mode,
 		DestPrecheck:              reflowpkg.DestPrecheckRecordValue(reflowDestPrecheck),
+		S3ETagSemantics:           reflowpkg.S3ETagSemanticsRecordValue(reflowS3ETagSemantics),
 		CollisionQuarantinePrefix: collCfg.QuarantinePrefix,
 		Provenance:                provCfg.Mode,
 		ProvenanceSidecarRoot:     provCfg.SidecarRootRaw,
@@ -287,6 +289,13 @@ func restoreDestPrecheckFlagValue(raw string) string {
 		return reflowpkg.DestPrecheckHead
 	}
 	return reflowpkg.DestPrecheckNone
+}
+
+func restoreS3ETagSemanticsFlagValue(raw string) string {
+	if strings.TrimSpace(raw) == reflowpkg.S3ETagSemanticsMD5 {
+		return reflowpkg.S3ETagSemanticsMD5
+	}
+	return reflowpkg.S3ETagSemanticsAuto
 }
 
 func transferReflowCheckpointEligible(cfg transferReflowCheckpointConfig) bool {
@@ -450,6 +459,7 @@ func applyTransferReflowCheckpointConfig(cmd *cobra.Command, cfg transferReflowC
 		{"memory-budget", checkpointMemoryBudgetFlagValue(cfg.MemoryBudgetBytes)},
 		{"on-collision", cfg.OnCollision},
 		{"dest-precheck", restoreDestPrecheckFlagValue(cfg.DestPrecheck)},
+		{"s3-etag-semantics", restoreS3ETagSemanticsFlagValue(cfg.S3ETagSemantics)},
 		{"collision-quarantine-prefix", cfg.CollisionQuarantinePrefix},
 		{"provenance", cfg.Provenance},
 		{"provenance-sidecar-root", cfg.ProvenanceSidecarRoot},

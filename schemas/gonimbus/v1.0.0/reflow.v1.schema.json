@@ -190,6 +190,14 @@
           ],
           "description": "Indicates that comparison used listed/input metadata without reading the source object."
         },
+        "etag_basis": {
+          "type": "string",
+          "enum": [
+            "proven_s3_md5",
+            "asserted_s3_md5"
+          ],
+          "description": "Records whether metadata-only single-part 32-hex ETag equality relied on adapter-proven native S3 MD5 headers on both objects (proven_s3_md5) or explicit --s3-etag-semantics=md5 qualification (asserted_s3_md5)."
+        },
         "src_last_modified": {
           "type": "string",
           "format": "date-time"

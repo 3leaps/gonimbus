@@ -7,13 +7,14 @@ import (
 )
 
 type reflowRunStats struct {
-	mu                   sync.Mutex
-	statuses             map[string]int64
-	collisions           map[string]int64
-	fallbackObjects      int64
-	prechecks            int64
-	precheckSkips        int64
-	precheckBytesAvoided int64
+	mu                        sync.Mutex
+	statuses                  map[string]int64
+	collisions                map[string]int64
+	fallbackObjects           int64
+	prechecks                 int64
+	precheckSkips             int64
+	precheckBytesAvoided      int64
+	unqualifiedPrecheckWarned bool
 }
 
 func newReflowRunStats() *reflowRunStats {
@@ -55,7 +56,17 @@ func (s *reflowRunStats) recordPrecheckSkip(avoidedBytes int64) {
 	}
 }
 
-func (s *reflowRunStats) summary(destURI string, dryRun bool, collCfg collisionConfig, destPrecheck string, capability reflowIfAbsentCapability, concurrency reflowpkg.ConcurrencyStats, invalidCount, errorCount int64) reflowpkg.SummaryRecord {
+func (s *reflowRunStats) claimUnqualifiedPrecheckWarning() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unqualifiedPrecheckWarned {
+		return false
+	}
+	s.unqualifiedPrecheckWarned = true
+	return true
+}
+
+func (s *reflowRunStats) summary(destURI string, dryRun bool, collCfg collisionConfig, destPrecheck, s3ETagSemantics string, capability reflowIfAbsentCapability, concurrency reflowpkg.ConcurrencyStats, invalidCount, errorCount int64) reflowpkg.SummaryRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := reflowpkg.SummaryRecord{
@@ -63,6 +74,7 @@ func (s *reflowRunStats) summary(destURI string, dryRun bool, collCfg collisionC
 		DryRun:                  dryRun,
 		OnCollision:             collCfg.Mode,
 		DestPrecheck:            reflowpkg.DestPrecheckRecordValue(destPrecheck),
+		S3ETagSemantics:         reflowpkg.S3ETagSemanticsRecordValue(s3ETagSemantics),
 		ExecutionPath:           reflowpkg.ExecutionPathCLIPool,
 		ConcurrencyStats:        concurrency,
 		CreateOnlyRequested:     capability.CreateOnlyRequested,

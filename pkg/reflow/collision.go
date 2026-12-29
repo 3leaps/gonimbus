@@ -32,6 +32,22 @@ const (
 	// listed/input metadata without reading the source object.
 	SourceBasisListedMetadata = "listed_metadata"
 
+	// ETagBasisProvenS3MD5 records that both source and destination ETags carried
+	// independent adapter-proven plaintext MD5 evidence (native non-directory S3
+	// HEAD/GET without KMS or SSE-C encryption).
+	ETagBasisProvenS3MD5 = "proven_s3_md5"
+	// ETagBasisAssertedS3MD5 records that single-part 32-hex ETag equivalence
+	// relied on explicit operator --s3-etag-semantics=md5 qualification for an S3
+	// LIST/JSONL source and/or custom S3-compatible endpoint, uncontradicted by
+	// any HEAD metadata.
+	ETagBasisAssertedS3MD5 = "asserted_s3_md5"
+
+	// WarningCodeDestPrecheckUnqualifiedETag is emitted at most once per run when
+	// --dest-precheck=head encounters S3 32-hex single-part candidate ETags that
+	// lack --s3-etag-semantics=md5 qualification and therefore fall through to
+	// the standard conditional-write and stream-comparison path.
+	WarningCodeDestPrecheckUnqualifiedETag = "REFLOW_DEST_PRECHECK_UNQUALIFIED_ETAG"
+
 	reasonSrcNewer         = "src_newer"
 	reasonSrcOlder         = "src_older"
 	reasonEqualSizeDiffers = "equal_time_size_differs"
@@ -88,11 +104,41 @@ func normalizeStrongPrecheckETag(etag string) (string, bool) {
 	return inner, true
 }
 
+// UnqualifiedPrecheckETagWarning builds the deduplicated per-run warning when
+// --dest-precheck=head bypasses unqualified S3 single-part candidate ETags.
+func UnqualifiedPrecheckETagWarning() Warning {
+	return Warning{
+		Code:    WarningCodeDestPrecheckUnqualifiedETag,
+		Message: "--dest-precheck=head bypassed unqualified S3 single-part ETags; pass --s3-etag-semantics=md5 to assert plaintext MD5 semantics on eligible S3 sources and endpoints",
+	}
+}
+
+// IsS3DirectoryBucketName reports whether bucket uses an AWS S3 Express One
+// Zone directory-bucket or table-bucket suffix whose ETags are never MD5.
+func IsS3DirectoryBucketName(bucket string) bool {
+	b := strings.ToLower(strings.TrimSpace(bucket))
+	return strings.HasSuffix(b, "--x-s3") || strings.HasSuffix(b, "--table-s3")
+}
+
+// SourceMetadataEvidence bundles the source-side metadata and adapter evidence
+// evaluated by precheck and post-PUT duplicate comparison across both engines.
+type SourceMetadataEvidence struct {
+	Provider              string
+	Bucket                string
+	ETag                  string
+	ProvenETagDigest      string
+	ETagDisqualified      bool
+	Size                  int64
+	SizeKnown             bool
+	SourceChangedObserved bool
+	HasNativeVersionPin   bool
+}
+
 // NewPrecheckCollisionInfo builds the collision block for a head_precheck
 // decision, recording both the observed destination size/ETag and the compared
 // listed source size/ETag (including 0-byte sizes) with explicit
-// listed_metadata basis.
-func NewPrecheckCollisionInfo(kind, listedETag string, listedSize int64, destMeta *provider.ObjectMeta) *CollisionInfo {
+// listed_metadata source basis and separate etag_basis evidence.
+func NewPrecheckCollisionInfo(kind, listedETag string, listedSize int64, etagBasis string, destMeta *provider.ObjectMeta) *CollisionInfo {
 	info := newCollisionInfo(kind, destMeta, DecisionHeadPrecheck)
 	srcSize := listedSize
 	if norm, ok := normalizeStrongPrecheckETag(listedETag); ok {
@@ -102,54 +148,85 @@ func NewPrecheckCollisionInfo(kind, listedETag string, listedSize int64, destMet
 	}
 	info.SrcSizeCompared = &srcSize
 	info.SourceBasis = SourceBasisListedMetadata
+	info.ETagBasis = etagBasis
 	return info
 }
 
-// CanPrecheckDestinationMetadata reports whether an input item carries
-// trustworthy, provider-backed comparable listed/input metadata eligible for
-// --dest-precheck head. Unknown sizes, empty, weak, malformed, multipart, or
-// non-MD5 ETags, missing content-digest evidence, non-S3 provider pairs, native
-// version pins, and items where a mandatory source HEAD already saw the source
-// change must take the standard copy/collision path instead.
-func CanPrecheckDestinationMetadata(sourceProvider, destProvider, listedETag, listedETagDigest string, listedSize int64, listedSizeKnown, sourceChangedObserved, hasNativeVersionPin bool) bool {
-	if sourceChangedObserved || hasNativeVersionPin || !listedSizeKnown || listedSize < 0 {
-		return false
+// QualifyPrecheckCandidate reports whether src is eligible to issue a pre-copy
+// destination HEAD under --dest-precheck=head, and whether an otherwise
+// syntactically valid S3 32-hex single-part candidate was bypassed solely
+// because --s3-etag-semantics=md5 was not asserted.
+func QualifyPrecheckCandidate(src SourceMetadataEvidence, destProvider, destBucket, s3ETagSemantics string) (eligible bool, unqualifiedCandidate bool) {
+	if src.SourceChangedObserved || src.HasNativeVersionPin || !src.SizeKnown || src.Size < 0 {
+		return false, false
 	}
-	if !collisionETagsComparable(sourceProvider, destProvider) {
-		return false
+	if !collisionETagsComparable(src.Provider, destProvider) {
+		return false, false
 	}
-	if listedETagDigest != provider.ETagDigestS3MD5 || !provider.IsS3PlaintextMD5ETag(listedETag) {
-		return false
+	if src.ETagDisqualified || IsS3DirectoryBucketName(src.Bucket) || IsS3DirectoryBucketName(destBucket) {
+		return false, false
 	}
-	_, ok := normalizeStrongPrecheckETag(listedETag)
-	return ok
+	if !provider.IsS3SinglePartHex32ETag(src.ETag) {
+		return false, false
+	}
+	if _, ok := normalizeStrongPrecheckETag(src.ETag); !ok {
+		return false, false
+	}
+	if src.ProvenETagDigest == provider.ETagDigestS3MD5 || strings.TrimSpace(s3ETagSemantics) == S3ETagSemanticsMD5 {
+		return true, false
+	}
+	return false, true
 }
 
-// IsPrecheckDuplicateMatch reports whether destination HEAD metadata proves
-// equality against the listed source size and S3 single-part plaintext MD5
-// ETag. Both sizes must carry positive adapter presence (listedSizeKnown and
-// destMeta.SizeKnown, >= 0, 0 matching only 0), and both sides must carry
-// provider-backed ETagDigestS3MD5 evidence (excluding GCS opaque generation
-// ETags and S3 SSE-KMS / SSE-C tokens).
-func IsPrecheckDuplicateMatch(sourceProvider, destProvider, listedETag, listedETagDigest string, listedSize int64, listedSizeKnown bool, destMeta *provider.ObjectMeta) bool {
-	if destMeta == nil || !destMeta.SizeKnown || destMeta.Size < 0 || !listedSizeKnown || listedSize < 0 || listedSize != destMeta.Size {
-		return false
+// MatchPrecheckDestination reports whether destination HEAD metadata proves or
+// qualifies duplicate equality against src, returning the resulting etag_basis
+// ("proven_s3_md5" or "asserted_s3_md5") or reporting when an uncontradicted
+// custom-endpoint 32-hex destination was bypassed because --s3-etag-semantics=md5
+// was not asserted.
+func MatchPrecheckDestination(src SourceMetadataEvidence, destProvider, destBucket, s3ETagSemantics string, destMeta *provider.ObjectMeta) (matched bool, etagBasis string, unqualifiedDestCandidate bool) {
+	eligible, unqualSrc := QualifyPrecheckCandidate(src, destProvider, destBucket, s3ETagSemantics)
+	if !eligible {
+		return false, "", unqualSrc
 	}
-	if !collisionETagsComparable(sourceProvider, destProvider) {
-		return false
+	if destMeta == nil || !destMeta.SizeKnown || destMeta.Size < 0 || src.Size != destMeta.Size {
+		return false, "", false
 	}
-	if listedETagDigest != provider.ETagDigestS3MD5 || destMeta.ETagContentDigest != provider.ETagDigestS3MD5 {
-		return false
+	if destMeta.ETagDigestDisqualified || IsS3DirectoryBucketName(destBucket) || !provider.IsS3SinglePartHex32ETag(destMeta.ETag) {
+		return false, "", false
 	}
-	if !provider.IsS3PlaintextMD5ETag(listedETag) || !provider.IsS3PlaintextMD5ETag(destMeta.ETag) {
-		return false
-	}
-	normSrc, okSrc := normalizeStrongPrecheckETag(listedETag)
+	normSrc, okSrc := normalizeStrongPrecheckETag(src.ETag)
 	normDst, okDst := normalizeStrongPrecheckETag(destMeta.ETag)
 	if !okSrc || !okDst || normSrc != normDst {
-		return false
+		return false, "", false
 	}
-	return true
+	srcProven := src.ProvenETagDigest == provider.ETagDigestS3MD5
+	dstProven := destMeta.ETagContentDigest == provider.ETagDigestS3MD5
+	asserted := strings.TrimSpace(s3ETagSemantics) == S3ETagSemanticsMD5
+	switch {
+	case srcProven && dstProven:
+		return true, ETagBasisProvenS3MD5, false
+	case asserted:
+		return true, ETagBasisAssertedS3MD5, false
+	default:
+		return false, "", true
+	}
+}
+
+// MatchVerifiedDuplicateETag evaluates whether post-PUT duplicate detection may
+// conclude equality from metadata alone without reading object bodies. Any
+// unqualified or HEAD-contradicted source or destination returns false so the
+// caller verifies byte equality via objectBodiesEqual.
+func MatchVerifiedDuplicateETag(src SourceMetadataEvidence, destProvider, destBucket, s3ETagSemantics string, destMeta *provider.ObjectMeta) (matched bool, etagBasis string) {
+	matched, etagBasis, _ = MatchPrecheckDestination(SourceMetadataEvidence{
+		Provider:         src.Provider,
+		Bucket:           src.Bucket,
+		ETag:             src.ETag,
+		ProvenETagDigest: src.ProvenETagDigest,
+		ETagDisqualified: src.ETagDisqualified,
+		Size:             src.Size,
+		SizeKnown:        src.SizeKnown,
+	}, destProvider, destBucket, s3ETagSemantics, destMeta)
+	return matched, etagBasis
 }
 
 // newSourceNewerCollisionInfo extends newCollisionInfo with the source and
@@ -197,17 +274,28 @@ func IsWeakCollisionETag(etag string) bool {
 	return len(unquoted) >= 2 && (unquoted[:2] == "W/" || unquoted[:2] == "w/")
 }
 
-func isDuplicateCollision(sourceProvider, destProvider, sourceETag string, sourceSize int64, sourceSizeKnown bool, destMeta *provider.ObjectMeta) bool {
-	if !collisionETagsComparable(sourceProvider, destProvider) || destMeta == nil || !sourceSizeKnown || !destMeta.SizeKnown || sourceSize < 0 || destMeta.Size < 0 || destMeta.ETagContentDigest != provider.ETagDigestS3MD5 || sourceETag == "" || destMeta.ETag == "" || sourceETag != destMeta.ETag {
+// IsOverwriteInformationalDuplicate classifies collision.kind ("duplicate" vs
+// "conflict") on --on-collision=overwrite, where the payload is uploaded and
+// overwritten unconditionally regardless of classification. It refuses any
+// HEAD-disqualified, directory-bucket, non-S3, weak, multipart, or size-unknown
+// pair.
+func IsOverwriteInformationalDuplicate(src SourceMetadataEvidence, destProvider, destBucket string, destMeta *provider.ObjectMeta) bool {
+	if !collisionETagsComparable(src.Provider, destProvider) || destMeta == nil || !src.SizeKnown || !destMeta.SizeKnown || src.Size < 0 || destMeta.Size < 0 {
 		return false
 	}
-	if IsWeakCollisionETag(sourceETag) || IsWeakCollisionETag(destMeta.ETag) {
+	if src.ETagDisqualified || destMeta.ETagDigestDisqualified || IsS3DirectoryBucketName(src.Bucket) || IsS3DirectoryBucketName(destBucket) {
 		return false
 	}
-	if isMultipartETag(sourceETag) || isMultipartETag(destMeta.ETag) {
+	if src.ETag == "" || destMeta.ETag == "" || src.ETag != destMeta.ETag {
 		return false
 	}
-	return sourceSize == destMeta.Size
+	if IsWeakCollisionETag(src.ETag) || IsWeakCollisionETag(destMeta.ETag) {
+		return false
+	}
+	if isMultipartETag(src.ETag) || isMultipartETag(destMeta.ETag) {
+		return false
+	}
+	return src.Size == destMeta.Size
 }
 
 func collisionETagsComparable(sourceProvider, destProvider string) bool {
@@ -236,29 +324,32 @@ func isMultipartETag(etag string) bool {
 	return true
 }
 
-func isDuplicateCollisionForReflow(ctx context.Context, src provider.Provider, dst provider.Provider, srcKey, dstKey, sourceProvider, destProvider, sourceETag string, sourceSize int64, sourceSizeKnown bool, destMeta *provider.ObjectMeta, revision *provider.SourceRevision, expectedSourceETag string) (bool, error) {
-	if (revision == nil || revision.Kind != provider.RevisionNative) && isDuplicateCollision(sourceProvider, destProvider, sourceETag, sourceSize, sourceSizeKnown, destMeta) {
-		return true, nil
+func isDuplicateCollisionForReflow(ctx context.Context, src provider.Provider, dst provider.Provider, srcKey, dstKey string, srcEvidence SourceMetadataEvidence, destProvider, destBucket, s3ETagSemantics string, destMeta *provider.ObjectMeta, revision *provider.SourceRevision, expectedSourceETag string) (bool, string, error) {
+	if revision == nil || revision.Kind != provider.RevisionNative {
+		if matched, basis := MatchVerifiedDuplicateETag(srcEvidence, destProvider, destBucket, s3ETagSemantics, destMeta); matched {
+			return true, basis, nil
+		}
 	}
 	if destMeta == nil {
-		return false, nil
+		return false, "", nil
 	}
 	if revision == nil || revision.Kind != provider.RevisionNative {
-		if sourceSizeKnown && destMeta.SizeKnown && sourceSize != destMeta.Size {
-			return false, nil
+		if srcEvidence.SizeKnown && destMeta.SizeKnown && srcEvidence.Size != destMeta.Size {
+			return false, "", nil
 		}
-	} else if sourceSizeKnown && sourceSize > 0 && destMeta.SizeKnown && sourceSize != destMeta.Size {
-		return false, nil
+	} else if srcEvidence.SizeKnown && srcEvidence.Size > 0 && destMeta.SizeKnown && srcEvidence.Size != destMeta.Size {
+		return false, "", nil
 	}
 	if revision == nil && !canCompareObjectBodies(src, dst) {
-		return false, nil
+		return false, "", nil
 	}
 	if revision != nil {
 		if _, dstOK := dst.(provider.ObjectGetter); !dstOK {
-			return false, nil
+			return false, "", nil
 		}
 	}
-	return objectBodiesEqual(ctx, src, dst, srcKey, dstKey, revision, expectedSourceETag)
+	equal, err := objectBodiesEqual(ctx, src, dst, srcKey, dstKey, revision, expectedSourceETag)
+	return equal, "", err
 }
 
 func canCompareObjectBodies(src provider.Provider, dst provider.Provider) bool {

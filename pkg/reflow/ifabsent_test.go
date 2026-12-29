@@ -192,7 +192,7 @@ func TestIfAbsentProbeCauseCodeAllErrorClasses(t *testing.T) {
 
 			// Verify SummaryRecord struct and JSON wire shape.
 			stats := newRunStats()
-			summary := stats.summary("s3://dest-bucket/landing/", CollisionSkipIfDuplicate, DestPrecheckNone, false, cap, ConcurrencyStats{})
+			summary := stats.summary("s3://dest-bucket/landing/", CollisionSkipIfDuplicate, DestPrecheckNone, S3ETagSemanticsAuto, false, cap, ConcurrencyStats{})
 			require.Equal(t, tt.wantCode, summary.ProbeErrorCode)
 			require.Equal(t, tt.wantReason, summary.ProbeErrorReason)
 
@@ -237,7 +237,7 @@ func TestIfAbsentProbeDryRunAndReadOnlyEmitMutationDisabledReasonWithoutCode(t *
 			require.False(t, hasCode, "probe_error_code must be absent for %s", tc.name)
 			require.Equal(t, ProbeErrorReasonMutationDisabled, warn.Details["probe_error_reason"])
 
-			summary := newRunStats().summary("s3://dest-bucket/landing/", CollisionSkipIfDuplicate, DestPrecheckNone, tc.name == "dry-run", tc.cap, ConcurrencyStats{})
+			summary := newRunStats().summary("s3://dest-bucket/landing/", CollisionSkipIfDuplicate, DestPrecheckNone, S3ETagSemanticsAuto, tc.name == "dry-run", tc.cap, ConcurrencyStats{})
 			raw, err := json.Marshal(summary)
 			require.NoError(t, err)
 			var wire map[string]any
@@ -264,7 +264,7 @@ func TestIfAbsentProbeHonoredAndErrorFreeNotHonoredOmitCauseFields(t *testing.T)
 		require.Empty(t, cap.ProbeErrorReason)
 		require.Nil(t, fallbackWarning(string(provider.ProviderS3), CollisionSkipIfDuplicate, cap))
 
-		summary := newRunStats().summary("s3://dest-bucket/landing/", CollisionSkipIfDuplicate, DestPrecheckNone, false, cap, ConcurrencyStats{})
+		summary := newRunStats().summary("s3://dest-bucket/landing/", CollisionSkipIfDuplicate, DestPrecheckNone, S3ETagSemanticsAuto, false, cap, ConcurrencyStats{})
 		raw, err := json.Marshal(summary)
 		require.NoError(t, err)
 		var wire map[string]any
@@ -299,7 +299,7 @@ func TestIfAbsentProbeHonoredAndErrorFreeNotHonoredOmitCauseFields(t *testing.T)
 		}
 		require.Equal(t, expectedDetails, warn.Details)
 
-		summary := newRunStats().summary("s3://dest-bucket/landing/", CollisionSkipIfDuplicate, DestPrecheckNone, false, cap, ConcurrencyStats{})
+		summary := newRunStats().summary("s3://dest-bucket/landing/", CollisionSkipIfDuplicate, DestPrecheckNone, S3ETagSemanticsAuto, false, cap, ConcurrencyStats{})
 		raw, err := json.Marshal(summary)
 		require.NoError(t, err)
 		var wire map[string]any

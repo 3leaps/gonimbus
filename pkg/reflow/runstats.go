@@ -5,15 +5,16 @@ import "sync"
 // runStats accumulates per-object outcomes into the terminal SummaryRecord. It is
 // safe for concurrent use so workers can record as they complete.
 type runStats struct {
-	mu                   sync.Mutex
-	statuses             map[string]int64
-	collisions           map[string]int64
-	invalidInputs        int64
-	errors               int64
-	fallbackItems        int64
-	prechecks            int64
-	precheckSkips        int64
-	precheckBytesAvoided int64
+	mu                        sync.Mutex
+	statuses                  map[string]int64
+	collisions                map[string]int64
+	invalidInputs             int64
+	errors                    int64
+	fallbackItems             int64
+	prechecks                 int64
+	precheckSkips             int64
+	precheckBytesAvoided      int64
+	unqualifiedPrecheckWarned bool
 }
 
 func newRunStats() *runStats {
@@ -64,8 +65,18 @@ func (s *runStats) recordPrecheckSkip(avoidedBytes int64) {
 	}
 }
 
+func (s *runStats) claimUnqualifiedPrecheckWarning() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unqualifiedPrecheckWarned {
+		return false
+	}
+	s.unqualifiedPrecheckWarned = true
+	return true
+}
+
 // summary builds the terminal SummaryRecord for the run.
-func (s *runStats) summary(destURI, collisionMode, destPrecheck string, dryRun bool, capability IfAbsentCapability, concurrency ConcurrencyStats) SummaryRecord {
+func (s *runStats) summary(destURI, collisionMode, destPrecheck, s3ETagSemantics string, dryRun bool, capability IfAbsentCapability, concurrency ConcurrencyStats) SummaryRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := SummaryRecord{
@@ -73,6 +84,7 @@ func (s *runStats) summary(destURI, collisionMode, destPrecheck string, dryRun b
 		DryRun:                  dryRun,
 		OnCollision:             collisionMode,
 		DestPrecheck:            DestPrecheckRecordValue(destPrecheck),
+		S3ETagSemantics:         S3ETagSemanticsRecordValue(s3ETagSemantics),
 		ConcurrencyStats:        concurrency,
 		CreateOnlyRequested:     capability.CreateOnlyRequested,
 		CreateOnlyVerified:      capability.CreateOnlyVerified,

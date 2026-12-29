@@ -36,6 +36,7 @@ type reflowInput struct {
 	SourceKey              string
 	SourceETag             string
 	SourceETagDigest       string
+	SourceETagDisqualified bool
 	SourceVersionID        string
 	SourceVersionIDPresent bool
 	SourceSize             int64
@@ -63,12 +64,39 @@ type reflowInput struct {
 	// metadata before any mandatory source HEAD so --dest-precheck head compares
 	// strictly against listed tokens and falls back when a mandatory source HEAD
 	// already observed a mutation.
-	ListedETag            string
-	ListedETagDigest      string
-	ListedSize            int64
-	ListedSizeKnown       bool
-	SourceChangedObserved bool
-	HasNativeVersionPin   bool
+	ListedETag             string
+	ListedETagDigest       string
+	ListedETagDisqualified bool
+	ListedSize             int64
+	ListedSizeKnown        bool
+	SourceChangedObserved  bool
+	HasNativeVersionPin    bool
+}
+
+func (in reflowInput) listedPrecheckEvidence() SourceMetadataEvidence {
+	return SourceMetadataEvidence{
+		Provider:              in.SourceProvider,
+		Bucket:                in.SourceBucket,
+		ETag:                  in.ListedETag,
+		ProvenETagDigest:      in.ListedETagDigest,
+		ETagDisqualified:      in.ListedETagDisqualified,
+		Size:                  in.ListedSize,
+		SizeKnown:             in.ListedSizeKnown,
+		SourceChangedObserved: in.SourceChangedObserved,
+		HasNativeVersionPin:   in.HasNativeVersionPin,
+	}
+}
+
+func (in reflowInput) currentSourceEvidence() SourceMetadataEvidence {
+	return SourceMetadataEvidence{
+		Provider:         in.SourceProvider,
+		Bucket:           in.SourceBucket,
+		ETag:             in.SourceETag,
+		ProvenETagDigest: in.SourceETagDigest,
+		ETagDisqualified: in.SourceETagDisqualified,
+		Size:             in.SourceSize,
+		SizeKnown:        in.SourceSizeKnown,
+	}
 }
 
 // parseReflowInputLine parses a single reflow-input JSONL line into the engine's
@@ -178,7 +206,6 @@ func parseReflowInputData(raw json.RawMessage) (reflowInput, error) {
 		SourceURI:              fmt.Sprintf("%s://%s/%s", u.Provider, u.Bucket, key),
 		SourceKey:              key,
 		SourceETag:             data.SourceETag,
-		SourceETagDigest:       provider.InferDeclaredETagContentDigest(u.Provider, data.SourceETag),
 		SourceVersionID:        sourceVersionID,
 		SourceVersionIDPresent: sourceVersionIDPresent,
 		SourceSize:             sourceSize,
@@ -242,16 +269,15 @@ func parseIndexObjectInputData(raw json.RawMessage) (reflowInput, error) {
 		return reflowInput{}, fmt.Errorf("missing key in index record")
 	}
 	return reflowInput{
-		SourceProvider:   string(provider.ProviderS3),
-		SourceBucket:     base.Bucket,
-		SourceURI:        fmt.Sprintf("s3://%s/%s", base.Bucket, key),
-		SourceKey:        key,
-		SourceETag:       data.ETag,
-		SourceETagDigest: provider.InferDeclaredETagContentDigest(string(provider.ProviderS3), data.ETag),
-		SourceSize:       sourceSize,
-		SourceSizeKnown:  sourceSizeKnown,
-		SourceLastMod:    data.LastModified,
-		RoutingClass:     "normal",
+		SourceProvider:  string(provider.ProviderS3),
+		SourceBucket:    base.Bucket,
+		SourceURI:       fmt.Sprintf("s3://%s/%s", base.Bucket, key),
+		SourceKey:       key,
+		SourceETag:      data.ETag,
+		SourceSize:      sourceSize,
+		SourceSizeKnown: sourceSizeKnown,
+		SourceLastMod:   data.LastModified,
+		RoutingClass:    "normal",
 	}, nil
 }
 

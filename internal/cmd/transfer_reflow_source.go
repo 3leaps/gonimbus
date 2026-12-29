@@ -35,6 +35,7 @@ type reflowTask struct {
 	SourceKey              string
 	SourceETag             string
 	SourceETagDigest       string
+	SourceETagDisqualified bool
 	SourceVersionID        string
 	SourceVersionIDPresent bool
 	SourceSize             int64
@@ -431,7 +432,7 @@ func enqueueReflowLineWithWarnings(
 				srcURI = fileURI(filepath.Join(sourceRoot, filepath.FromSlash(key)))
 			}
 			select {
-			case out <- reflowTask{SourceProvider: base.Provider, SourceBucket: sourceBucket, SourceRoot: sourceRoot, SourceURI: srcURI, SourceCheckpoint: sourceCheckpoint, SourceKey: key, SourceETag: data.ETag, SourceETagDigest: provider.InferDeclaredETagContentDigest(base.Provider, data.ETag), SourceSize: indexSize, SourceSizeKnown: indexSizeKnown, SourceLastMod: data.LastModified, RejectSymlinkPath: base.Provider == string(provider.ProviderFile)}:
+			case out <- reflowTask{SourceProvider: base.Provider, SourceBucket: sourceBucket, SourceRoot: sourceRoot, SourceURI: srcURI, SourceCheckpoint: sourceCheckpoint, SourceKey: key, SourceETag: data.ETag, SourceSize: indexSize, SourceSizeKnown: indexSizeKnown, SourceLastMod: data.LastModified, RejectSymlinkPath: base.Provider == string(provider.ProviderFile)}:
 				return srcIdentity, nil
 			case <-ctx.Done():
 				return srcIdentity, ctx.Err()
@@ -534,7 +535,7 @@ func enqueueReflowLineWithWarnings(
 				return srcIdentity, fmt.Errorf("quarantine_prefix must be a relative destination prefix")
 			}
 			select {
-			case out <- reflowTask{SourceProvider: u.Provider, SourceBucket: sourceBucket, SourceRoot: sourceRoot, SourceURI: srcURI, SourceCheckpoint: sourceCheckpoint, SourceKey: key, SourceETag: data.SourceETag, SourceETagDigest: provider.InferDeclaredETagContentDigest(u.Provider, data.SourceETag), SourceVersionID: sourceVersionID, SourceVersionIDPresent: sourceVersionIDPresent, SourceSize: inputSize, SourceSizeKnown: inputSizeKnown, SourceLastMod: data.SourceLastMod, Vars: data.Vars, Probe: data.Probe, DestRelKey: destRel, RoutingClass: routingClass, QuarantinePrefix: quarantinePrefix, RejectSymlinkPath: u.Provider == string(provider.ProviderFile)}:
+			case out <- reflowTask{SourceProvider: u.Provider, SourceBucket: sourceBucket, SourceRoot: sourceRoot, SourceURI: srcURI, SourceCheckpoint: sourceCheckpoint, SourceKey: key, SourceETag: data.SourceETag, SourceVersionID: sourceVersionID, SourceVersionIDPresent: sourceVersionIDPresent, SourceSize: inputSize, SourceSizeKnown: inputSizeKnown, SourceLastMod: data.SourceLastMod, Vars: data.Vars, Probe: data.Probe, DestRelKey: destRel, RoutingClass: routingClass, QuarantinePrefix: quarantinePrefix, RejectSymlinkPath: u.Provider == string(provider.ProviderFile)}:
 				return srcIdentity, nil
 			case <-ctx.Done():
 				return srcIdentity, ctx.Err()

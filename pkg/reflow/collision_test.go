@@ -7,18 +7,92 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestIsDuplicateCollisionRejectsMultipartETagShortcut(t *testing.T) {
-	meta := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{ETag: `"abc123-2"`, Size: 12, SizeKnown: true, ETagContentDigest: provider.ETagDigestS3MD5}}
+func TestMatchVerifiedDuplicateETag_RejectsMultipartUnqualifiedAndDisqualified(t *testing.T) {
+	const hex32 = "0123456789abcdef0123456789abcdef"
 
-	require.False(t, isDuplicateCollision("s3", "s3", `"abc123-2"`, 12, true, meta))
-}
+	mpMeta := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{ETag: `"` + hex32 + `-2"`, Size: 12, SizeKnown: true}}
+	matched, basis := MatchVerifiedDuplicateETag(SourceMetadataEvidence{
+		Provider:         "s3",
+		Bucket:           "src-bucket",
+		ETag:             `"` + hex32 + `-2"`,
+		ProvenETagDigest: provider.ETagDigestS3MD5,
+		Size:             12,
+		SizeKnown:        true,
+	}, "s3", "dst-bucket", S3ETagSemanticsMD5, mpMeta)
+	require.False(t, matched)
+	require.Empty(t, basis)
 
-func TestIsDuplicateCollisionRequiresProvenS3DigestEvidence(t *testing.T) {
-	unproven := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{ETag: `"abc123"`, Size: 12, SizeKnown: true}}
-	require.False(t, isDuplicateCollision("s3", "s3", `"abc123"`, 12, true, unproven), "missing ETagContentDigest must fail closed")
+	unprovenDst := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{ETag: hex32, Size: 12, SizeKnown: true}}
+	matched, basis = MatchVerifiedDuplicateETag(SourceMetadataEvidence{
+		Provider:         "s3",
+		Bucket:           "src-bucket",
+		ETag:             hex32,
+		ProvenETagDigest: provider.ETagDigestS3MD5,
+		Size:             12,
+		SizeKnown:        true,
+	}, "s3", "dst-bucket", S3ETagSemanticsAuto, unprovenDst)
+	require.False(t, matched, "custom-endpoint destination without proven digest must fail closed under auto")
+	require.Empty(t, basis)
 
-	provenS3 := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{ETag: `"abc123"`, Size: 12, SizeKnown: true, ETagContentDigest: provider.ETagDigestS3MD5}}
-	require.True(t, isDuplicateCollision("s3", "s3", `"abc123"`, 12, true, provenS3))
-	require.False(t, isDuplicateCollision("s3", "s3", `"abc123"`, 0, false, provenS3), "omitted source size must not wildcard-match")
-	require.False(t, isDuplicateCollision("gcs", "gcs", `"abc123"`, 12, true, provenS3), "GCS resource ETags are never cross-object content digests")
+	matched, basis = MatchVerifiedDuplicateETag(SourceMetadataEvidence{
+		Provider:  "s3",
+		Bucket:    "src-bucket",
+		ETag:      hex32,
+		Size:      12,
+		SizeKnown: true,
+	}, "s3", "dst-bucket", S3ETagSemanticsMD5, unprovenDst)
+	require.True(t, matched, "explicit --s3-etag-semantics=md5 qualifies uncontradicted 32-hex S3 ETags")
+	require.Equal(t, ETagBasisAssertedS3MD5, basis)
+
+	provenDst := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{ETag: hex32, Size: 12, SizeKnown: true, ETagContentDigest: provider.ETagDigestS3MD5}}
+	matched, basis = MatchVerifiedDuplicateETag(SourceMetadataEvidence{
+		Provider:         "s3",
+		Bucket:           "src-bucket",
+		ETag:             hex32,
+		ProvenETagDigest: provider.ETagDigestS3MD5,
+		Size:             12,
+		SizeKnown:        true,
+	}, "s3", "dst-bucket", S3ETagSemanticsAuto, provenDst)
+	require.True(t, matched)
+	require.Equal(t, ETagBasisProvenS3MD5, basis)
+
+	disqualifiedSrc := SourceMetadataEvidence{
+		Provider:         "s3",
+		Bucket:           "src-bucket",
+		ETag:             hex32,
+		ETagDisqualified: true,
+		Size:             12,
+		SizeKnown:        true,
+	}
+	matched, _ = MatchVerifiedDuplicateETag(disqualifiedSrc, "s3", "dst-bucket", S3ETagSemanticsMD5, provenDst)
+	require.False(t, matched, "HEAD-disqualified source must override --s3-etag-semantics=md5")
+
+	matched, _ = MatchVerifiedDuplicateETag(SourceMetadataEvidence{
+		Provider:  "s3",
+		Bucket:    "src-bucket--x-s3",
+		ETag:      hex32,
+		Size:      12,
+		SizeKnown: true,
+	}, "s3", "dst-bucket", S3ETagSemanticsMD5, provenDst)
+	require.False(t, matched, "S3 Express directory bucket must never qualify as MD5")
+
+	matched, _ = MatchVerifiedDuplicateETag(SourceMetadataEvidence{
+		Provider:         "s3",
+		Bucket:           "src-bucket",
+		ETag:             hex32,
+		ProvenETagDigest: provider.ETagDigestS3MD5,
+		Size:             0,
+		SizeKnown:        false,
+	}, "s3", "dst-bucket", S3ETagSemanticsMD5, provenDst)
+	require.False(t, matched, "omitted source size must not wildcard-match")
+
+	matched, _ = MatchVerifiedDuplicateETag(SourceMetadataEvidence{
+		Provider:         "gcs",
+		Bucket:           "src-bucket",
+		ETag:             hex32,
+		ProvenETagDigest: provider.ETagDigestS3MD5,
+		Size:             12,
+		SizeKnown:        true,
+	}, "gcs", "dst-bucket", S3ETagSemanticsMD5, provenDst)
+	require.False(t, matched, "GCS resource ETags are never cross-object content digests")
 }

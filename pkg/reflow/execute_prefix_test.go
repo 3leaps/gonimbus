@@ -192,11 +192,11 @@ func (p *listingProvider) options() []provider.ListOptions {
 }
 
 func obj(key, etag string, size int64) provider.ObjectSummary {
-	return provider.ObjectSummary{Key: key, ETag: etag, ETagContentDigest: provider.InferDeclaredETagContentDigest(string(provider.ProviderS3), etag), Size: size, SizeKnown: size >= 0}
+	return provider.ObjectSummary{Key: key, ETag: etag, Size: size, SizeKnown: size >= 0}
 }
 
 func objAt(key, etag string, size int64, lastMod time.Time) provider.ObjectSummary {
-	return provider.ObjectSummary{Key: key, ETag: etag, ETagContentDigest: provider.InferDeclaredETagContentDigest(string(provider.ProviderS3), etag), Size: size, SizeKnown: size >= 0, LastModified: lastMod}
+	return provider.ObjectSummary{Key: key, ETag: etag, Size: size, SizeKnown: size >= 0, LastModified: lastMod}
 }
 
 // singlePage scripts one terminal page.
