@@ -10,8 +10,62 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"time"
 )
+
+const (
+	// ETagDigestS3MD5 indicates an ETag proven by the S3 provider adapter to be a
+	// deterministic 32-hex-digit single-part plaintext MD5 content digest
+	// (unencrypted or SSE-S3 AES256, with no KMS or SSE-C encryption headers).
+	ETagDigestS3MD5 = "s3-md5"
+)
+
+// IsS3PlaintextMD5ETag reports whether etag is a syntactically strong (non-weak,
+// non-multipart) 32-hex-character S3 single-part MD5 token, optionally wrapped
+// in a single pair of ASCII double quotes.
+func IsS3PlaintextMD5ETag(etag string) bool {
+	trimmed := strings.TrimSpace(etag)
+	if trimmed == "" {
+		return false
+	}
+	if len(trimmed) >= 2 && (trimmed[:2] == "W/" || trimmed[:2] == "w/") {
+		return false
+	}
+	inner := trimmed
+	if strings.Contains(trimmed, "\"") {
+		if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+			return false
+		}
+		inner = trimmed[1 : len(trimmed)-1]
+	}
+	if len(inner) != 32 {
+		return false
+	}
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+// InferDeclaredETagContentDigest returns the declared content-digest scheme for
+// an input record (such as JSONL reflow-input) when the source provider is S3
+// and the declared ETag is a strong 32-hex single-part MD5 token. Opaque,
+// non-S3, weak, multipart, or non-MD5 tokens return empty.
+func InferDeclaredETagContentDigest(providerID, etag string) string {
+	p := strings.TrimSpace(providerID)
+	if p == "" {
+		p = string(ProviderS3)
+	}
+	if p != string(ProviderS3) || !IsS3PlaintextMD5ETag(etag) {
+		return ""
+	}
+	return ETagDigestS3MD5
+}
 
 // Provider abstracts cloud storage listing operations.
 //
@@ -68,8 +122,19 @@ type ObjectSummary struct {
 	// Size is the object size in bytes.
 	Size int64
 
+	// SizeKnown reports whether the provider response explicitly supplied the
+	// object's byte length, distinguishing a measured 0-byte object from an
+	// omitted Size or Content-Length field.
+	SizeKnown bool
+
 	// ETag is the entity tag, typically an MD5 hash of the object.
 	ETag string
+
+	// ETagContentDigest names the cross-object plaintext content-digest scheme
+	// proven by the provider adapter for ETag (for example ETagDigestS3MD5), or
+	// empty when ETag is opaque, encrypted without plaintext MD5 equivalence,
+	// weak, multipart, or unverified.
+	ETagContentDigest string
 
 	// Revision is a provider-native immutable version or generation returned by
 	// LIST, when available. It is opaque outside the provider adapter.
@@ -115,6 +180,11 @@ type ObjectMeta struct {
 	// RestoreExpiry is the provider-reported restore expiry timestamp, when
 	// available.
 	RestoreExpiry *time.Time
+
+	// ServerSideEncryption is the provider-reported server-side encryption mode
+	// observed via HEAD/GET (for example AES256, aws:kms, aws:kms:dsse), when
+	// supplied.
+	ServerSideEncryption string
 }
 
 // ProviderType identifies a cloud storage provider.

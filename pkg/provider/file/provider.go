@@ -151,7 +151,7 @@ func (p *Provider) List(ctx context.Context, opts provider.ListOptions) (*provid
 		}
 		revision := fileVersionToken(st)
 		objects = append(objects, provider.ObjectSummary{
-			Key: k, Size: st.Size(), ETag: revision, Revision: revision, LastModified: st.ModTime(),
+			Key: k, Size: st.Size(), SizeKnown: st.Size() >= 0, ETag: revision, Revision: revision, LastModified: st.ModTime(),
 		})
 	}
 
@@ -177,7 +177,7 @@ func (p *Provider) Head(ctx context.Context, key string) (*provider.ObjectMeta, 
 	}
 
 	out := &provider.ObjectMeta{
-		ObjectSummary: provider.ObjectSummary{Key: strings.TrimPrefix(key, "/"), Size: st.Size(), ETag: fileVersionToken(st), LastModified: st.ModTime()},
+		ObjectSummary: provider.ObjectSummary{Key: strings.TrimPrefix(key, "/"), Size: st.Size(), SizeKnown: st.Size() >= 0, ETag: fileVersionToken(st), LastModified: st.ModTime()},
 		ContentType:   "",
 		Metadata:      nil,
 	}
@@ -218,6 +218,7 @@ func (p *Provider) GetObjectVersioned(ctx context.Context, key string) (io.ReadC
 		ObjectSummary: provider.ObjectSummary{
 			Key:          strings.TrimPrefix(key, "/"),
 			Size:         st.Size(),
+			SizeKnown:    st.Size() >= 0,
 			ETag:         fileVersionToken(st),
 			LastModified: st.ModTime(),
 		},
@@ -260,6 +261,7 @@ func (p *Provider) GetObjectRevision(ctx context.Context, key string, revision p
 	meta := provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{
 		Key:          strings.TrimPrefix(key, "/"),
 		Size:         st.Size(),
+		SizeKnown:    st.Size() >= 0,
 		ETag:         token,
 		Revision:     token,
 		LastModified: st.ModTime(),

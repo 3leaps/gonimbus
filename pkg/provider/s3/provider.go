@@ -187,12 +187,16 @@ func (p *Provider) List(ctx context.Context, opts provider.ListOptions) (*provid
 
 	objects := make([]provider.ObjectSummary, 0, len(output.Contents))
 	for _, obj := range output.Contents {
+		size, sizeKnown := s3MeasuredSize(obj.Size)
+		etag := cleanETag(aws.ToString(obj.ETag))
 		objects = append(objects, provider.ObjectSummary{
-			Key:          aws.ToString(obj.Key),
-			Size:         aws.ToInt64(obj.Size),
-			ETag:         cleanETag(aws.ToString(obj.ETag)),
-			LastModified: aws.ToTime(obj.LastModified),
-			StorageClass: string(obj.StorageClass),
+			Key:               aws.ToString(obj.Key),
+			Size:              size,
+			SizeKnown:         sizeKnown,
+			ETag:              etag,
+			ETagContentDigest: s3ListETagContentDigest(etag),
+			LastModified:      aws.ToTime(obj.LastModified),
+			StorageClass:      string(obj.StorageClass),
 		})
 	}
 
@@ -235,12 +239,16 @@ func (p *Provider) ListWithDelimiter(ctx context.Context, opts provider.ListWith
 
 	objects := make([]provider.ObjectSummary, 0, len(out.Contents))
 	for _, obj := range out.Contents {
+		size, sizeKnown := s3MeasuredSize(obj.Size)
+		etag := cleanETag(aws.ToString(obj.ETag))
 		objects = append(objects, provider.ObjectSummary{
-			Key:          aws.ToString(obj.Key),
-			Size:         aws.ToInt64(obj.Size),
-			ETag:         cleanETag(aws.ToString(obj.ETag)),
-			LastModified: aws.ToTime(obj.LastModified),
-			StorageClass: string(obj.StorageClass),
+			Key:               aws.ToString(obj.Key),
+			Size:              size,
+			SizeKnown:         sizeKnown,
+			ETag:              etag,
+			ETagContentDigest: s3ListETagContentDigest(etag),
+			LastModified:      aws.ToTime(obj.LastModified),
+			StorageClass:      string(obj.StorageClass),
 		})
 	}
 
@@ -312,21 +320,26 @@ func (p *Provider) Head(ctx context.Context, key string) (*provider.ObjectMeta, 
 		return nil, p.wrapError("Head", key, err)
 	}
 
+	headSize, headSizeKnown := s3MeasuredSize(output.ContentLength)
+	headETag := cleanETag(aws.ToString(output.ETag))
 	meta := &provider.ObjectMeta{
 		ObjectSummary: provider.ObjectSummary{
-			Key:          key,
-			Size:         aws.ToInt64(output.ContentLength),
-			ETag:         cleanETag(aws.ToString(output.ETag)),
-			Revision:     aws.ToString(output.VersionId),
-			LastModified: aws.ToTime(output.LastModified),
+			Key:               key,
+			Size:              headSize,
+			SizeKnown:         headSizeKnown,
+			ETag:              headETag,
+			ETagContentDigest: s3ObjectETagContentDigest(headETag, output.ServerSideEncryption, output.SSEKMSKeyId, output.SSECustomerAlgorithm),
+			Revision:          aws.ToString(output.VersionId),
+			LastModified:      aws.ToTime(output.LastModified),
 		},
-		Version:       aws.ToString(output.VersionId),
-		ContentType:   aws.ToString(output.ContentType),
-		Metadata:      output.Metadata,
-		StorageClass:  normalizeStorageClassString(string(output.StorageClass)),
-		ArchiveStatus: string(output.ArchiveStatus),
-		RestoreState:  parseRestoreState(aws.ToString(output.Restore), time.Now().UTC()),
-		RestoreExpiry: parseRestoreExpiry(aws.ToString(output.Restore)),
+		Version:              aws.ToString(output.VersionId),
+		ContentType:          aws.ToString(output.ContentType),
+		Metadata:             output.Metadata,
+		StorageClass:         normalizeStorageClassString(string(output.StorageClass)),
+		ArchiveStatus:        string(output.ArchiveStatus),
+		RestoreState:         parseRestoreState(aws.ToString(output.Restore), time.Now().UTC()),
+		RestoreExpiry:        parseRestoreExpiry(aws.ToString(output.Restore)),
+		ServerSideEncryption: string(output.ServerSideEncryption),
 	}
 
 	return meta, nil
@@ -394,21 +407,26 @@ func (p *Provider) HeadRevision(ctx context.Context, key string, revision provid
 		return nil, wrapped
 	}
 
+	headSize, headSizeKnown := s3MeasuredSize(output.ContentLength)
+	headETag := cleanETag(aws.ToString(output.ETag))
 	meta := &provider.ObjectMeta{
 		ObjectSummary: provider.ObjectSummary{
-			Key:          key,
-			Size:         aws.ToInt64(output.ContentLength),
-			ETag:         cleanETag(aws.ToString(output.ETag)),
-			Revision:     aws.ToString(output.VersionId),
-			LastModified: aws.ToTime(output.LastModified),
+			Key:               key,
+			Size:              headSize,
+			SizeKnown:         headSizeKnown,
+			ETag:              headETag,
+			ETagContentDigest: s3ObjectETagContentDigest(headETag, output.ServerSideEncryption, output.SSEKMSKeyId, output.SSECustomerAlgorithm),
+			Revision:          aws.ToString(output.VersionId),
+			LastModified:      aws.ToTime(output.LastModified),
 		},
-		Version:       aws.ToString(output.VersionId),
-		ContentType:   aws.ToString(output.ContentType),
-		Metadata:      output.Metadata,
-		StorageClass:  normalizeStorageClassString(string(output.StorageClass)),
-		ArchiveStatus: string(output.ArchiveStatus),
-		RestoreState:  parseRestoreState(aws.ToString(output.Restore), time.Now().UTC()),
-		RestoreExpiry: parseRestoreExpiry(aws.ToString(output.Restore)),
+		Version:              aws.ToString(output.VersionId),
+		ContentType:          aws.ToString(output.ContentType),
+		Metadata:             output.Metadata,
+		StorageClass:         normalizeStorageClassString(string(output.StorageClass)),
+		ArchiveStatus:        string(output.ArchiveStatus),
+		RestoreState:         parseRestoreState(aws.ToString(output.Restore), time.Now().UTC()),
+		RestoreExpiry:        parseRestoreExpiry(aws.ToString(output.Restore)),
+		ServerSideEncryption: string(output.ServerSideEncryption),
 	}
 	if revision.Kind == provider.RevisionETag && meta.ETag != cleanETag(revision.Value) {
 		return nil, &provider.ProviderError{
@@ -460,17 +478,22 @@ func (p *Provider) GetObjectVersioned(ctx context.Context, key string) (io.ReadC
 	if err != nil {
 		return nil, provider.ObjectMeta{}, p.wrapError("GetObjectVersioned", key, err)
 	}
+	verSize, verSizeKnown := s3MeasuredSize(out.ContentLength)
+	verETag := cleanETag(aws.ToString(out.ETag))
 	meta := provider.ObjectMeta{
 		ObjectSummary: provider.ObjectSummary{
-			Key:          key,
-			Size:         aws.ToInt64(out.ContentLength),
-			ETag:         cleanETag(aws.ToString(out.ETag)),
-			LastModified: aws.ToTime(out.LastModified),
+			Key:               key,
+			Size:              verSize,
+			SizeKnown:         verSizeKnown,
+			ETag:              verETag,
+			ETagContentDigest: s3ObjectETagContentDigest(verETag, out.ServerSideEncryption, out.SSEKMSKeyId, out.SSECustomerAlgorithm),
+			LastModified:      aws.ToTime(out.LastModified),
 		},
-		Version:      aws.ToString(out.VersionId),
-		ContentType:  aws.ToString(out.ContentType),
-		Metadata:     out.Metadata,
-		StorageClass: normalizeStorageClassString(string(out.StorageClass)),
+		Version:              aws.ToString(out.VersionId),
+		ContentType:          aws.ToString(out.ContentType),
+		Metadata:             out.Metadata,
+		StorageClass:         normalizeStorageClassString(string(out.StorageClass)),
+		ServerSideEncryption: string(out.ServerSideEncryption),
 	}
 	return out.Body, meta, nil
 }
@@ -529,18 +552,23 @@ func (p *Provider) GetObjectRevision(ctx context.Context, key string, revision p
 		}
 		return nil, provider.ObjectMeta{}, wrapped
 	}
+	getRevSize, getRevSizeKnown := s3MeasuredSize(out.ContentLength)
+	getRevETag := cleanETag(aws.ToString(out.ETag))
 	meta := provider.ObjectMeta{
 		ObjectSummary: provider.ObjectSummary{
-			Key:          key,
-			Size:         aws.ToInt64(out.ContentLength),
-			ETag:         cleanETag(aws.ToString(out.ETag)),
-			Revision:     aws.ToString(out.VersionId),
-			LastModified: aws.ToTime(out.LastModified),
+			Key:               key,
+			Size:              getRevSize,
+			SizeKnown:         getRevSizeKnown,
+			ETag:              getRevETag,
+			ETagContentDigest: s3ObjectETagContentDigest(getRevETag, out.ServerSideEncryption, out.SSEKMSKeyId, out.SSECustomerAlgorithm),
+			Revision:          aws.ToString(out.VersionId),
+			LastModified:      aws.ToTime(out.LastModified),
 		},
-		Version:      aws.ToString(out.VersionId),
-		ContentType:  aws.ToString(out.ContentType),
-		Metadata:     out.Metadata,
-		StorageClass: normalizeStorageClassString(string(out.StorageClass)),
+		Version:              aws.ToString(out.VersionId),
+		ContentType:          aws.ToString(out.ContentType),
+		Metadata:             out.Metadata,
+		StorageClass:         normalizeStorageClassString(string(out.StorageClass)),
+		ServerSideEncryption: string(out.ServerSideEncryption),
 	}
 	if revision.Kind == provider.RevisionETag && meta.ETag != cleanETag(revision.Value) {
 		_ = out.Body.Close()
@@ -1188,4 +1216,31 @@ func resolveRegion(cfgRegion, endpoint, sdkRegion string) string {
 
 	// S3-compatible: no default, provider may not need region
 	return ""
+}
+
+func s3MeasuredSize(ptr *int64) (int64, bool) {
+	if ptr == nil || *ptr < 0 {
+		return 0, false
+	}
+	return *ptr, true
+}
+
+func s3ListETagContentDigest(cleanedETag string) string {
+	if !provider.IsS3PlaintextMD5ETag(cleanedETag) {
+		return ""
+	}
+	return provider.ETagDigestS3MD5
+}
+
+func s3ObjectETagContentDigest(cleanedETag string, sse types.ServerSideEncryption, kmsKeyID, sseCustAlgo *string) string {
+	if !provider.IsS3PlaintextMD5ETag(cleanedETag) {
+		return ""
+	}
+	if sse != "" && sse != types.ServerSideEncryptionAes256 {
+		return ""
+	}
+	if aws.ToString(kmsKeyID) != "" || aws.ToString(sseCustAlgo) != "" {
+		return ""
+	}
+	return provider.ETagDigestS3MD5
 }

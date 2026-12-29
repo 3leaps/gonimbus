@@ -2644,9 +2644,9 @@ func TestTransferReflowCommand_CollisionConflictComparesBodiesForS3DestWhenETags
 }
 
 func TestTransferReflowCollisionDuplicateRejectsMultipartETagShortcut(t *testing.T) {
-	meta := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{ETag: `"abc123-2"`, Size: 12}}
+	meta := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{ETag: `"abc123-2"`, Size: 12, SizeKnown: true, ETagContentDigest: provider.ETagDigestS3MD5}}
 
-	require.False(t, isDuplicateCollision("s3", "s3", `"abc123-2"`, 12, meta))
+	require.False(t, isDuplicateCollision("s3", "s3", `"abc123-2"`, 12, true, meta))
 }
 
 func TestTransferReflowCommand_ParallelConflictRaceSkipModeFailsWaiters(t *testing.T) {
@@ -4945,17 +4945,31 @@ func newReflowMemoryProvider() *reflowMemoryProvider {
 	}
 }
 
+func memS3ETagDigest(etag, sse string) string {
+	if sse != "" && sse != "AES256" {
+		return ""
+	}
+	if etag == "" || reflowpkg.IsWeakCollisionETag(etag) || isMultipartCollisionETag(etag) {
+		return ""
+	}
+	return provider.ETagDigestS3MD5
+}
+
 func (p *reflowMemoryProvider) putFixture(key string, body string, etag string, lastModified time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.objects[key] = []byte(body)
-	p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(body)), ETag: etag, LastModified: lastModified}}
+	p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(body)), SizeKnown: true, ETag: etag, ETagContentDigest: memS3ETagDigest(etag, ""), LastModified: lastModified}}
 }
 
 func (p *reflowMemoryProvider) putFixtureWithMeta(key string, body string, etag string, lastModified time.Time, meta provider.ObjectMeta) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	meta.ObjectSummary = provider.ObjectSummary{Key: key, Size: int64(len(body)), ETag: etag, LastModified: lastModified}
+	digest := meta.ETagContentDigest
+	if digest == "" && (meta.ServerSideEncryption == "" || meta.ServerSideEncryption == "AES256") {
+		digest = memS3ETagDigest(etag, meta.ServerSideEncryption)
+	}
+	meta.ObjectSummary = provider.ObjectSummary{Key: key, Size: int64(len(body)), SizeKnown: true, ETag: etag, ETagContentDigest: digest, LastModified: lastModified}
 	p.objects[key] = []byte(body)
 	p.meta[key] = meta
 }
@@ -5220,7 +5234,8 @@ func (p *reflowMemoryProvider) PutObject(_ context.Context, key string, body io.
 	defer p.mu.Unlock()
 	p.putCalls = append(p.putCalls, key)
 	p.objects[key] = data
-	p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), ETag: "dest-" + key}}
+	etag := "dest-" + key
+	p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), SizeKnown: true, ETag: etag, ETagContentDigest: memS3ETagDigest(etag, "")}}
 	return nil
 }
 
@@ -5283,7 +5298,7 @@ func (p *reflowMemoryProvider) PutObjectConditional(_ context.Context, key strin
 		}
 		etag := "dest-" + key
 		p.objects[key] = data
-		p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), ETag: etag}}
+		p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), SizeKnown: true, ETag: etag, ETagContentDigest: memS3ETagDigest(etag, "")}}
 		return provider.PutResult{ETag: etag}, nil
 	}
 	if precond.IfMatchETag != nil {
@@ -5303,7 +5318,7 @@ func (p *reflowMemoryProvider) PutObjectConditional(_ context.Context, key strin
 		}
 		etag := "dest-" + key
 		p.objects[key] = data
-		p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), ETag: etag, LastModified: time.Now().UTC()}}
+		p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), SizeKnown: true, ETag: etag, ETagContentDigest: memS3ETagDigest(etag, ""), LastModified: time.Now().UTC()}}
 		return provider.PutResult{ETag: etag}, nil
 	}
 	return provider.PutResult{}, errors.New("unsupported test precondition")

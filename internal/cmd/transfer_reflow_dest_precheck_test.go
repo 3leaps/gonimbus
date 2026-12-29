@@ -681,8 +681,8 @@ func TestTransferReflowDestPrecheck_SizeEdgeCases(t *testing.T) {
 
 	t.Run("zero-byte source vs non-zero destination is never a precheck skip", func(t *testing.T) {
 		// Direct predicate proof even if a broken store returned emptyMD5 on a 4-byte object:
-		forgedFourByteMeta := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: "data/source/zero.xml", Size: 4, ETag: emptyMD5}}
-		require.False(t, reflowpkg.IsPrecheckDuplicateMatch("s3", "s3", emptyMD5, 0, true, forgedFourByteMeta))
+		forgedFourByteMeta := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: "data/source/zero.xml", Size: 4, SizeKnown: true, ETag: emptyMD5, ETagContentDigest: provider.ETagDigestS3MD5}}
+		require.False(t, reflowpkg.IsPrecheckDuplicateMatch("s3", "s3", emptyMD5, provider.ETagDigestS3MD5, 0, true, forgedFourByteMeta))
 
 		const fourByteETag = "8d777f385d3dfec8815d20f7496026dc"
 		for _, execPath := range []string{reflowpkg.ExecutionPathEngine, reflowpkg.ExecutionPathCLIPool} {
@@ -1123,9 +1123,9 @@ func TestTransferReflowDestPrecheck_WeakMalformedETagsFallbackZeroGrowthVersionP
 			"etag\x00ctrl",
 		}
 		for _, tag := range badETags {
-			dstMeta := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: "data/k", Size: 7, ETag: tag}}
-			require.False(t, reflowpkg.CanPrecheckDestinationMetadata("s3", "s3", tag, 7, true, false, false), "must reject %q", tag)
-			require.False(t, reflowpkg.IsPrecheckDuplicateMatch("s3", "s3", tag, 7, true, dstMeta), "must reject %q", tag)
+			dstMeta := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: "data/k", Size: 7, SizeKnown: true, ETag: tag, ETagContentDigest: provider.ETagDigestS3MD5}}
+			require.False(t, reflowpkg.CanPrecheckDestinationMetadata("s3", "s3", tag, provider.InferDeclaredETagContentDigest("s3", tag), 7, true, false, false), "must reject %q", tag)
+			require.False(t, reflowpkg.IsPrecheckDuplicateMatch("s3", "s3", tag, provider.InferDeclaredETagContentDigest("s3", tag), 7, true, dstMeta), "must reject %q", tag)
 		}
 
 		// End-to-end dual-path check with identical weak ETags and differing payload bodies:
@@ -1281,6 +1281,145 @@ func TestTransferReflowDestPrecheck_WeakMalformedETagsFallbackZeroGrowthVersionP
 			cpMsg := readCheckpointErrorMessage(t, env.checkpointPath)
 			require.NotContains(t, cpMsg, secretTok)
 			require.NotContains(t, cpMsg, secretSig)
+		}
+	})
+
+	t.Run("equal-token SSE-KMS destination objects refuse ETag shortcut and verify bodies", func(t *testing.T) {
+		const (
+			sameKMSETag = "11111111111111111111111111111111"
+			bodyA       = "identical-len-a"
+			bodyB       = "different-len-b"
+		)
+		for _, execPath := range []string{reflowpkg.ExecutionPathEngine, reflowpkg.ExecutionPathCLIPool} {
+			// 1. Equal 32-hex ETag + SSE-KMS + DIFFERENT body -> must NOT skip as duplicate; must detect conflict!
+			envConflict := newPrecheckDualEnv(t)
+			envConflict.src.putFixture("source/kms-conflict.bin", bodyA, sameKMSETag, modTime)
+			envConflict.dst.putFixtureWithMeta("data/source/kms-conflict.bin", bodyB, sameKMSETag, modTime, provider.ObjectMeta{
+				ServerSideEncryption: "aws:kms",
+			})
+
+			stdoutConflict, errConflict := envConflict.runPath(t, execPath,
+				reflowInputLine("source/kms-conflict.bin", sameKMSETag, int64(len(bodyA)), "", "")+"\n",
+				"--dest-precheck", "head",
+			)
+			require.Error(t, errConflict, "equal SSE-KMS token on differing bodies must never skip")
+			recConflict := soleTerminalReflowRecord(t, stdoutConflict)
+			require.Equal(t, "failed", recConflict.Status)
+			require.Equal(t, expectedSkipModeConflictReason(execPath), recConflict.Reason)
+			sumsConflict := decodeJSONLines[reflowpkg.SummaryRecord](t, stdoutConflict, reflowpkg.SummaryRecordType)
+			require.Zero(t, int64Val(sumsConflict[0].PrecheckSkips))
+
+			// 2. Equal 32-hex ETag + SSE-KMS + IDENTICAL body -> refuses head_precheck, verifies via body read!
+			envDup := newPrecheckDualEnv(t)
+			envDup.src.putFixture("source/kms-dup.bin", bodyA, sameKMSETag, modTime)
+			envDup.dst.putFixtureWithMeta("data/source/kms-dup.bin", bodyA, sameKMSETag, modTime, provider.ObjectMeta{
+				ServerSideEncryption: "aws:kms",
+			})
+
+			stdoutDup, errDup := envDup.runPath(t, execPath,
+				reflowInputLine("source/kms-dup.bin", sameKMSETag, int64(len(bodyA)), "", "")+"\n",
+				"--dest-precheck", "head",
+			)
+			require.NoError(t, errDup)
+			recDup := soleTerminalReflowRecord(t, stdoutDup)
+			require.Equal(t, "skipped", recDup.Status)
+			require.Equal(t, "collision.duplicate", recDup.Reason)
+			require.Equal(t, "ifabsent_then_head", recDup.Collision.DecisionPath)
+			require.GreaterOrEqual(t, envDup.src.totalGetCalls(), 1, "SSE-KMS must verify body bytes even when ETag strings match")
+			sumsDup := decodeJSONLines[reflowpkg.SummaryRecord](t, stdoutDup, reflowpkg.SummaryRecordType)
+			require.Zero(t, int64Val(sumsDup[0].PrecheckSkips))
+		}
+	})
+
+	t.Run("GCS opaque resource ETags never short-circuit across objects", func(t *testing.T) {
+		const gcsOpaqueOrHexETag = "11111111111111111111111111111111"
+		gcsMeta := &provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{
+			Key:       "data/source/gcs.bin",
+			Size:      7,
+			SizeKnown: true,
+			ETag:      gcsOpaqueOrHexETag,
+			// GCS adapter leaves ETagContentDigest empty.
+		}}
+		require.False(t, reflowpkg.CanPrecheckDestinationMetadata("gcs", "gcs", gcsOpaqueOrHexETag, provider.InferDeclaredETagContentDigest("gcs", gcsOpaqueOrHexETag), 7, true, false, false))
+		require.False(t, reflowpkg.IsPrecheckDuplicateMatch("gcs", "gcs", gcsOpaqueOrHexETag, provider.ETagDigestS3MD5, 7, true, gcsMeta))
+	})
+
+	t.Run("omitted size on positional LIST or destination HEAD is never treated as measured zero", func(t *testing.T) {
+		const emptyMD5 = "d41d8cd98f00b204e9800998ecf8427e"
+		zero := int64(0)
+
+		for _, execPath := range []string{reflowpkg.ExecutionPathEngine, reflowpkg.ExecutionPathCLIPool} {
+			// 1. Measured 0-byte source vs destination HEAD with omitted Content-Length (Size=0, SizeKnown=false):
+			// must NOT precheck-skip and must NOT record an unmeasured 0 as dest_size_observed on conflict!
+			envHeadOmitted := newPrecheckDualEnv(t)
+			envHeadOmitted.src.putFixture("source/zero.bin", "", emptyMD5, modTime)
+			envHeadOmitted.dst.putFixture("data/source/zero.bin", "non-empty", "99999999999999999999999999999999", modTime)
+			envHeadOmitted.dst.onHeadHook = func(key string, _ int) (*provider.ObjectMeta, error, bool) {
+				if key == "data/source/zero.bin" {
+					return &provider.ObjectMeta{
+						ObjectSummary: provider.ObjectSummary{
+							Key:               key,
+							Size:              0,
+							SizeKnown:         false, // omitted Content-Length
+							ETag:              emptyMD5,
+							ETagContentDigest: provider.ETagDigestS3MD5,
+						},
+					}, nil, true
+				}
+				return nil, nil, false
+			}
+
+			input := reflowInputLineFull("source/zero.bin", "source/zero.bin", emptyMD5, &zero, "2026-01-15T20:53:44Z") + "\n"
+			stdout, err := envHeadOmitted.runPath(t, execPath, input, "--dest-precheck", "head")
+			require.Error(t, err, "omitted destination Content-Length must fall back to guarded path and detect body mismatch")
+			rec := soleTerminalReflowRecord(t, stdout)
+			require.Equal(t, "failed", rec.Status)
+			require.NotNil(t, rec.Collision)
+			require.Nil(t, rec.Collision.DestSizeObserved, "omitted destination Content-Length must not be recorded as observed zero")
+			sums := decodeJSONLines[reflowpkg.SummaryRecord](t, stdout, reflowpkg.SummaryRecordType)
+			require.Equal(t, int64(1), int64Val(sums[0].Prechecks))
+			require.Zero(t, int64Val(sums[0].PrecheckSkips))
+
+			// 2. Positional LIST with omitted Size (Size=0, SizeKnown=false) against 0-byte destination:
+			// must NOT enter zero-byte head_precheck!
+			envListOmitted := newPrecheckDualEnv(t)
+			envListOmitted.src.listPageSize = 10
+			envListOmitted.src.objects["source/listed-omitted.bin"] = []byte("actual-body")
+			envListOmitted.src.meta["source/listed-omitted.bin"] = provider.ObjectMeta{
+				ObjectSummary: provider.ObjectSummary{
+					Key:               "source/listed-omitted.bin",
+					Size:              0,
+					SizeKnown:         false, // omitted LIST <Size>
+					ETag:              emptyMD5,
+					ETagContentDigest: provider.ETagDigestS3MD5,
+					LastModified:      modTime,
+				},
+			}
+			// Make optional source HEAD fail so listed metadata remains decisive:
+			envListOmitted.src.onHeadHook = func(key string, _ int) (*provider.ObjectMeta, error, bool) {
+				if key == "source/listed-omitted.bin" {
+					return nil, errors.New("optional head unavailable"), true
+				}
+				return nil, nil, false
+			}
+			envListOmitted.dst.putFixture("data/listed-omitted.bin", "", emptyMD5, modTime)
+
+			posArgs := []string{
+				"s3://source-bucket/source/",
+				"--dest", "s3://dest-bucket/data/",
+				"--rewrite-from", "source/{name}",
+				"--rewrite-to", "{name}",
+				"--checkpoint", filepath.Join(t.TempDir(), "pos.db"),
+				"--dest-precheck", "head",
+			}
+			if execPath == reflowpkg.ExecutionPathCLIPool {
+				posArgs = append(posArgs, poolRoute...)
+			}
+			stdoutList, errList := runTransferReflowRawStdin(t, "", posArgs...)
+			require.Error(t, errList, "omitted LIST size on non-empty body against 0-byte dest must not precheck-skip as 0==0")
+			sumsList := decodeJSONLines[reflowpkg.SummaryRecord](t, stdoutList, reflowpkg.SummaryRecordType)
+			require.Zero(t, int64Val(sumsList[0].Prechecks), "omitted LIST size must be ineligible for head_precheck")
+			require.Zero(t, int64Val(sumsList[0].PrecheckSkips))
 		}
 	})
 }

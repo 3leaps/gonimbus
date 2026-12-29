@@ -898,9 +898,9 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 		}
 		return match
 	}
-	retryProbeCompare := func(ctx context.Context, src provider.Provider, dst provider.Provider, srcKey, dstKey string, sourceProvider, destProvider, srcETag string, srcSize int64, dstMeta *provider.ObjectMeta, revision *provider.SourceRevision, expectedSourceETag string) (bool, error) {
+	retryProbeCompare := func(ctx context.Context, src provider.Provider, dst provider.Provider, srcKey, dstKey string, sourceProvider, destProvider, srcETag string, srcSize int64, srcSizeKnown bool, dstMeta *provider.ObjectMeta, revision *provider.SourceRevision, expectedSourceETag string) (bool, error) {
 		return reflowprobe.Run(ctx, concurrencyLimiter, func(ctx context.Context) (bool, error) {
-			return isDuplicateCollisionForReflow(ctx, src, dst, srcKey, dstKey, sourceProvider, destProvider, srcETag, srcSize, dstMeta, revision, expectedSourceETag)
+			return isDuplicateCollisionForReflow(ctx, src, dst, srcKey, dstKey, sourceProvider, destProvider, srcETag, srcSize, srcSizeKnown, dstMeta, revision, expectedSourceETag)
 		})
 	}
 	recordFatalReflowError := func(err error) bool {
@@ -1133,6 +1133,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 				}
 
 				listedETag := task.SourceETag
+				listedETagDigest := task.SourceETagDigest
 				listedSize := task.SourceSize
 				listedSizeKnown := task.SourceSizeKnown
 				var sourceChangedObserved bool
@@ -1148,12 +1149,15 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 					!mandatorySourceHead &&
 					listedSizeKnown &&
 					listedSize == 0 &&
-					reflowpkg.CanPrecheckDestinationMetadata(task.SourceProvider, destSpec.Provider, listedETag, listedSize, listedSizeKnown, false, hasVersionPin)
+					reflowpkg.CanPrecheckDestinationMetadata(task.SourceProvider, destSpec.Provider, listedETag, listedETagDigest, listedSize, listedSizeKnown, false, hasVersionPin)
 				if hasVersionPin {
 					if mandatorySourceHead {
 						meta, err := retryProbeHeadRevision(ctx, src, task.SourceKey, *sourceRevision)
 						if err == nil {
 							sourceMeta = meta
+							if meta.ETagContentDigest == "" {
+								listedETagDigest = ""
+							}
 							if expectedETag != "" && meta.ETag != "" && reflowpkg.NormalizeETagForCompare(meta.ETag) != reflowpkg.NormalizeETagForCompare(expectedETag) {
 								noteRunError(provider.ErrSourceChanged)
 								match := &reflowpkg.SourceMatchInfo{
@@ -1172,11 +1176,13 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 								writeReflowRecord(ctx, rec)
 								continue
 							}
-							if (listedETag != "" && meta.ETag != "" && reflowpkg.NormalizeETagForCompare(meta.ETag) != reflowpkg.NormalizeETagForCompare(listedETag)) || (listedSizeKnown && meta.Size != listedSize) {
+							if (listedETag != "" && meta.ETag != "" && reflowpkg.NormalizeETagForCompare(meta.ETag) != reflowpkg.NormalizeETagForCompare(listedETag)) || (listedSizeKnown && (!meta.SizeKnown || meta.Size != listedSize)) {
 								sourceChangedObserved = true
 							}
-							srcSize = meta.Size
-							srcSizeKnown = true
+							if meta.SizeKnown {
+								srcSize = meta.Size
+								srcSizeKnown = true
+							}
 							if !meta.LastModified.IsZero() {
 								task.SourceLastMod = meta.LastModified
 							}
@@ -1202,6 +1208,9 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 					meta, err := retryProbeHead(ctx, src, task.SourceKey)
 					if err == nil {
 						sourceMeta = meta
+						if meta.ETagContentDigest == "" {
+							listedETagDigest = ""
+						}
 						if reflowRequireSourceMatch && expectedETag != "" && meta.ETag != "" && reflowpkg.NormalizeETagForCompare(meta.ETag) != reflowpkg.NormalizeETagForCompare(expectedETag) {
 							noteRunError(provider.ErrSourceChanged)
 							match := &reflowpkg.SourceMatchInfo{
@@ -1219,14 +1228,16 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 							writeReflowRecord(ctx, rec)
 							continue
 						}
-						if (listedETag != "" && meta.ETag != "" && reflowpkg.NormalizeETagForCompare(meta.ETag) != reflowpkg.NormalizeETagForCompare(listedETag)) || (listedSizeKnown && meta.Size != listedSize) {
+						if (listedETag != "" && meta.ETag != "" && reflowpkg.NormalizeETagForCompare(meta.ETag) != reflowpkg.NormalizeETagForCompare(listedETag)) || (listedSizeKnown && (!meta.SizeKnown || meta.Size != listedSize)) {
 							sourceChangedObserved = true
 						}
 						if !bindingApplied {
 							srcETag = meta.ETag
 						}
-						srcSize = meta.Size
-						srcSizeKnown = true
+						if meta.SizeKnown {
+							srcSize = meta.Size
+							srcSizeKnown = true
+						}
 						if !meta.LastModified.IsZero() {
 							task.SourceLastMod = meta.LastModified
 						}
@@ -1360,7 +1371,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 					dstMeta, headErr := retryProbeHead(ctx, dst, dstKey)
 					if headErr == nil {
 						kind := collisionConflict
-						if isDuplicateCollision(task.SourceProvider, destSpec.Provider, srcETag, srcSize, dstMeta) {
+						if isDuplicateCollision(task.SourceProvider, destSpec.Provider, srcETag, srcSize, srcSizeKnown, dstMeta) {
 							kind = collisionDuplicate
 						}
 						collision = newCollisionInfo(kind, dstMeta, decisionOverwrite)
@@ -1408,8 +1419,10 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 							if !bindingApplied {
 								srcETag = meta.ETag
 							}
-							srcSize = meta.Size
-							srcSizeKnown = true
+							if meta.SizeKnown {
+								srcSize = meta.Size
+								srcSizeKnown = true
+							}
 							if !meta.LastModified.IsZero() {
 								task.SourceLastMod = meta.LastModified
 							}
@@ -1445,12 +1458,12 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 							var precheckResolved bool
 							var precheckSkip bool
 							var precheckFail error
-							if destPrecheckMode == reflowpkg.DestPrecheckHead && reflowpkg.CanPrecheckDestinationMetadata(task.SourceProvider, destSpec.Provider, listedETag, listedSize, listedSizeKnown, sourceChangedObserved, hasVersionPin) {
+							if destPrecheckMode == reflowpkg.DestPrecheckHead && reflowpkg.CanPrecheckDestinationMetadata(task.SourceProvider, destSpec.Provider, listedETag, listedETagDigest, listedSize, listedSizeKnown, sourceChangedObserved, hasVersionPin) {
 								stats.recordPrecheck()
 								dstMeta, headErr := retryProbeHead(ctx, dst, dstKey)
 								switch {
 								case headErr == nil:
-									if reflowpkg.IsPrecheckDuplicateMatch(task.SourceProvider, destSpec.Provider, listedETag, listedSize, listedSizeKnown, dstMeta) {
+									if reflowpkg.IsPrecheckDuplicateMatch(task.SourceProvider, destSpec.Provider, listedETag, listedETagDigest, listedSize, listedSizeKnown, dstMeta) {
 										gate.observed = true
 										if markErr := state.MarkDestKeyObserved(ctx, dstKey); markErr != nil {
 											checkpointWriteFailed(markErr)
@@ -1609,7 +1622,7 @@ func runTransferReflowWithRunID(cmd *cobra.Command, args []string, runID string)
 							_ = emitReflowError(context.Background(), w, task.SourceKey, "destination head failed after collision", headErr, map[string]any{"source_uri": srcAuditURI, "dest_uri": dstURI})
 							continue
 						}
-						dup, dupErr := retryProbeCompare(ctx, src, dst, task.SourceKey, dstKey, task.SourceProvider, destSpec.Provider, srcETag, srcSize, dstMeta, sourceRevision, expectedSourceETag)
+						dup, dupErr := retryProbeCompare(ctx, src, dst, task.SourceKey, dstKey, task.SourceProvider, destSpec.Provider, srcETag, srcSize, srcSizeKnown, dstMeta, sourceRevision, expectedSourceETag)
 						if dupErr != nil {
 							if recordFatalReflowError(dupErr) {
 								continue

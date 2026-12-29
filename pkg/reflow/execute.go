@@ -706,20 +706,21 @@ func persistThenDispatchBatch(
 // listedObjectInput builds the planned input for one listed object.
 //
 // The object URI is the item's own exact address — the value that becomes its
-// checkpoint authority — and never the selector it was listed under. Size is
-// marked known because List measured it, so a listed zero-byte object is a
-// measured zero rather than the unknown-size sentinel.
+// checkpoint authority — and never the selector it was listed under. Size and
+// ETag digest comparability preserve the adapter's positive evidence so an
+// omitted Size field is never misread as a measured zero-byte object.
 func listedObjectInput(parsed *uri.ObjectURI, obj provider.ObjectSummary) reflowInput {
 	return reflowInput{
-		SourceProvider:  parsed.Provider,
-		SourceBucket:    parsed.Bucket,
-		SourceURI:       fmt.Sprintf("%s://%s/%s", parsed.Provider, parsed.Bucket, obj.Key),
-		SourceKey:       obj.Key,
-		SourceETag:      obj.ETag,
-		SourceSize:      obj.Size,
-		SourceSizeKnown: true,
-		SourceLastMod:   obj.LastModified,
-		RoutingClass:    "normal",
+		SourceProvider:   parsed.Provider,
+		SourceBucket:     parsed.Bucket,
+		SourceURI:        fmt.Sprintf("%s://%s/%s", parsed.Provider, parsed.Bucket, obj.Key),
+		SourceKey:        obj.Key,
+		SourceETag:       obj.ETag,
+		SourceETagDigest: obj.ETagContentDigest,
+		SourceSize:       obj.Size,
+		SourceSizeKnown:  obj.SizeKnown && obj.Size >= 0,
+		SourceLastMod:    obj.LastModified,
+		RoutingClass:     "normal",
 	}
 }
 
@@ -1573,6 +1574,7 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 	}
 
 	listedETag := in.SourceETag
+	listedETagDigest := in.SourceETagDigest
 	listedSize := in.SourceSize
 	listedSizeKnown := in.SourceSizeKnown
 	var sourceChangedObserved bool
@@ -1604,13 +1606,16 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 		!mandatorySourceHead &&
 		listedSizeKnown &&
 		listedSize == 0 &&
-		CanPrecheckDestinationMetadata(in.SourceProvider, layout.ProviderID, listedETag, listedSize, listedSizeKnown, false, hasVersionPin)
+		CanPrecheckDestinationMetadata(in.SourceProvider, layout.ProviderID, listedETag, listedETagDigest, listedSize, listedSizeKnown, false, hasVersionPin)
 	if hasVersionPin {
 		if mandatorySourceHead {
 			meta, err := limitedHeadRevision(ctx, limiter, stages, sourceProvider, in.SourceKey, in.SourceRevision)
 			switch {
 			case err == nil:
 				sourceMeta = meta
+				if meta.ETagContentDigest == "" {
+					listedETagDigest = ""
+				}
 				if expectedETag != "" && meta.ETag != "" && NormalizeETagForCompare(meta.ETag) != NormalizeETagForCompare(expectedETag) {
 					match := &SourceMatchInfo{
 						ExpectedETag:      SafeReceiptHandle(expectedETag),
@@ -1620,11 +1625,13 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 					}
 					return r.recordObjectErrorWithMatch(ctx, stats, in.withSourceMeta(expectedETag, sourceSize), destURI, destKey, "source changed before copy", provider.ErrSourceChanged, map[string]any{"source_uri": sourceURI, "dest_uri": destURI}, nil, match)
 				}
-				if (listedETag != "" && meta.ETag != "" && NormalizeETagForCompare(meta.ETag) != NormalizeETagForCompare(listedETag)) || (listedSizeKnown && meta.Size != listedSize) {
+				if (listedETag != "" && meta.ETag != "" && NormalizeETagForCompare(meta.ETag) != NormalizeETagForCompare(listedETag)) || (listedSizeKnown && (!meta.SizeKnown || meta.Size != listedSize)) {
 					sourceChangedObserved = true
 				}
-				sourceSize = meta.Size
-				sourceSizeKnown = true
+				if meta.SizeKnown {
+					sourceSize = meta.Size
+					sourceSizeKnown = true
+				}
 				if !meta.LastModified.IsZero() {
 					sourceLastMod = meta.LastModified
 				}
@@ -1652,6 +1659,9 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 		switch {
 		case err == nil:
 			sourceMeta = meta
+			if meta.ETagContentDigest == "" {
+				listedETagDigest = ""
+			}
 			if bindingRequired && expectedETag != "" && meta.ETag != "" && NormalizeETagForCompare(meta.ETag) != NormalizeETagForCompare(expectedETag) {
 				match := &SourceMatchInfo{
 					ExpectedETag:      SafeReceiptHandle(expectedETag),
@@ -1660,14 +1670,16 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 				}
 				return r.recordObjectErrorWithMatch(ctx, stats, in.withSourceMeta(expectedETag, sourceSize), destURI, destKey, "source changed before copy", provider.ErrSourceChanged, map[string]any{"source_uri": sourceURI, "dest_uri": destURI}, nil, match)
 			}
-			if (listedETag != "" && meta.ETag != "" && NormalizeETagForCompare(meta.ETag) != NormalizeETagForCompare(listedETag)) || (listedSizeKnown && meta.Size != listedSize) {
+			if (listedETag != "" && meta.ETag != "" && NormalizeETagForCompare(meta.ETag) != NormalizeETagForCompare(listedETag)) || (listedSizeKnown && (!meta.SizeKnown || meta.Size != listedSize)) {
 				sourceChangedObserved = true
 			}
 			if !bindingApplied {
 				sourceETag = meta.ETag
 			}
-			sourceSize = meta.Size
-			sourceSizeKnown = true // a successful HEAD measures the size
+			if meta.SizeKnown {
+				sourceSize = meta.Size
+				sourceSizeKnown = true
+			}
 			if !meta.LastModified.IsZero() {
 				sourceLastMod = meta.LastModified
 			}
@@ -1714,6 +1726,7 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 	copyInput.SourceLastMod = sourceLastMod
 	copyInput.SourceSizeKnown = sourceSizeKnown
 	copyInput.ListedETag = listedETag
+	copyInput.ListedETagDigest = listedETagDigest
 	copyInput.ListedSize = listedSize
 	copyInput.ListedSizeKnown = listedSizeKnown
 	copyInput.SourceChangedObserved = sourceChangedObserved
@@ -1748,8 +1761,10 @@ func (r *Runner) copyAndEmit(ctx context.Context, sourceProvider provider.Provid
 			if !bindingApplied {
 				sourceETag = meta.ETag
 			}
-			sourceSize = meta.Size
-			sourceSizeKnown = true
+			if meta.SizeKnown {
+				sourceSize = meta.Size
+				sourceSizeKnown = true
+			}
 			if !meta.LastModified.IsZero() {
 				sourceLastMod = meta.LastModified
 				in.SourceLastMod = sourceLastMod
@@ -1961,12 +1976,12 @@ func (r *Runner) copyWithCollision(ctx context.Context, src provider.Provider, l
 		return nil
 	}
 
-	if r.destPrecheckHeadEnabled() && CanPrecheckDestinationMetadata(in.SourceProvider, layout.ProviderID, in.ListedETag, in.ListedSize, in.ListedSizeKnown, in.SourceChangedObserved, in.HasNativeVersionPin) {
+	if r.destPrecheckHeadEnabled() && CanPrecheckDestinationMetadata(in.SourceProvider, layout.ProviderID, in.ListedETag, in.ListedETagDigest, in.ListedSize, in.ListedSizeKnown, in.SourceChangedObserved, in.HasNativeVersionPin) {
 		stats.recordPrecheck()
 		dstMeta, headErr := limitedHead(ctx, limiter, stages, dst, destKey)
 		switch {
 		case headErr == nil:
-			if IsPrecheckDuplicateMatch(in.SourceProvider, layout.ProviderID, in.ListedETag, in.ListedSize, in.ListedSizeKnown, dstMeta) {
+			if IsPrecheckDuplicateMatch(in.SourceProvider, layout.ProviderID, in.ListedETag, in.ListedETagDigest, in.ListedSize, in.ListedSizeKnown, dstMeta) {
 				markErr := markObserved()
 				release()
 				if markErr != nil {
@@ -2070,7 +2085,7 @@ func (r *Runner) copyUnconditionalOverwrite(ctx context.Context, src provider.Pr
 	switch {
 	case headErr == nil:
 		kind := collisionConflict
-		if isDuplicateCollision(in.SourceProvider, layout.ProviderID, in.SourceETag, in.SourceSize, dstMeta) {
+		if isDuplicateCollision(in.SourceProvider, layout.ProviderID, in.SourceETag, in.SourceSize, in.SourceSizeKnown, dstMeta) {
 			kind = collisionDuplicate
 		}
 		collision = newCollisionInfo(kind, dstMeta, decisionOverwrite)
@@ -2094,7 +2109,7 @@ func (r *Runner) handleExistingDestination(ctx context.Context, src provider.Pro
 	}
 	probeStart := time.Now()
 	duplicate, err := reflowprobe.Run(ctx, limiter, func(ctx context.Context) (bool, error) {
-		return isDuplicateCollisionForReflow(ctx, src, r.cfg.Destination.Provider, in.SourceKey, destKey, in.SourceProvider, layout.ProviderID, in.SourceETag, in.SourceSize, dstMeta, compareRev, dualExpectedSourceETag(in))
+		return isDuplicateCollisionForReflow(ctx, src, r.cfg.Destination.Provider, in.SourceKey, destKey, in.SourceProvider, layout.ProviderID, in.SourceETag, in.SourceSize, in.SourceSizeKnown, dstMeta, compareRev, dualExpectedSourceETag(in))
 	})
 	stages.recordCollisionProbe(time.Since(probeStart))
 	if err != nil {

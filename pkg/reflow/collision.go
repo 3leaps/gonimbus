@@ -41,9 +41,11 @@ const (
 func newCollisionInfo(kind string, destMeta *provider.ObjectMeta, decisionPath string) *CollisionInfo {
 	info := &CollisionInfo{Kind: kind, DecisionPath: decisionPath}
 	if destMeta != nil {
-		size := destMeta.Size
 		info.DestETagObserved = SafeReceiptHandle(destMeta.ETag)
-		info.DestSizeObserved = &size
+		if destMeta.SizeKnown || destMeta.Size > 0 {
+			size := destMeta.Size
+			info.DestSizeObserved = &size
+		}
 	}
 	return info
 }
@@ -104,16 +106,19 @@ func NewPrecheckCollisionInfo(kind, listedETag string, listedSize int64, destMet
 }
 
 // CanPrecheckDestinationMetadata reports whether an input item carries
-// trustworthy, comparable listed/input metadata eligible for --dest-precheck
-// head. Unknown sizes, empty, weak, malformed, or multipart ETags,
-// non-comparable provider pairs, native version pins, and items where a
-// mandatory source HEAD already saw the source change must take the standard
-// copy/collision path instead.
-func CanPrecheckDestinationMetadata(sourceProvider, destProvider, listedETag string, listedSize int64, listedSizeKnown, sourceChangedObserved, hasNativeVersionPin bool) bool {
+// trustworthy, provider-backed comparable listed/input metadata eligible for
+// --dest-precheck head. Unknown sizes, empty, weak, malformed, multipart, or
+// non-MD5 ETags, missing content-digest evidence, non-S3 provider pairs, native
+// version pins, and items where a mandatory source HEAD already saw the source
+// change must take the standard copy/collision path instead.
+func CanPrecheckDestinationMetadata(sourceProvider, destProvider, listedETag, listedETagDigest string, listedSize int64, listedSizeKnown, sourceChangedObserved, hasNativeVersionPin bool) bool {
 	if sourceChangedObserved || hasNativeVersionPin || !listedSizeKnown || listedSize < 0 {
 		return false
 	}
 	if !collisionETagsComparable(sourceProvider, destProvider) {
+		return false
+	}
+	if listedETagDigest != provider.ETagDigestS3MD5 || !provider.IsS3PlaintextMD5ETag(listedETag) {
 		return false
 	}
 	_, ok := normalizeStrongPrecheckETag(listedETag)
@@ -121,15 +126,22 @@ func CanPrecheckDestinationMetadata(sourceProvider, destProvider, listedETag str
 }
 
 // IsPrecheckDuplicateMatch reports whether destination HEAD metadata proves
-// equality against the listed source size and strong single-part ETag. Unlike
-// post-PUT isDuplicateCollision, sizes <= 0 are never treated as wildcards:
-// both sizes must be known (>= 0) and equal (0 matches only 0), and both ETags
-// must be strong, receipt-safe, non-multipart validators.
-func IsPrecheckDuplicateMatch(sourceProvider, destProvider, listedETag string, listedSize int64, listedSizeKnown bool, destMeta *provider.ObjectMeta) bool {
-	if destMeta == nil || destMeta.Size < 0 || !listedSizeKnown || listedSize < 0 || listedSize != destMeta.Size {
+// equality against the listed source size and S3 single-part plaintext MD5
+// ETag. Both sizes must carry positive adapter presence (listedSizeKnown and
+// destMeta.SizeKnown, >= 0, 0 matching only 0), and both sides must carry
+// provider-backed ETagDigestS3MD5 evidence (excluding GCS opaque generation
+// ETags and S3 SSE-KMS / SSE-C tokens).
+func IsPrecheckDuplicateMatch(sourceProvider, destProvider, listedETag, listedETagDigest string, listedSize int64, listedSizeKnown bool, destMeta *provider.ObjectMeta) bool {
+	if destMeta == nil || !destMeta.SizeKnown || destMeta.Size < 0 || !listedSizeKnown || listedSize < 0 || listedSize != destMeta.Size {
 		return false
 	}
 	if !collisionETagsComparable(sourceProvider, destProvider) {
+		return false
+	}
+	if listedETagDigest != provider.ETagDigestS3MD5 || destMeta.ETagContentDigest != provider.ETagDigestS3MD5 {
+		return false
+	}
+	if !provider.IsS3PlaintextMD5ETag(listedETag) || !provider.IsS3PlaintextMD5ETag(destMeta.ETag) {
 		return false
 	}
 	normSrc, okSrc := normalizeStrongPrecheckETag(listedETag)
@@ -185,8 +197,8 @@ func IsWeakCollisionETag(etag string) bool {
 	return len(unquoted) >= 2 && (unquoted[:2] == "W/" || unquoted[:2] == "w/")
 }
 
-func isDuplicateCollision(sourceProvider, destProvider, sourceETag string, sourceSize int64, destMeta *provider.ObjectMeta) bool {
-	if !collisionETagsComparable(sourceProvider, destProvider) || destMeta == nil || sourceETag == "" || destMeta.ETag == "" || sourceETag != destMeta.ETag {
+func isDuplicateCollision(sourceProvider, destProvider, sourceETag string, sourceSize int64, sourceSizeKnown bool, destMeta *provider.ObjectMeta) bool {
+	if !collisionETagsComparable(sourceProvider, destProvider) || destMeta == nil || !sourceSizeKnown || !destMeta.SizeKnown || sourceSize < 0 || destMeta.Size < 0 || destMeta.ETagContentDigest != provider.ETagDigestS3MD5 || sourceETag == "" || destMeta.ETag == "" || sourceETag != destMeta.ETag {
 		return false
 	}
 	if IsWeakCollisionETag(sourceETag) || IsWeakCollisionETag(destMeta.ETag) {
@@ -195,7 +207,7 @@ func isDuplicateCollision(sourceProvider, destProvider, sourceETag string, sourc
 	if isMultipartETag(sourceETag) || isMultipartETag(destMeta.ETag) {
 		return false
 	}
-	return sourceSize <= 0 || destMeta.Size <= 0 || sourceSize == destMeta.Size
+	return sourceSize == destMeta.Size
 }
 
 func collisionETagsComparable(sourceProvider, destProvider string) bool {
@@ -203,7 +215,8 @@ func collisionETagsComparable(sourceProvider, destProvider string) bool {
 	if sourceProvider == "" {
 		sourceProvider = string(provider.ProviderS3)
 	}
-	return sourceProvider == destProvider && sourceProvider != string(provider.ProviderFile)
+	destProvider = strings.TrimSpace(destProvider)
+	return sourceProvider == string(provider.ProviderS3) && destProvider == string(provider.ProviderS3)
 }
 
 func isMultipartETag(etag string) bool {
@@ -223,18 +236,18 @@ func isMultipartETag(etag string) bool {
 	return true
 }
 
-func isDuplicateCollisionForReflow(ctx context.Context, src provider.Provider, dst provider.Provider, srcKey, dstKey, sourceProvider, destProvider, sourceETag string, sourceSize int64, destMeta *provider.ObjectMeta, revision *provider.SourceRevision, expectedSourceETag string) (bool, error) {
-	if (revision == nil || revision.Kind != provider.RevisionNative) && isDuplicateCollision(sourceProvider, destProvider, sourceETag, sourceSize, destMeta) {
+func isDuplicateCollisionForReflow(ctx context.Context, src provider.Provider, dst provider.Provider, srcKey, dstKey, sourceProvider, destProvider, sourceETag string, sourceSize int64, sourceSizeKnown bool, destMeta *provider.ObjectMeta, revision *provider.SourceRevision, expectedSourceETag string) (bool, error) {
+	if (revision == nil || revision.Kind != provider.RevisionNative) && isDuplicateCollision(sourceProvider, destProvider, sourceETag, sourceSize, sourceSizeKnown, destMeta) {
 		return true, nil
 	}
 	if destMeta == nil {
 		return false, nil
 	}
 	if revision == nil || revision.Kind != provider.RevisionNative {
-		if sourceSize != destMeta.Size {
+		if sourceSizeKnown && destMeta.SizeKnown && sourceSize != destMeta.Size {
 			return false, nil
 		}
-	} else if sourceSize > 0 && sourceSize != destMeta.Size {
+	} else if sourceSizeKnown && sourceSize > 0 && destMeta.SizeKnown && sourceSize != destMeta.Size {
 		return false, nil
 	}
 	if revision == nil && !canCompareObjectBodies(src, dst) {

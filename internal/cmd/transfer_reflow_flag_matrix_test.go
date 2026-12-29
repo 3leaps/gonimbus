@@ -444,9 +444,12 @@ var reflowFlagMatrix = map[string]reflowFlagBehavior{
 			_, refuseErr := envRefuse.run(t, "--dest-precheck", "bogus")
 			require.Error(t, refuseErr)
 
+			const md5Tag = "11111111111111111111111111111111"
 			env := newFlagProbeEnv(t)
-			env.dst.putFixture("data/source/file.xml", "<root/>", "src-etag", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-			stdout, err := env.run(t, "--dest-precheck", "head")
+			env.src.putFixture("source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			env.dst.putFixture("data/source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			input := reflowInputLine("source/file.xml", md5Tag, int64(len("<root/>")), "", "") + "\n"
+			stdout, err := env.runInput(t, input, "--dest-precheck", "head")
 			require.NoError(t, err)
 			requireReflowStatusReasonCount(t, requireReflowRecords(t, stdout), "skipped", "collision.duplicate", 1)
 			require.Equal(t, reflowpkg.ExecutionPathEngine, executionPathOf(t, stdout))
@@ -463,9 +466,13 @@ var reflowFlagMatrix = map[string]reflowFlagBehavior{
 			_, refuseErr := envRefuse.runPool(t, "--dest-precheck", "bogus")
 			require.Error(t, refuseErr)
 
+			const md5Tag = "11111111111111111111111111111111"
 			env := newFlagProbeEnv(t)
-			env.dst.putFixture("data/source/file.xml", "<root/>", "src-etag", time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
-			stdout, err := env.runPool(t, "--dest-precheck", "head")
+			env.src.putFixture("source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			env.dst.putFixture("data/source/file.xml", "<root/>", md5Tag, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC))
+			input := reflowInputLine("source/file.xml", md5Tag, int64(len("<root/>")), "", "") + "\n"
+			args := append(append([]string(nil), poolRoute...), "--dest-precheck", "head")
+			stdout, err := env.runInput(t, input, args...)
 			require.NoError(t, err)
 			requireReflowStatusReasonCount(t, requireReflowRecords(t, stdout), "skipped", "collision.duplicate", 1)
 			require.Equal(t, reflowpkg.ExecutionPathCLIPool, executionPathOf(t, stdout))

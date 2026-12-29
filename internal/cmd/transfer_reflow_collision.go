@@ -24,9 +24,11 @@ func reflowActionForTask(task reflowTask) string {
 func newCollisionInfo(kind string, destMeta *provider.ObjectMeta, decisionPath string) *reflowpkg.CollisionInfo {
 	info := &reflowpkg.CollisionInfo{Kind: kind, DecisionPath: decisionPath}
 	if destMeta != nil {
-		size := destMeta.Size
 		info.DestETagObserved = reflowpkg.SafeReceiptHandle(destMeta.ETag)
-		info.DestSizeObserved = &size
+		if destMeta.SizeKnown || destMeta.Size > 0 {
+			size := destMeta.Size
+			info.DestSizeObserved = &size
+		}
 	}
 	return info
 }
@@ -60,8 +62,8 @@ func isConditionalExists(err error) bool {
 	return provider.IsAlreadyExists(err) || provider.IsPreconditionFailed(err)
 }
 
-func isDuplicateCollision(srcProvider string, destProvider string, srcETag string, srcSize int64, dstMeta *provider.ObjectMeta) bool {
-	if !collisionETagsComparable(srcProvider, destProvider) || dstMeta == nil || srcETag == "" || dstMeta.ETag == "" || srcETag != dstMeta.ETag {
+func isDuplicateCollision(srcProvider string, destProvider string, srcETag string, srcSize int64, srcSizeKnown bool, dstMeta *provider.ObjectMeta) bool {
+	if !collisionETagsComparable(srcProvider, destProvider) || dstMeta == nil || !srcSizeKnown || !dstMeta.SizeKnown || srcSize < 0 || dstMeta.Size < 0 || dstMeta.ETagContentDigest != provider.ETagDigestS3MD5 || srcETag == "" || dstMeta.ETag == "" || srcETag != dstMeta.ETag {
 		return false
 	}
 	if reflowpkg.IsWeakCollisionETag(srcETag) || reflowpkg.IsWeakCollisionETag(dstMeta.ETag) {
@@ -70,7 +72,7 @@ func isDuplicateCollision(srcProvider string, destProvider string, srcETag strin
 	if isMultipartCollisionETag(srcETag) || isMultipartCollisionETag(dstMeta.ETag) {
 		return false
 	}
-	return srcSize <= 0 || dstMeta.Size <= 0 || srcSize == dstMeta.Size
+	return srcSize == dstMeta.Size
 }
 
 func collisionETagsComparable(srcProvider string, destProvider string) bool {
@@ -78,7 +80,8 @@ func collisionETagsComparable(srcProvider string, destProvider string) bool {
 	if srcProvider == "" {
 		srcProvider = string(provider.ProviderS3)
 	}
-	return srcProvider == destProvider && srcProvider != string(provider.ProviderFile)
+	destProvider = strings.TrimSpace(destProvider)
+	return srcProvider == string(provider.ProviderS3) && destProvider == string(provider.ProviderS3)
 }
 
 func isMultipartCollisionETag(etag string) bool {
@@ -104,18 +107,18 @@ func canCompareObjectBodies(src provider.Provider, dst provider.Provider) bool {
 	return srcOK && dstOK
 }
 
-func isDuplicateCollisionForReflow(ctx context.Context, src provider.Provider, dst provider.Provider, srcKey string, dstKey string, sourceProvider string, destProvider string, srcETag string, srcSize int64, dstMeta *provider.ObjectMeta, revision *provider.SourceRevision, expectedSourceETag string) (bool, error) {
-	if (revision == nil || revision.Kind != provider.RevisionNative) && isDuplicateCollision(sourceProvider, destProvider, srcETag, srcSize, dstMeta) {
+func isDuplicateCollisionForReflow(ctx context.Context, src provider.Provider, dst provider.Provider, srcKey string, dstKey string, sourceProvider string, destProvider string, srcETag string, srcSize int64, srcSizeKnown bool, dstMeta *provider.ObjectMeta, revision *provider.SourceRevision, expectedSourceETag string) (bool, error) {
+	if (revision == nil || revision.Kind != provider.RevisionNative) && isDuplicateCollision(sourceProvider, destProvider, srcETag, srcSize, srcSizeKnown, dstMeta) {
 		return true, nil
 	}
 	if dstMeta == nil {
 		return false, nil
 	}
 	if revision == nil || revision.Kind != provider.RevisionNative {
-		if srcSize != dstMeta.Size {
+		if srcSizeKnown && dstMeta.SizeKnown && srcSize != dstMeta.Size {
 			return false, nil
 		}
-	} else if srcSize > 0 && srcSize != dstMeta.Size {
+	} else if srcSizeKnown && srcSize > 0 && dstMeta.SizeKnown && srcSize != dstMeta.Size {
 		return false, nil
 	}
 	if revision == nil && !canCompareObjectBodies(src, dst) {

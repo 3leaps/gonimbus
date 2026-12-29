@@ -35,6 +35,7 @@ type reflowInput struct {
 	SourceURI              string
 	SourceKey              string
 	SourceETag             string
+	SourceETagDigest       string
 	SourceVersionID        string
 	SourceVersionIDPresent bool
 	SourceSize             int64
@@ -63,6 +64,7 @@ type reflowInput struct {
 	// strictly against listed tokens and falls back when a mandatory source HEAD
 	// already observed a mutation.
 	ListedETag            string
+	ListedETagDigest      string
 	ListedSize            int64
 	ListedSizeKnown       bool
 	SourceChangedObserved bool
@@ -176,6 +178,7 @@ func parseReflowInputData(raw json.RawMessage) (reflowInput, error) {
 		SourceURI:              fmt.Sprintf("%s://%s/%s", u.Provider, u.Bucket, key),
 		SourceKey:              key,
 		SourceETag:             data.SourceETag,
+		SourceETagDigest:       provider.InferDeclaredETagContentDigest(u.Provider, data.SourceETag),
 		SourceVersionID:        sourceVersionID,
 		SourceVersionIDPresent: sourceVersionIDPresent,
 		SourceSize:             sourceSize,
@@ -242,9 +245,10 @@ func parseIndexObjectInputData(raw json.RawMessage) (reflowInput, error) {
 		SourceProvider:  string(provider.ProviderS3),
 		SourceBucket:    base.Bucket,
 		SourceURI:       fmt.Sprintf("s3://%s/%s", base.Bucket, key),
-		SourceKey:       key,
-		SourceETag:      data.ETag,
-		SourceSize:      sourceSize,
+		SourceKey:        key,
+		SourceETag:       data.ETag,
+		SourceETagDigest: provider.InferDeclaredETagContentDigest(string(provider.ProviderS3), data.ETag),
+		SourceSize:       sourceSize,
 		SourceSizeKnown: sourceSizeKnown,
 		SourceLastMod:   data.LastModified,
 		RoutingClass:    "normal",
