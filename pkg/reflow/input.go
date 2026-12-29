@@ -242,16 +242,16 @@ func parseIndexObjectInputData(raw json.RawMessage) (reflowInput, error) {
 		return reflowInput{}, fmt.Errorf("missing key in index record")
 	}
 	return reflowInput{
-		SourceProvider:  string(provider.ProviderS3),
-		SourceBucket:    base.Bucket,
-		SourceURI:       fmt.Sprintf("s3://%s/%s", base.Bucket, key),
+		SourceProvider:   string(provider.ProviderS3),
+		SourceBucket:     base.Bucket,
+		SourceURI:        fmt.Sprintf("s3://%s/%s", base.Bucket, key),
 		SourceKey:        key,
 		SourceETag:       data.ETag,
 		SourceETagDigest: provider.InferDeclaredETagContentDigest(string(provider.ProviderS3), data.ETag),
 		SourceSize:       sourceSize,
-		SourceSizeKnown: sourceSizeKnown,
-		SourceLastMod:   data.LastModified,
-		RoutingClass:    "normal",
+		SourceSizeKnown:  sourceSizeKnown,
+		SourceLastMod:    data.LastModified,
+		RoutingClass:     "normal",
 	}, nil
 }
 
