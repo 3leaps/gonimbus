@@ -13,7 +13,7 @@ const (
 	// reclaimSharedProbeDrainRetries bounds stepped retries that absorb
 	// transient lock overlap against concurrent read-only ProbeSetAuthorityLease
 	// shared probes or a winning concurrent reclaimer unlinking under heavy CPU
-	// scheduling contention (~31.75ms worst-case total; 250µs on first retry).
+	// scheduling contention (~31.75ms nominal backoff per binding attempt; 250µs on first retry).
 	reclaimSharedProbeDrainRetries = 8
 	reclaimSharedProbeDrainDelay   = 500 * time.Microsecond
 )

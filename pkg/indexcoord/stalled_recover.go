@@ -193,7 +193,7 @@ func recoverTerminalContradiction(store *jobregistry.Store, res RecoverStalledRe
 					res.JobState = string(rec.State)
 					return res, nil
 				}
-				if rec.RecoveryIntent == jobregistry.RecoveryIntentStalled {
+				if hasActiveSiblingRecoveryOwner(rec) {
 					res.Outcome = OutcomeRefused
 					res.Detail = "concurrent stalled recovery is active on this job"
 					return res, nil
@@ -1174,4 +1174,17 @@ func destructiveRecoveryPreflight(store *jobregistry.Store, jobID string, plan S
 		return true, "destructive recovery preflight: plan birth token drifted before fence"
 	}
 	return false, ""
+}
+
+func hasActiveSiblingRecoveryOwner(rec *jobregistry.JobRecord) bool {
+	if rec == nil || rec.State != jobregistry.JobStateStopping || rec.RecoveryIntent != jobregistry.RecoveryIntentStalled {
+		return false
+	}
+	if strings.TrimSpace(rec.RecoveryOwner) == "" || strings.TrimSpace(rec.RecoverySignalOwner) == "" {
+		return false
+	}
+	if rec.RecoverySignalClaimerPID > 0 && !jobregistry.IsProcessAlive(rec.RecoverySignalClaimerPID) {
+		return false
+	}
+	return true
 }
