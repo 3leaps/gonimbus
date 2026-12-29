@@ -117,18 +117,28 @@ func newGCSCapabilityProvider() *copyMemoryProvider {
 	return p
 }
 
+func (p *copyMemoryProvider) memETagDigest(etag string) string {
+	if p.providerType != "" && p.providerType != provider.ProviderS3 {
+		return ""
+	}
+	if etag == "" || IsWeakCollisionETag(etag) || isMultipartETag(etag) {
+		return ""
+	}
+	return provider.ETagDigestS3MD5
+}
+
 func (p *copyMemoryProvider) putFixture(key, body, etag string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.objects[key] = []byte(body)
-	p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(body)), ETag: etag}}
+	p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(body)), SizeKnown: true, ETag: etag, ETagContentDigest: p.memETagDigest(etag)}}
 }
 
 func (p *copyMemoryProvider) putFixtureAt(key, body, etag string, lastMod time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.objects[key] = []byte(body)
-	p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(body)), ETag: etag, LastModified: lastMod}}
+	p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(body)), SizeKnown: true, ETag: etag, ETagContentDigest: p.memETagDigest(etag), LastModified: lastMod}}
 }
 
 func (p *copyMemoryProvider) List(context.Context, provider.ListOptions) (*provider.ListResult, error) {
@@ -218,7 +228,8 @@ func (p *copyMemoryProvider) PutObject(_ context.Context, key string, body io.Re
 	}
 	p.objects[key] = data
 	p.writeCounts[key]++
-	p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), ETag: "dest-" + key}}
+	etag := "dest-" + key
+	p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), SizeKnown: true, ETag: etag, ETagContentDigest: p.memETagDigest(etag)}}
 	return nil
 }
 
@@ -246,7 +257,7 @@ func (p *copyMemoryProvider) PutObjectConditional(_ context.Context, key string,
 		etag := "dest-" + key
 		p.objects[key] = data
 		p.writeCounts[key]++
-		p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), ETag: etag}}
+		p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), SizeKnown: true, ETag: etag, ETagContentDigest: p.memETagDigest(etag)}}
 		return provider.PutResult{ETag: etag}, nil
 	}
 	if precond.IfMatchETag != nil {
@@ -265,7 +276,7 @@ func (p *copyMemoryProvider) PutObjectConditional(_ context.Context, key string,
 		etag := "dest-" + key + "-v2"
 		p.objects[key] = data
 		p.writeCounts[key]++
-		p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), ETag: etag, LastModified: time.Now().UTC()}}
+		p.meta[key] = provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{Key: key, Size: int64(len(data)), SizeKnown: true, ETag: etag, ETagContentDigest: p.memETagDigest(etag), LastModified: time.Now().UTC()}}
 		return provider.PutResult{ETag: etag}, nil
 	}
 	return provider.PutResult{}, &provider.ProviderError{Op: "PutObjectConditional", Provider: p.providerType, Key: key, Err: provider.ErrUnsupportedPrecondition}

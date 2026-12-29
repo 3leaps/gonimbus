@@ -34,6 +34,8 @@ type reflowTask struct {
 	SourceCheckpoint       string
 	SourceKey              string
 	SourceETag             string
+	SourceETagDigest       string
+	SourceETagDisqualified bool
 	SourceVersionID        string
 	SourceVersionIDPresent bool
 	SourceSize             int64
@@ -603,7 +605,7 @@ func enqueueReflowLineWithWarnings(
 			}
 			uri := fmt.Sprintf("%s://%s/%s", parsed.Provider, parsed.Bucket, obj.Key)
 			select {
-			case out <- reflowTask{SourceProvider: parsed.Provider, SourceBucket: parsed.Bucket, SourceURI: uri, SourceKey: obj.Key, SourceETag: obj.ETag, SourceSize: obj.Size, SourceSizeKnown: true, SourceLastMod: obj.LastModified}:
+			case out <- reflowTask{SourceProvider: parsed.Provider, SourceBucket: parsed.Bucket, SourceURI: uri, SourceKey: obj.Key, SourceETag: obj.ETag, SourceETagDigest: obj.ETagContentDigest, SourceSize: obj.Size, SourceSizeKnown: obj.SizeKnown && obj.Size >= 0, SourceLastMod: obj.LastModified}:
 				// ok
 			case <-ctx.Done():
 				return srcIdentity, ctx.Err()

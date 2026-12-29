@@ -10,8 +10,48 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"time"
 )
+
+const (
+	// ETagDigestS3MD5 indicates an ETag proven by the S3 provider adapter to be a
+	// deterministic 32-hex-digit single-part plaintext MD5 content digest
+	// (unencrypted or SSE-S3 AES256, with no KMS or SSE-C encryption headers).
+	ETagDigestS3MD5 = "s3-md5"
+)
+
+// IsS3SinglePartHex32ETag reports whether etag has the syntactic form of an
+// unquoted or single-quoted 32-hex-character single-part S3 ETag (excluding
+// RFC 9110 weak W/ validators and -N multipart suffixes). Syntax alone does not
+// prove plaintext MD5 semantics; see ObjectSummary.ETagContentDigest.
+func IsS3SinglePartHex32ETag(etag string) bool {
+	trimmed := strings.TrimSpace(etag)
+	if trimmed == "" {
+		return false
+	}
+	if len(trimmed) >= 2 && (trimmed[:2] == "W/" || trimmed[:2] == "w/") {
+		return false
+	}
+	inner := trimmed
+	if strings.Contains(trimmed, "\"") {
+		if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+			return false
+		}
+		inner = trimmed[1 : len(trimmed)-1]
+	}
+	if len(inner) != 32 {
+		return false
+	}
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
 
 // Provider abstracts cloud storage listing operations.
 //
@@ -68,8 +108,19 @@ type ObjectSummary struct {
 	// Size is the object size in bytes.
 	Size int64
 
+	// SizeKnown reports whether the provider response explicitly supplied the
+	// object's byte length, distinguishing a measured 0-byte object from an
+	// omitted Size or Content-Length field.
+	SizeKnown bool
+
 	// ETag is the entity tag, typically an MD5 hash of the object.
 	ETag string
+
+	// ETagContentDigest names the cross-object plaintext content-digest scheme
+	// proven by the provider adapter for ETag (for example ETagDigestS3MD5), or
+	// empty when ETag is opaque, encrypted without plaintext MD5 equivalence,
+	// weak, multipart, or unverified.
+	ETagContentDigest string
 
 	// Revision is a provider-native immutable version or generation returned by
 	// LIST, when available. It is opaque outside the provider adapter.
@@ -115,6 +166,17 @@ type ObjectMeta struct {
 	// RestoreExpiry is the provider-reported restore expiry timestamp, when
 	// available.
 	RestoreExpiry *time.Time
+
+	// ServerSideEncryption is the provider-reported server-side encryption mode
+	// observed via HEAD/GET (for example AES256, aws:kms, aws:kms:dsse), when
+	// supplied.
+	ServerSideEncryption string
+
+	// ETagDigestDisqualified reports that authoritative HEAD/GET metadata
+	// positively rules out plaintext-MD5 ETag semantics (for example S3 SSE-KMS,
+	// SSE-C, S3 directory buckets, GCS opaque resource ETags, or local file
+	// version tokens), overriding any operator MD5 assertion.
+	ETagDigestDisqualified bool
 }
 
 // ProviderType identifies a cloud storage provider.

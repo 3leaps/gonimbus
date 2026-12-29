@@ -774,3 +774,24 @@ func TestWrapGCSErrorKeepsTransientTokenFetchFailures(t *testing.T) {
 		})
 	}
 }
+
+func TestObjectAttrsMetadataEvidence_SizeKnownAndOpaqueETag(t *testing.T) {
+	summary := objectSummaryFromAttrs(&storage.ObjectAttrs{
+		Name:       "dir/zero.bin",
+		Size:       0,
+		Etag:       "d41d8cd98f00b204e9800998ecf8427e",
+		Generation: 1,
+	})
+	require.True(t, summary.SizeKnown, "measured GCS zero-byte object must report SizeKnown=true")
+	require.Zero(t, summary.Size)
+	require.Empty(t, summary.ETagContentDigest, "GCS resource Etag is opaque and must never advertise cross-object content digest comparability")
+
+	meta := objectMetaFromAttrs(&storage.ObjectAttrs{
+		Name:       "dir/item.bin",
+		Size:       42,
+		Etag:       "CAE=",
+		Generation: 7,
+	})
+	require.True(t, meta.SizeKnown)
+	require.Empty(t, meta.ETagContentDigest)
+}

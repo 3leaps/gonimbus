@@ -35,6 +35,8 @@ type reflowInput struct {
 	SourceURI              string
 	SourceKey              string
 	SourceETag             string
+	SourceETagDigest       string
+	SourceETagDisqualified bool
 	SourceVersionID        string
 	SourceVersionIDPresent bool
 	SourceSize             int64
@@ -57,6 +59,44 @@ type reflowInput struct {
 	// Probe carries the content-probe audit block through to the provenance
 	// sidecar (audit-trail fidelity); nil when the input record had none.
 	Probe *probe.ProbeAudit
+
+	// Listed* and SourceChangedObserved preserve the original input/listing
+	// metadata before any mandatory source HEAD so --dest-precheck head compares
+	// strictly against listed tokens and falls back when a mandatory source HEAD
+	// already observed a mutation.
+	ListedETag             string
+	ListedETagDigest       string
+	ListedETagDisqualified bool
+	ListedSize             int64
+	ListedSizeKnown        bool
+	SourceChangedObserved  bool
+	HasNativeVersionPin    bool
+}
+
+func (in reflowInput) listedPrecheckEvidence() SourceMetadataEvidence {
+	return SourceMetadataEvidence{
+		Provider:              in.SourceProvider,
+		Bucket:                in.SourceBucket,
+		ETag:                  in.ListedETag,
+		ProvenETagDigest:      in.ListedETagDigest,
+		ETagDisqualified:      in.ListedETagDisqualified,
+		Size:                  in.ListedSize,
+		SizeKnown:             in.ListedSizeKnown,
+		SourceChangedObserved: in.SourceChangedObserved,
+		HasNativeVersionPin:   in.HasNativeVersionPin,
+	}
+}
+
+func (in reflowInput) currentSourceEvidence() SourceMetadataEvidence {
+	return SourceMetadataEvidence{
+		Provider:         in.SourceProvider,
+		Bucket:           in.SourceBucket,
+		ETag:             in.SourceETag,
+		ProvenETagDigest: in.SourceETagDigest,
+		ETagDisqualified: in.SourceETagDisqualified,
+		Size:             in.SourceSize,
+		SizeKnown:        in.SourceSizeKnown,
+	}
 }
 
 // parseReflowInputLine parses a single reflow-input JSONL line into the engine's

@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/3leaps/gonimbus/pkg/provider"
@@ -24,9 +23,11 @@ func reflowActionForTask(task reflowTask) string {
 func newCollisionInfo(kind string, destMeta *provider.ObjectMeta, decisionPath string) *reflowpkg.CollisionInfo {
 	info := &reflowpkg.CollisionInfo{Kind: kind, DecisionPath: decisionPath}
 	if destMeta != nil {
-		size := destMeta.Size
 		info.DestETagObserved = reflowpkg.SafeReceiptHandle(destMeta.ETag)
-		info.DestSizeObserved = &size
+		if destMeta.SizeKnown || destMeta.Size > 0 {
+			size := destMeta.Size
+			info.DestSizeObserved = &size
+		}
 	}
 	return info
 }
@@ -60,70 +61,38 @@ func isConditionalExists(err error) bool {
 	return provider.IsAlreadyExists(err) || provider.IsPreconditionFailed(err)
 }
 
-func isDuplicateCollision(srcProvider string, destProvider string, srcETag string, srcSize int64, dstMeta *provider.ObjectMeta) bool {
-	if !collisionETagsComparable(srcProvider, destProvider) || dstMeta == nil || srcETag == "" || dstMeta.ETag == "" || srcETag != dstMeta.ETag {
-		return false
-	}
-	if isMultipartCollisionETag(srcETag) || isMultipartCollisionETag(dstMeta.ETag) {
-		return false
-	}
-	return srcSize <= 0 || dstMeta.Size <= 0 || srcSize == dstMeta.Size
-}
-
-func collisionETagsComparable(srcProvider string, destProvider string) bool {
-	srcProvider = strings.TrimSpace(srcProvider)
-	if srcProvider == "" {
-		srcProvider = string(provider.ProviderS3)
-	}
-	return srcProvider == destProvider && srcProvider != string(provider.ProviderFile)
-}
-
-func isMultipartCollisionETag(etag string) bool {
-	etag = strings.Trim(strings.TrimSpace(etag), `"`)
-	if etag == "" {
-		return false
-	}
-	idx := strings.LastIndex(etag, "-")
-	if idx <= 0 || idx == len(etag)-1 {
-		return false
-	}
-	for _, r := range etag[idx+1:] {
-		if r < '0' || r > '9' {
-			return false
-		}
-	}
-	return true
-}
-
 func canCompareObjectBodies(src provider.Provider, dst provider.Provider) bool {
 	_, srcOK := src.(provider.ObjectGetter)
 	_, dstOK := dst.(provider.ObjectGetter)
 	return srcOK && dstOK
 }
 
-func isDuplicateCollisionForReflow(ctx context.Context, src provider.Provider, dst provider.Provider, srcKey string, dstKey string, sourceProvider string, destProvider string, srcETag string, srcSize int64, dstMeta *provider.ObjectMeta, revision *provider.SourceRevision, expectedSourceETag string) (bool, error) {
-	if (revision == nil || revision.Kind != provider.RevisionNative) && isDuplicateCollision(sourceProvider, destProvider, srcETag, srcSize, dstMeta) {
-		return true, nil
+func isDuplicateCollisionForReflow(ctx context.Context, src provider.Provider, dst provider.Provider, srcKey string, dstKey string, srcEvidence reflowpkg.SourceMetadataEvidence, destProvider, destBucket, s3ETagSemantics string, dstMeta *provider.ObjectMeta, revision *provider.SourceRevision, expectedSourceETag string) (bool, string, error) {
+	if revision == nil || revision.Kind != provider.RevisionNative {
+		if matched, basis := reflowpkg.MatchVerifiedDuplicateETag(srcEvidence, destProvider, destBucket, s3ETagSemantics, dstMeta); matched {
+			return true, basis, nil
+		}
 	}
 	if dstMeta == nil {
-		return false, nil
+		return false, "", nil
 	}
 	if revision == nil || revision.Kind != provider.RevisionNative {
-		if srcSize != dstMeta.Size {
-			return false, nil
+		if srcEvidence.SizeKnown && dstMeta.SizeKnown && srcEvidence.Size != dstMeta.Size {
+			return false, "", nil
 		}
-	} else if srcSize > 0 && srcSize != dstMeta.Size {
-		return false, nil
+	} else if srcEvidence.SizeKnown && srcEvidence.Size > 0 && dstMeta.SizeKnown && srcEvidence.Size != dstMeta.Size {
+		return false, "", nil
 	}
 	if revision == nil && !canCompareObjectBodies(src, dst) {
-		return false, nil
+		return false, "", nil
 	}
 	if revision != nil {
 		if _, dstOK := dst.(provider.ObjectGetter); !dstOK {
-			return false, nil
+			return false, "", nil
 		}
 	}
-	return objectBodiesEqual(ctx, src, dst, srcKey, dstKey, revision, expectedSourceETag)
+	equal, err := objectBodiesEqual(ctx, src, dst, srcKey, dstKey, revision, expectedSourceETag)
+	return equal, "", err
 }
 
 func objectBodiesEqual(ctx context.Context, src provider.Provider, dst provider.Provider, srcKey string, dstKey string, revision *provider.SourceRevision, expectedSourceETag string) (bool, error) {

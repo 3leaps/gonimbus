@@ -16,6 +16,12 @@
     "source_uri": {
       "type": "string"
     },
+    "source_bucket": {
+      "type": "string"
+    },
+    "source_root": {
+      "type": "string"
+    },
     "source_key": {
       "type": "string"
     },
@@ -167,6 +173,31 @@
           "type": "integer",
           "minimum": 0
         },
+        "src_etag_compared": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Sanitized source ETag from the listed/input record compared during head_precheck."
+        },
+        "src_size_compared": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Known source byte size (including 0) from the listed/input record compared during head_precheck."
+        },
+        "source_basis": {
+          "type": "string",
+          "enum": [
+            "listed_metadata"
+          ],
+          "description": "Indicates that comparison used listed/input metadata without reading the source object."
+        },
+        "etag_basis": {
+          "type": "string",
+          "enum": [
+            "proven_s3_md5",
+            "asserted_s3_md5"
+          ],
+          "description": "Records whether metadata-only single-part 32-hex ETag equality relied on adapter-proven native S3 MD5 headers on both objects (proven_s3_md5) or explicit --s3-etag-semantics=md5 qualification (asserted_s3_md5)."
+        },
         "src_last_modified": {
           "type": "string",
           "format": "date-time"
@@ -192,7 +223,8 @@
             "unconditional_overwrite",
             "quarantine_routed",
             "head_compare_then_conditional_overwrite",
-            "head_compare_fallback"
+            "head_compare_fallback",
+            "head_precheck"
           ],
           "description": "ifabsent_succeeded is reserved and not emitted by the MVP happy path."
         }

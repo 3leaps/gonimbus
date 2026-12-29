@@ -151,7 +151,7 @@ func (p *Provider) List(ctx context.Context, opts provider.ListOptions) (*provid
 		}
 		revision := fileVersionToken(st)
 		objects = append(objects, provider.ObjectSummary{
-			Key: k, Size: st.Size(), ETag: revision, Revision: revision, LastModified: st.ModTime(),
+			Key: k, Size: st.Size(), SizeKnown: st.Size() >= 0, ETag: revision, Revision: revision, LastModified: st.ModTime(),
 		})
 	}
 
@@ -177,9 +177,10 @@ func (p *Provider) Head(ctx context.Context, key string) (*provider.ObjectMeta, 
 	}
 
 	out := &provider.ObjectMeta{
-		ObjectSummary: provider.ObjectSummary{Key: strings.TrimPrefix(key, "/"), Size: st.Size(), ETag: fileVersionToken(st), LastModified: st.ModTime()},
-		ContentType:   "",
-		Metadata:      nil,
+		ObjectSummary:          provider.ObjectSummary{Key: strings.TrimPrefix(key, "/"), Size: st.Size(), SizeKnown: st.Size() >= 0, ETag: fileVersionToken(st), LastModified: st.ModTime()},
+		ContentType:            "",
+		Metadata:               nil,
+		ETagDigestDisqualified: true,
 	}
 	sidecar, err := p.readMetadataSidecar(key)
 	if err != nil {
@@ -218,9 +219,11 @@ func (p *Provider) GetObjectVersioned(ctx context.Context, key string) (io.ReadC
 		ObjectSummary: provider.ObjectSummary{
 			Key:          strings.TrimPrefix(key, "/"),
 			Size:         st.Size(),
+			SizeKnown:    st.Size() >= 0,
 			ETag:         fileVersionToken(st),
 			LastModified: st.ModTime(),
 		},
+		ETagDigestDisqualified: true,
 	}
 	sidecar, err := p.readMetadataSidecar(key)
 	if err != nil {
@@ -257,13 +260,17 @@ func (p *Provider) GetObjectRevision(ctx context.Context, key string, revision p
 		_ = f.Close()
 		return nil, provider.ObjectMeta{}, &provider.ProviderError{Op: "GetObjectRevision", Provider: provider.ProviderFile, Key: key, Err: provider.ErrSourceChanged}
 	}
-	meta := provider.ObjectMeta{ObjectSummary: provider.ObjectSummary{
-		Key:          strings.TrimPrefix(key, "/"),
-		Size:         st.Size(),
-		ETag:         token,
-		Revision:     token,
-		LastModified: st.ModTime(),
-	}}
+	meta := provider.ObjectMeta{
+		ObjectSummary: provider.ObjectSummary{
+			Key:          strings.TrimPrefix(key, "/"),
+			Size:         st.Size(),
+			SizeKnown:    st.Size() >= 0,
+			ETag:         token,
+			Revision:     token,
+			LastModified: st.ModTime(),
+		},
+		ETagDigestDisqualified: true,
+	}
 	return f, meta, nil
 }
 

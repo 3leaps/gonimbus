@@ -1765,3 +1765,176 @@ func TestGetObjectRevisionNativeVersionSemantics(t *testing.T) {
 	require.True(t, provider.IsSourceChanged(err), "missing version on existing key HEAD must report ErrSourceChanged")
 	require.False(t, provider.IsNotFound(err))
 }
+
+func TestProviderMetadataEvidence_SizeKnownAndETagContentDigest(t *testing.T) {
+	const (
+		md5ETag       = "d41d8cd98f00b204e9800998ecf8427e"
+		multipartETag = "0123456789abcdef0123456789abcdef-2"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>test-bucket</Name>
+  <KeyCount>4</KeyCount>
+  <MaxKeys>1000</MaxKeys>
+  <IsTruncated>false</IsTruncated>
+  <Contents>
+    <Key>explicit-zero.bin</Key>
+    <LastModified>2026-01-15T20:53:44.000Z</LastModified>
+    <ETag>"`+md5ETag+`"</ETag>
+    <Size>0</Size>
+  </Contents>
+  <Contents>
+    <Key>omitted-size.bin</Key>
+    <LastModified>2026-01-15T20:53:44.000Z</LastModified>
+    <ETag>"`+md5ETag+`"</ETag>
+  </Contents>
+  <Contents>
+    <Key>multipart.bin</Key>
+    <LastModified>2026-01-15T20:53:44.000Z</LastModified>
+    <ETag>"`+multipartETag+`"</ETag>
+    <Size>10</Size>
+  </Contents>
+  <Contents>
+    <Key>opaque.bin</Key>
+    <LastModified>2026-01-15T20:53:44.000Z</LastModified>
+    <ETag>"CAE="</ETag>
+    <Size>10</Size>
+  </Contents>
+</ListBucketResult>`)
+			return
+		}
+		if r.Method == http.MethodHead {
+			switch strings.TrimPrefix(r.URL.Path, "/") {
+			case "test-bucket/plain-zero", "plain-zero":
+				w.Header().Set("ETag", `"`+md5ETag+`"`)
+				w.Header().Set("Content-Length", "0")
+				w.WriteHeader(http.StatusOK)
+			case "test-bucket/aes256", "aes256":
+				w.Header().Set("ETag", `"`+md5ETag+`"`)
+				w.Header().Set("Content-Length", "7")
+				w.Header().Set("x-amz-server-side-encryption", "AES256")
+				w.WriteHeader(http.StatusOK)
+			case "test-bucket/kms", "kms":
+				w.Header().Set("ETag", `"`+md5ETag+`"`)
+				w.Header().Set("Content-Length", "7")
+				w.Header().Set("x-amz-server-side-encryption", "aws:kms")
+				w.Header().Set("x-amz-server-side-encryption-aws-kms-key-id", "arn:aws:kms:us-east-1:111122223333:key/abc")
+				w.WriteHeader(http.StatusOK)
+			case "test-bucket/ssec", "ssec":
+				w.Header().Set("ETag", `"`+md5ETag+`"`)
+				w.Header().Set("Content-Length", "7")
+				w.Header().Set("x-amz-server-side-encryption-customer-algorithm", "AES256")
+				w.WriteHeader(http.StatusOK)
+			case "test-bucket--x-s3/dir-obj", "dir-obj":
+				w.Header().Set("ETag", `"`+md5ETag+`"`)
+				w.Header().Set("Content-Length", "7")
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	p, err := New(ctx, Config{
+		Bucket:         "test-bucket",
+		Region:         "us-east-1",
+		Endpoint:       srv.URL,
+		ForcePathStyle: true,
+		Anonymous:      true,
+	})
+	require.NoError(t, err)
+	defer func() { _ = p.Close() }()
+
+	listRes, err := p.List(ctx, provider.ListOptions{})
+	require.NoError(t, err)
+	require.Len(t, listRes.Objects, 4)
+	byKey := map[string]provider.ObjectSummary{}
+	for _, o := range listRes.Objects {
+		byKey[o.Key] = o
+	}
+
+	require.True(t, byKey["explicit-zero.bin"].SizeKnown, "explicit <Size>0</Size> must report SizeKnown=true")
+	require.Zero(t, byKey["explicit-zero.bin"].Size)
+	require.Empty(t, byKey["explicit-zero.bin"].ETagContentDigest, "S3 ListObjectsV2 lacks encryption headers and must never claim adapter-proven s3-md5")
+
+	require.False(t, byKey["omitted-size.bin"].SizeKnown, "omitted <Size> must report SizeKnown=false")
+	require.Zero(t, byKey["omitted-size.bin"].Size)
+
+	require.Empty(t, byKey["multipart.bin"].ETagContentDigest, "multipart ETag must not advertise s3-md5")
+	require.Empty(t, byKey["opaque.bin"].ETagContentDigest, "non-32-hex opaque ETag must not advertise s3-md5")
+
+	// 1. Custom S3-compatible endpoint (Endpoint != ""): HEAD leaves ETagContentDigest
+	// empty (requiring operator --s3-etag-semantics=md5) while positively disqualifying KMS/SSE-C.
+	plainMeta, err := p.Head(ctx, "plain-zero")
+	require.NoError(t, err)
+	require.True(t, plainMeta.SizeKnown)
+	require.Zero(t, plainMeta.Size)
+	require.Empty(t, plainMeta.ETagContentDigest, "custom S3-compatible endpoint must not self-certify s3-md5")
+	require.False(t, plainMeta.ETagDigestDisqualified)
+
+	aesMeta, err := p.Head(ctx, "aes256")
+	require.NoError(t, err)
+	require.True(t, aesMeta.SizeKnown)
+	require.Equal(t, "AES256", aesMeta.ServerSideEncryption)
+	require.Empty(t, aesMeta.ETagContentDigest)
+	require.False(t, aesMeta.ETagDigestDisqualified)
+
+	kmsMeta, err := p.Head(ctx, "kms")
+	require.NoError(t, err)
+	require.True(t, kmsMeta.SizeKnown)
+	require.Equal(t, "aws:kms", kmsMeta.ServerSideEncryption)
+	require.Empty(t, kmsMeta.ETagContentDigest, "SSE-KMS HEAD must never advertise plaintext MD5 comparability")
+	require.True(t, kmsMeta.ETagDigestDisqualified)
+
+	ssecMeta, err := p.Head(ctx, "ssec")
+	require.NoError(t, err)
+	require.Empty(t, ssecMeta.ETagContentDigest, "SSE-C HEAD must never advertise plaintext MD5 comparability")
+	require.True(t, ssecMeta.ETagDigestDisqualified)
+
+	// 2. Native AWS S3 (Endpoint == "", customEndpoint == false): HEAD proves s3-md5 on
+	// general-purpose buckets with empty/AES256 SSE, and positively disqualifies --x-s3 directory buckets.
+	nativeProv := &Provider{
+		client:         p.client,
+		bucket:         "test-bucket",
+		customEndpoint: false,
+		maxKeys:        DefaultMaxKeys,
+	}
+
+	nativeAES, err := nativeProv.Head(ctx, "aes256")
+	require.NoError(t, err)
+	require.Equal(t, provider.ETagDigestS3MD5, nativeAES.ETagContentDigest)
+	require.False(t, nativeAES.ETagDigestDisqualified)
+
+	nativeKMS, err := nativeProv.Head(ctx, "kms")
+	require.NoError(t, err)
+	require.Empty(t, nativeKMS.ETagContentDigest)
+	require.True(t, nativeKMS.ETagDigestDisqualified)
+
+	for _, dirBucket := range []string{"test-bucket--use1-az4--x-s3", "test-bucket--table-s3"} {
+		dirBucketProv := &Provider{
+			bucket:         dirBucket,
+			customEndpoint: false,
+			maxKeys:        DefaultMaxKeys,
+		}
+		dirDigest, dirDisqualified := dirBucketProv.s3ObjectETagEvidence(md5ETag, "", nil, nil)
+		require.Empty(t, dirDigest, "S3 directory/table bucket %q uses non-MD5 ETags and must never advertise s3-md5", dirBucket)
+		require.True(t, dirDisqualified, "S3 directory/table bucket %q must positively disqualify ETag digest equivalence", dirBucket)
+	}
+
+	// Unit-level check for SDK HeadObjectOutput with nil ContentLength (omitted header):
+	omittedSize, omittedKnown := s3MeasuredSize(nil)
+	require.Zero(t, omittedSize)
+	require.False(t, omittedKnown)
+	zero := int64(0)
+	zeroSize, zeroKnown := s3MeasuredSize(&zero)
+	require.Zero(t, zeroSize)
+	require.True(t, zeroKnown)
+}

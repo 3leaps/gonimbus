@@ -740,6 +740,96 @@ and `probe_error_code` is omitted. When the probe succeeds (`honored`, or
 `probe_error_code` and `probe_error_reason` fields rather than parsing the
 free-text `probe_error` message.
 
+### Destination HEAD Precheck (`--dest-precheck head` and `--s3-etag-semantics`)
+
+On large S3 or S3-compatible backfills, interrupted reruns, and overlapping
+`index` → `content probe` → `transfer reflow` windows where most destination
+keys already exist with identical content, `--dest-precheck head` avoids
+redundant source `GET` traffic, read/egress costs, and wasted conditional `PUT`
+attempts by checking destination `HEAD` metadata before opening the source body.
+
+By default (`--dest-precheck none`), `transfer reflow` on a destination that
+honors `If-Absent` streams each source object into a conditional `PUT` and only
+`HEAD`s the destination after a precondition refusal (`ifabsent_then_head`). To
+enable metadata-first duplicate skips on S3 `LIST`, JSONL inputs, or eligible
+S3-compatible endpoints, pair `--dest-precheck head` with
+`--s3-etag-semantics md5` (`Config.DestPrecheck = "head"` and
+`Config.S3ETagSemantics = "md5"` in `pkg/reflow`):
+
+```bash
+gonimbus transfer reflow --stdin \
+  --dest 's3://dest/by-business-date/' \
+  --dest-precheck head \
+  --s3-etag-semantics md5 \
+  --require-create-only \
+  < reflow-input.jsonl > reflow-output.jsonl
+```
+
+- **Zero-body duplicate resolution:** when the listing or input record carries a
+  known byte size (`>= 0`, where `0` matches only `0`), no native `version_id`
+  pin, and a qualified single-part 32-hex S3 ETag, and destination `HEAD`
+  reports an existing object with equal known byte size and equal normalized
+  single-part ETag, Gonimbus resolves the duplicate immediately (`skipped` /
+  `collision.duplicate` under `skip-if-duplicate`, `quarantine`, and
+  `overwrite-if-source-newer`; `failed` / `collision.exists.duplicate` under
+  `fail`) with zero source body reads and zero destination `PUT`s.
+- **How `--s3-etag-semantics` (`auto` vs `md5`) prevents false equivalence:** a
+  32-hex single-part ETag string from S3 `ListObjectsV2`, preselected JSONL
+  records (`gonimbus.reflow.input.v1`, `gonimbus.index.object.v1`), or a custom
+  S3-compatible endpoint (`--src-endpoint` / `--dest-endpoint`) does not by
+  itself prove plaintext MD5 equivalence across providers or encryption modes.
+  - **`--s3-etag-semantics auto` (default):** requires independent
+    adapter-proven native AWS S3 plaintext-MD5 `HEAD`/`GET` headers on both
+    sides (`etag_basis: "proven_s3_md5"`). When `--dest-precheck head` sees
+    unqualified 32-hex S3 candidate ETags (the common case for `LIST`, JSONL
+    stdin, or custom endpoints without `--s3-etag-semantics md5`), Gonimbus
+    does **not** silently guess MD5: it emits one deduplicated
+    `gonimbus.warning.v1` (`code: "REFLOW_DEST_PRECHECK_UNQUALIFIED_ETAG"`) per
+    run and falls through cleanly to the standard `If-Absent` conditional write
+    and SHA-256 stream comparison path.
+  - **`--s3-etag-semantics md5`:** records an explicit operator assertion that
+    uncontradicted single-part 32-hex S3 ETags across the run's non-directory S3
+    sources and configured S3 endpoints represent plaintext MD5 digests
+    (`etag_basis: "asserted_s3_md5"`).
+  - **When NOT to assert `md5`:** do **not** pass `--s3-etag-semantics md5` when
+    either source or destination uses SSE-KMS, SSE-C, S3 Express One Zone
+    directory or table buckets (`--x-s3`, `--table-s3`), or an S3-compatible
+    object store whose single-part 32-hex ETags are opaque tokens or non-MD5
+    hashes. As defense in depth, any live destination or mandatory source `HEAD`
+    that reports SSE-KMS, SSE-C, or a directory/table bucket—as well as GCS,
+    `file://`, weak `W/`, or multipart `-N` ETags—automatically overrides `md5`
+    and verifies byte equality by streaming object bodies, but Gonimbus cannot
+    detect unadvertised non-MD5 32-hex ETags on custom endpoints or source-side
+    SSE-KMS/SSE-C when no source `HEAD` runs.
+- **Write protection and safe fallbacks preserved:** when destination `HEAD`
+  returns `NotFound`, or when metadata alone cannot prove equality (unknown size
+  on either side, `version_id`-pinned inputs, empty or multipart `-N` ETag,
+  unqualified or encrypted ETag, or non-comparable providers), Gonimbus takes
+  the standard copy and collision path unchanged—keeping `If-Absent` conditional
+  `PUT`s and `--require-create-only` guarantees intact against concurrent
+  writers arriving between `HEAD` and `PUT`. Non-`NotFound` `HEAD` errors
+  (`AccessDenied`, `Throttled`, `Timeout`, transient network failures) follow
+  the probe retry budget and fail the item or run rather than skipping.
+- **Audit records, summary counters, and schema consumers:** `head_precheck`
+  collision records emit `collision.decision_path: "head_precheck"`,
+  `collision.src_etag_compared`, `collision.src_size_compared`,
+  `collision.source_basis: "listed_metadata"`, `collision.etag_basis`
+  (`"proven_s3_md5"` or `"asserted_s3_md5"`), `collision.dest_etag_observed`,
+  and `collision.dest_size_observed` (downstream consumers validating closed
+  `gonimbus.reflow.v1` or `gonimbus.provenance.v1` schemas must ensure their
+  validator definitions include these additive `collision` fields before
+  enabling `--dest-precheck head` or `--s3-etag-semantics md5`). Because the
+  source object is not opened, `source_match`, `dest_etag`, and `dest_sha256`
+  remain omitted: a `head_precheck` skip attests that the destination already
+  matches the listed metadata, not that the live source was re-read during the
+  run. If a mandatory source `HEAD` (such as `--metadata-policy preserve`) ran
+  first and detected that the source changed relative to its listed token,
+  precheck is bypassed in favor of the standard copy/source-binding path.
+  `gonimbus.reflow.run.v1` and `gonimbus.reflow.summary.v1` emit
+  `dest_precheck: "head"` (and `s3_etag_semantics: "md5"` when asserted), the
+  summary reports `prechecks`, `precheck_skips`, and `precheck_bytes_avoided`,
+  and both flags are bound into checkpoint resume fingerprints.
+
 ### Create-Only Publication (`--require-create-only`)
 
 Pass `--require-create-only` (`Config.RequireCreateOnly` in `pkg/reflow`) when a
@@ -892,7 +982,7 @@ This mode uses object-store `LastModified`, which is a provider write timestamp,
 
 The `collision` object also includes `src_last_modified`, `dest_last_modified_observed`, and `decision_reason` for this mode. Existing modes omit those fields.
 
-`decision_path` values are `ifabsent_then_head`, `unconditional_overwrite`, `quarantine_routed`, `head_compare_then_conditional_overwrite`, and `head_compare_fallback`. `ifabsent_succeeded` is reserved in schemas but not emitted by the default happy path.
+`decision_path` values are `ifabsent_then_head`, `head_precheck`, `unconditional_overwrite`, `quarantine_routed`, `head_compare_then_conditional_overwrite`, and `head_compare_fallback`. `ifabsent_succeeded` is reserved in schemas but not emitted by the default happy path.
 
 ### Source-Read Binding (`--require-source-match`)
 

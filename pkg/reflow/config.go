@@ -1,6 +1,76 @@
 package reflow
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
+
+const (
+	// DestPrecheckNone disables pre-copy destination HEAD checks (default).
+	DestPrecheckNone = "none"
+	// DestPrecheckHead HEADs the destination key before opening the source body
+	// and resolves proven or explicitly qualified metadata-equal duplicates
+	// without reading or uploading payload bytes.
+	DestPrecheckHead = "head"
+
+	// S3ETagSemanticsAuto trusts only adapter-proven S3 plaintext MD5 digests
+	// (never inferring plaintext MD5 from S3 LIST, JSONL input, or custom
+	// S3-compatible endpoints).
+	S3ETagSemanticsAuto = "auto"
+	// S3ETagSemanticsMD5 records an explicit operator assertion that eligible
+	// single-part 32-hex S3 ETags on the run's non-directory S3 source dataset
+	// and configured S3 endpoints represent plaintext MD5 digests unless a HEAD
+	// response contradicts that assumption.
+	S3ETagSemanticsMD5 = "md5"
+)
+
+// NormalizeDestPrecheck validates and normalizes a destination precheck mode.
+// Empty and "none" normalize to DestPrecheckNone; "head" normalizes to
+// DestPrecheckHead; any other value returns an error.
+func NormalizeDestPrecheck(raw string) (string, error) {
+	switch strings.TrimSpace(raw) {
+	case "", DestPrecheckNone:
+		return DestPrecheckNone, nil
+	case DestPrecheckHead:
+		return DestPrecheckHead, nil
+	default:
+		return "", fmt.Errorf("--dest-precheck must be one of: none, head (got %q)", raw)
+	}
+}
+
+// DestPrecheckRecordValue returns the wire value emitted on RunRecord and
+// SummaryRecord ("head" when enabled, "" when disabled so omitempty preserves
+// default output byte-for-byte).
+func DestPrecheckRecordValue(raw string) string {
+	if strings.TrimSpace(raw) == DestPrecheckHead {
+		return DestPrecheckHead
+	}
+	return ""
+}
+
+// NormalizeS3ETagSemantics validates and normalizes the S3 single-part ETag
+// qualification policy. Empty and "auto" normalize to S3ETagSemanticsAuto;
+// "md5" normalizes to S3ETagSemanticsMD5; any other value returns an error.
+func NormalizeS3ETagSemantics(raw string) (string, error) {
+	switch strings.TrimSpace(raw) {
+	case "", S3ETagSemanticsAuto:
+		return S3ETagSemanticsAuto, nil
+	case S3ETagSemanticsMD5:
+		return S3ETagSemanticsMD5, nil
+	default:
+		return "", fmt.Errorf("--s3-etag-semantics must be one of: auto, md5 (got %q)", raw)
+	}
+}
+
+// S3ETagSemanticsRecordValue returns the wire value emitted on RunRecord,
+// SummaryRecord, and checkpoint configuration ("md5" when explicitly asserted,
+// "" when default "auto" so omitempty preserves legacy fingerprints and output).
+func S3ETagSemanticsRecordValue(raw string) string {
+	if strings.TrimSpace(raw) == S3ETagSemanticsMD5 {
+		return S3ETagSemanticsMD5
+	}
+	return ""
+}
 
 // Config configures a reflow Runner. It holds injected provider handles and
 // policy; provider construction and credential resolution are caller concerns.
@@ -18,6 +88,13 @@ type Config struct {
 	Rewrite RewriteConfig
 	// Collision selects the destination collision policy.
 	Collision CollisionPolicy
+	// DestPrecheck selects optional pre-copy destination checks ("none" or
+	// "head"; empty defaults to "none").
+	DestPrecheck string
+	// S3ETagSemantics controls whether single-part 32-hex S3 ETags from LIST,
+	// JSONL input, or custom S3-compatible endpoints are treated as plaintext
+	// MD5 digests ("auto" or "md5"; empty defaults to "auto").
+	S3ETagSemantics string
 	// Concurrency bounds the adaptive copy ceiling. The zero value is resolved to
 	// defaults by the runner.
 	Concurrency ConcurrencyConfig
@@ -71,8 +148,16 @@ type CollisionPolicy struct {
 // String returns a redacted summary; it never recurses into the injected
 // provider handle or the checkpoint/event sinks.
 func (c Config) String() string {
-	return fmt.Sprintf("reflow.Config{Destination:%s, Rewrite:%+v, Collision:%+v, DryRun:%t, ReadOnly:%t, RequireSourceMatch:%t, RequireCreateOnly:%t, Metadata:%+v, Provenance:%s, Checkpoint:%s, Events:%s}",
-		c.Destination, c.Rewrite, c.Collision, c.DryRun, c.ReadOnly, c.RequireSourceMatch, c.RequireCreateOnly, c.Metadata, c.Provenance,
+	mode := "<invalid>"
+	if m, err := NormalizeDestPrecheck(c.DestPrecheck); err == nil {
+		mode = m
+	}
+	etagSem := "<invalid>"
+	if s, err := NormalizeS3ETagSemantics(c.S3ETagSemantics); err == nil {
+		etagSem = s
+	}
+	return fmt.Sprintf("reflow.Config{Destination:%s, Rewrite:%+v, Collision:%+v, DestPrecheck:%q, S3ETagSemantics:%q, DryRun:%t, ReadOnly:%t, RequireSourceMatch:%t, RequireCreateOnly:%t, Metadata:%+v, Provenance:%s, Checkpoint:%s, Events:%s}",
+		c.Destination, c.Rewrite, c.Collision, mode, etagSem, c.DryRun, c.ReadOnly, c.RequireSourceMatch, c.RequireCreateOnly, c.Metadata, c.Provenance,
 		ifacePresence(c.Checkpoint == nil), ifacePresence(c.Events == nil))
 }
 

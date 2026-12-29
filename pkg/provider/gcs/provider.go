@@ -921,9 +921,12 @@ func objectSummaryFromAttrs(attrs *storage.ObjectAttrs) provider.ObjectSummary {
 	if attrs == nil {
 		return provider.ObjectSummary{}
 	}
+	// GCS attrs.Etag is an opaque HTTP/JSON resource generation validator rather
+	// than a cross-object content hash, so ETagContentDigest remains empty.
 	return provider.ObjectSummary{
 		Key:          attrs.Name,
 		Size:         attrs.Size,
+		SizeKnown:    attrs.Size >= 0,
 		ETag:         attrs.Etag,
 		Revision:     generationString(attrs.Generation),
 		LastModified: attrs.Updated,
@@ -933,14 +936,15 @@ func objectSummaryFromAttrs(attrs *storage.ObjectAttrs) provider.ObjectSummary {
 
 func objectMetaFromAttrs(attrs *storage.ObjectAttrs) *provider.ObjectMeta {
 	if attrs == nil {
-		return &provider.ObjectMeta{}
+		return &provider.ObjectMeta{ETagDigestDisqualified: true}
 	}
 	return &provider.ObjectMeta{
-		ObjectSummary: objectSummaryFromAttrs(attrs),
-		Version:       generationString(attrs.Generation),
-		ContentType:   attrs.ContentType,
-		Metadata:      cloneStringMap(attrs.Metadata),
-		StorageClass:  attrs.StorageClass,
+		ObjectSummary:          objectSummaryFromAttrs(attrs),
+		Version:                generationString(attrs.Generation),
+		ContentType:            attrs.ContentType,
+		Metadata:               cloneStringMap(attrs.Metadata),
+		StorageClass:           attrs.StorageClass,
+		ETagDigestDisqualified: true,
 	}
 }
 
