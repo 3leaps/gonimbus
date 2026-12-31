@@ -56,7 +56,6 @@ func DecodeConfigBytes(data []byte, path string, warnOut io.Writer) (*Config, er
 		return nil, err
 	}
 
-	yamlcore.EmitWarnings(warnOut, path, warnings)
 	return &Config{
 		Schema: wire.Schema,
 		ReadStrategy: ReadStrategyConfig{
@@ -67,6 +66,9 @@ func DecodeConfigBytes(data []byte, path string, warnOut io.Writer) (*Config, er
 		QuarantinePrefix: wire.QuarantinePrefix,
 		Extract:          wire.Extract,
 		Derived:          wire.Derived,
+		pendingWarnOut:   warnOut,
+		pendingWarnPath:  path,
+		pendingWarnings:  warnings,
 	}, nil
 }
 

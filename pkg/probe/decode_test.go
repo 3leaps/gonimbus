@@ -190,9 +190,17 @@ derived:
 		var warn bytes.Buffer
 		cfg, err := probe.DecodeConfigBytes([]byte("quarantine_prefix: off\nextract:\n  - name: a\n    type: regex\n    pattern: '(1:30)'\n    group: 1\n    required: true\n    on_missing: quarantine\n"), "probe.yaml", &warn)
 		require.NoError(t, err)
+		require.Empty(t, warn.String(), "warnings must remain buffered until Validate succeeds")
 		require.NoError(t, cfg.Validate())
 		require.Equal(t, "off", cfg.QuarantinePrefix)
 		require.Contains(t, warn.String(), `unquoted YAML 1.1 literal "off"`)
+
+		// Semantic Validate failure suppresses buffered YAML 1.1 warnings.
+		var suppressedWarn bytes.Buffer
+		invalidCfg, err := probe.DecodeConfigBytes([]byte("quarantine_prefix: off\nextract:\n  - name: a\n    type: regex\n    pattern: '['\n"), "probe.yaml", &suppressedWarn)
+		require.NoError(t, err)
+		require.Error(t, invalidCfg.Validate())
+		require.Empty(t, suppressedWarn.String())
 
 		refusals := []struct {
 			name string

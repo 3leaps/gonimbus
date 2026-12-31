@@ -145,6 +145,9 @@ func PathToJSONPointer(segs []yaml.PathSegment) string {
 // plain scalars are returned as pending warnings.
 func LintUserYAML(data []byte, path string) ([]yaml.LintDiagnostic, error) {
 	opts := StrictOptions()
+	if len(data) > opts.Limits.MaxInputBytes {
+		return nil, fmt.Errorf("%w: %d bytes (%d max)", ErrInputTooLarge, len(data), opts.Limits.MaxInputBytes)
+	}
 	res, lerr := yaml.LintYAML11Bytes(data, opts)
 	if lerr != nil {
 		return nil, lerr
@@ -336,11 +339,21 @@ func LoadIJSON(data []byte, path string) ([]byte, []yaml.LintDiagnostic, error) 
 // after LoadIJSON + raw schema validation succeeded, then emits any pending
 // YAML 1.1 string-context warnings.
 func UnmarshalAfterIJSON(data []byte, path string, target any, warnings []yaml.LintDiagnostic, warnOut io.Writer) error {
+	if err := UnmarshalAfterIJSONDeferredWarnings(data, path, target, warnings); err != nil {
+		return err
+	}
+	EmitWarnings(warnOut, path, warnings)
+	return nil
+}
+
+// UnmarshalAfterIJSONDeferredWarnings decodes YAML bytes into target under
+// StrictOptions() without emitting pending warnings so callers can complete
+// post-decode semantic validation before writing warnings.
+func UnmarshalAfterIJSONDeferredWarnings(data []byte, path string, target any, warnings []yaml.LintDiagnostic) error {
 	yerr := yaml.UnmarshalWith(data, target, StrictOptions())
 	if yerr != nil {
 		return EnrichDecodeError(yerr, path, warnings)
 	}
-	EmitWarnings(warnOut, path, warnings)
 	return nil
 }
 

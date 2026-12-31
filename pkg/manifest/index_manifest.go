@@ -289,6 +289,25 @@ func loadIndexManifestFromBytesWithWarnings(data []byte, path string, warnOut io
 		m.ApplyDefaults()
 		return &m, nil
 	}
+	if ext != ".yaml" && ext != ".yml" {
+		if hasUTF8BOM(data) && looksLikeJSONDocument(data[3:]) {
+			_, err := validateRawJSONSyntax(data, "index manifest")
+			return nil, err
+		}
+		if looksLikeJSONDocument(data) {
+			if jsonData, jsonErr := yamlcore.NormalizeStrictRFC8259JSON(data, false); jsonErr == nil {
+				if err := validateIndexManifestRaw(jsonData); err != nil {
+					return nil, err
+				}
+				var m IndexManifest
+				if err := yamlcore.UnmarshalStrictJSON(jsonData, path, &m, false); err != nil {
+					return nil, fmt.Errorf("invalid JSON in index manifest: %w", err)
+				}
+				m.ApplyDefaults()
+				return &m, nil
+			}
+		}
+	}
 
 	manifest, err := loadIndexManifestYAML(data, path, warnOut)
 	if err != nil {

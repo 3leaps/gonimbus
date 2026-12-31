@@ -79,6 +79,13 @@ match:
 		require.NoError(t, err)
 		require.Equal(t, "no", mj.Connection.Region)
 		require.Empty(t, warn.String())
+
+		// Post-schema semantic failure (relative connection.base_dir for provider=file) suppresses warnings.
+		warn.Reset()
+		invalidSemantics := []byte("version: \"1.0\"\nconnection:\n  provider: file\n  base_dir: relative/path\n  region: no\nmatch:\n  includes: [\"**\"]\n")
+		_, err = loadFromBytesWithWarnings(invalidSemantics, "job.yaml", &warn)
+		require.Error(t, err)
+		require.Empty(t, warn.String())
 	})
 
 	t.Run("path_matched_yaml11_hint_on_boolean_schema_failure", func(t *testing.T) {
@@ -153,13 +160,34 @@ match:
 		tmJSON, err := loadTransferFromBytesWithWarnings(surrogateJSON, "transfer.json", &bytes.Buffer{})
 		require.NoError(t, err)
 		require.Equal(t, "emoji-😀", tmJSON.Source.Region)
+
+		// UTF-8 BOM-prefixed JSON is refused consistently on both .json and extensionless paths.
+		bomJobJSON := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"version":"1.0","connection":{"provider":"s3","bucket":"demo"},"match":{"includes":["**"]}}`)...)
+		_, err = loadFromBytesWithWarnings(bomJobJSON, "job.json", &bytes.Buffer{})
+		require.ErrorContains(t, err, "UTF-8 BOM")
+		_, err = loadFromBytesWithWarnings(bomJobJSON, "", &bytes.Buffer{})
+		require.ErrorContains(t, err, "UTF-8 BOM")
+
+		bomTransferJSON := append([]byte{0xEF, 0xBB, 0xBF}, surrogateJSON...)
+		_, err = loadTransferFromBytesWithWarnings(bomTransferJSON, "", &bytes.Buffer{})
+		require.ErrorContains(t, err, "UTF-8 BOM")
+
+		bomIndexJSON := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"version":"1.0","connection":{"provider":"s3","bucket":"demo","base_uri":"s3://demo/data/"}}`)...)
+		_, err = loadIndexManifestFromBytesWithWarnings(bomIndexJSON, "", &bytes.Buffer{})
+		require.ErrorContains(t, err, "UTF-8 BOM")
 	})
 
-	t.Run("oversize_manifest_files_and_readers_refused_before_unbounded_read", func(t *testing.T) {
+	t.Run("oversize_manifest_files_readers_and_bytes_refused_with_ErrInputTooLarge", func(t *testing.T) {
 		maxBytes := yamlcore.StrictOptions().Limits.MaxInputBytes
 		oversize := bytes.Repeat([]byte(" "), maxBytes+1)
 
 		_, err := LoadFromReader(bytes.NewReader(oversize), "job.yaml")
+		require.ErrorIs(t, err, yamlcore.ErrInputTooLarge)
+		_, err = LoadFromBytes(oversize, "job.yaml")
+		require.ErrorIs(t, err, yamlcore.ErrInputTooLarge)
+		_, err = LoadIndexManifestFromBytes(oversize, "index.yaml")
+		require.ErrorIs(t, err, yamlcore.ErrInputTooLarge)
+		_, err = LoadTransferFromBytes(oversize, "transfer.yaml")
 		require.ErrorIs(t, err, yamlcore.ErrInputTooLarge)
 
 		jobPath := filepath.Join(t.TempDir(), "oversize.yaml")
@@ -167,6 +195,8 @@ match:
 		_, err = Load(jobPath)
 		require.ErrorIs(t, err, yamlcore.ErrInputTooLarge)
 		_, err = LoadIndexManifest(jobPath)
+		require.ErrorIs(t, err, yamlcore.ErrInputTooLarge)
+		_, err = LoadTransfer(jobPath)
 		require.ErrorIs(t, err, yamlcore.ErrInputTooLarge)
 	})
 

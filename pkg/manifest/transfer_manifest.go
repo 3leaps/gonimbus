@@ -217,6 +217,21 @@ func ValidateTransfer(m *TransferManifest) error {
 	return ValidateTransferRaw(data)
 }
 
+// LoadTransfer reads and validates a transfer manifest from path within MaxInputBytes.
+func LoadTransfer(path string) (*TransferManifest, error) {
+	data, err := yamlcore.ReadFileBounded(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("transfer manifest file not found: %s", path)
+		}
+		if os.IsPermission(err) {
+			return nil, fmt.Errorf("permission denied reading transfer manifest: %s", path)
+		}
+		return nil, fmt.Errorf("failed to read transfer manifest file: %w", err)
+	}
+	return LoadTransferFromBytes(data, path)
+}
+
 // LoadTransferFromBytes parses and validates a transfer manifest from raw bytes.
 func LoadTransferFromBytes(data []byte, path string) (*TransferManifest, error) {
 	return loadTransferFromBytesWithWarnings(data, path, os.Stderr)
@@ -257,6 +272,10 @@ func loadAndValidateTransferManifest(data []byte, path string, warnOut io.Writer
 		return loadTransferManifestYAML(data, path, warnOut)
 
 	default:
+		if hasUTF8BOM(data) && looksLikeJSONDocument(data[3:]) {
+			_, err := validateRawJSONSyntax(data, "transfer manifest")
+			return nil, err
+		}
 		if looksLikeJSONDocument(data) {
 			if jsonData, jsonErr := yamlcore.NormalizeStrictRFC8259JSON(data, false); jsonErr == nil {
 				if err := rejectTransferFileSource(jsonData); err != nil {

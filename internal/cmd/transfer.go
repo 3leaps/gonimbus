@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/3leaps/gonimbus/internal/observability"
 	"github.com/3leaps/gonimbus/internal/providerdispatch"
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 	"github.com/3leaps/gonimbus/pkg/manifest"
 	"github.com/3leaps/gonimbus/pkg/match"
 	"github.com/3leaps/gonimbus/pkg/output"
@@ -63,8 +65,12 @@ func init() {
 func runTransfer(cmd *cobra.Command, args []string) error {
 	ctx := cmd.Context()
 
-	data, err := os.ReadFile(transferJobPath)
+	data, err := yamlcore.ReadFileBounded(transferJobPath)
 	if err != nil {
+		if errors.Is(err, yamlcore.ErrInputTooLarge) {
+			observability.CLILogger.Error("Invalid transfer manifest", zap.String("path", transferJobPath), zap.Error(err))
+			return exitError(foundry.ExitInvalidArgument, "Invalid transfer manifest", err)
+		}
 		observability.CLILogger.Error("Failed to read transfer manifest", zap.String("path", transferJobPath), zap.Error(err))
 		return exitError(foundry.ExitFileNotFound, "Failed to read transfer manifest", err)
 	}

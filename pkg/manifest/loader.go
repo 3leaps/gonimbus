@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/3leaps/yamlprims/yaml"
+
 	"github.com/3leaps/gonimbus/internal/yamlcore"
 )
 
@@ -56,7 +58,7 @@ func loadFromBytesWithWarnings(data []byte, path string, warnOut io.Writer) (*Ma
 		return nil, errors.New("manifest file is empty")
 	}
 
-	manifest, err := loadAndValidateJobManifest(data, path, warnOut)
+	manifest, warnings, err := loadAndValidateJobManifest(data, path)
 	if err != nil {
 		return nil, err
 	}
@@ -64,6 +66,8 @@ func loadFromBytesWithWarnings(data []byte, path string, warnOut io.Writer) (*Ma
 	if err := validateConnectionSemantics(manifest); err != nil {
 		return nil, err
 	}
+
+	yamlcore.EmitWarnings(warnOut, path, warnings)
 
 	// Apply defaults
 	manifest.ApplyDefaults()
@@ -83,55 +87,61 @@ func LoadFromReader(r io.Reader, path string) (*Manifest, error) {
 	return LoadFromBytes(data, path)
 }
 
-func loadAndValidateJobManifest(data []byte, path string, warnOut io.Writer) (*Manifest, error) {
+func loadAndValidateJobManifest(data []byte, path string) (*Manifest, []yaml.LintDiagnostic, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 
 	switch ext {
 	case ".json":
 		jsonData, err := validateRawJSONSyntax(data, "manifest")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if err := ValidateRaw(jsonData); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return parseJSON(jsonData, path)
+		m, err := parseJSON(jsonData, path)
+		return m, nil, err
 	case ".yaml", ".yml":
-		return loadJobManifestYAML(data, path, warnOut)
+		return loadJobManifestYAML(data, path)
 	default:
+		if hasUTF8BOM(data) && looksLikeJSONDocument(data[3:]) {
+			_, err := validateRawJSONSyntax(data, "manifest")
+			return nil, nil, err
+		}
 		if looksLikeJSONDocument(data) {
 			if jsonData, jsonErr := yamlcore.NormalizeStrictRFC8259JSON(data, false); jsonErr == nil {
 				if err := ValidateRaw(jsonData); err != nil {
-					return nil, err
+					return nil, nil, err
 				}
-				return parseJSON(jsonData, path)
+				m, err := parseJSON(jsonData, path)
+				return m, nil, err
 			}
 		}
-		m, yamlErr := loadJobManifestYAML(data, path, warnOut)
+		m, warnings, yamlErr := loadJobManifestYAML(data, path)
 		if yamlErr == nil {
-			return m, nil
+			return m, warnings, nil
 		}
 		var vErrs ValidationErrors
 		if errors.As(yamlErr, &vErrs) {
-			return nil, yamlErr
+			return nil, nil, yamlErr
 		}
-		return nil, fmt.Errorf("failed to parse manifest (tried YAML and JSON): %w", yamlErr)
+		return nil, nil, fmt.Errorf("failed to parse manifest (tried YAML and JSON): %w", yamlErr)
 	}
 }
 
-func loadJobManifestYAML(data []byte, path string, warnOut io.Writer) (*Manifest, error) {
+func loadJobManifestYAML(data []byte, path string) (*Manifest, []yaml.LintDiagnostic, error) {
 	ijsonData, warnings, rawErr := yamlcore.LoadIJSON(data, path)
 	if rawErr != nil {
-		return nil, fmt.Errorf("invalid YAML in manifest: %w", rawErr)
+		return nil, nil, fmt.Errorf("invalid YAML in manifest: %w", rawErr)
 	}
 	if err := ValidateRaw(ijsonData); err != nil {
-		return nil, yamlcore.EnrichDecodeError(err, path, warnings, validationErrorPointers(err)...)
+		return nil, nil, yamlcore.EnrichDecodeError(err, path, warnings, validationErrorPointers(err)...)
 	}
 	var m Manifest
-	if err := yamlcore.UnmarshalAfterIJSON(data, path, &m, warnings, warnOut); err != nil {
-		return nil, fmt.Errorf("invalid YAML in manifest: %w", err)
+	if err := yamlcore.UnmarshalAfterIJSONDeferredWarnings(data, path, &m, warnings); err != nil {
+		return nil, nil, fmt.Errorf("invalid YAML in manifest: %w", err)
 	}
-	return &m, nil
+	return &m, warnings, nil
 }
 
 func validationErrorPointers(err error) []string {
@@ -199,6 +209,10 @@ func validateRawJSONSyntax(data []byte, kind string) ([]byte, error) {
 		return nil, fmt.Errorf("invalid JSON in %s: %w", kind, err)
 	}
 	return norm, nil
+}
+
+func hasUTF8BOM(data []byte) bool {
+	return len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF
 }
 
 func looksLikeJSONDocument(data []byte) bool {

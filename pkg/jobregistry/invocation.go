@@ -5,13 +5,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/url"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 )
 
 const (
@@ -80,15 +80,11 @@ func ManifestSHA256(path string) (string, error) {
 	return digest, err
 }
 
-// ReadManifestBytesAndSHA256 returns one read of the manifest and the digest
-// of those exact bytes so callers can parse without reopening the path.
+// ReadManifestBytesAndSHA256 returns one bounded read of the manifest (capped
+// at MaxInputBytes) and the digest of those exact bytes so callers can parse
+// without reopening the path.
 func ReadManifestBytesAndSHA256(path string) ([]byte, string, error) {
-	f, err := os.Open(path) // #nosec G304 -- caller-supplied manifest path is the command input.
-	if err != nil {
-		return nil, "", fmt.Errorf("open manifest: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-	b, err := io.ReadAll(f)
+	b, err := yamlcore.ReadFileBounded(path)
 	if err != nil {
 		return nil, "", fmt.Errorf("read manifest: %w", err)
 	}

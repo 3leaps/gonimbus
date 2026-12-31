@@ -2,10 +2,14 @@ package probe
 
 import (
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"strings"
 
+	"github.com/3leaps/yamlprims/yaml"
+
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 	"github.com/3leaps/gonimbus/pkg/match"
 )
 
@@ -43,6 +47,10 @@ type Config struct {
 	QuarantinePrefix string             `json:"quarantine_prefix,omitempty" yaml:"quarantine_prefix,omitempty"`
 	Extract          []ExtractorConfig  `json:"extract" yaml:"extract"`
 	Derived          []DerivedConfig    `json:"derived,omitempty" yaml:"derived,omitempty"`
+
+	pendingWarnOut  io.Writer
+	pendingWarnPath string
+	pendingWarnings []yaml.LintDiagnostic
 }
 
 type ReadStrategyConfig struct {
@@ -373,6 +381,10 @@ func (c *Config) ValidateWithRewriteCaptures(rewriteCaptures []string) error {
 		if u, err := url.Parse(c.QuarantinePrefix); err == nil && u.Scheme != "" {
 			return fmt.Errorf("quarantine_prefix must be a relative destination prefix")
 		}
+	}
+	if len(c.pendingWarnings) > 0 {
+		yamlcore.EmitWarnings(c.pendingWarnOut, c.pendingWarnPath, c.pendingWarnings)
+		c.pendingWarnings = nil
 	}
 	return nil
 }
