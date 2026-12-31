@@ -61,7 +61,15 @@ func loadRecipeFromBytesWithWarnings(data []byte, path string, warnOut io.Writer
 	switch ext {
 	case ".json":
 		err = yamlcore.UnmarshalStrictJSON(data, path, &recipe, true)
+	case ".yaml", ".yml":
+		warnings, err = yamlcore.UnmarshalStrictDeferredWarnings(data, path, &recipe, true)
 	default:
+		if yamlcore.LooksLikeJSONDocument(data) {
+			if _, jerr := yamlcore.NormalizeStrictRFC8259JSON(data, true); jerr == nil {
+				err = yamlcore.UnmarshalStrictJSON(data, path, &recipe, true)
+				break
+			}
+		}
 		warnings, err = yamlcore.UnmarshalStrictDeferredWarnings(data, path, &recipe, true)
 	}
 	if err != nil {

@@ -175,6 +175,21 @@ match:
 		bomIndexJSON := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{"version":"1.0","connection":{"provider":"s3","bucket":"demo","base_uri":"s3://demo/data/"}}`)...)
 		_, err = loadIndexManifestFromBytesWithWarnings(bomIndexJSON, "", &bytes.Buffer{})
 		require.ErrorContains(t, err, "UTF-8 BOM")
+
+		// RFC 7493 I-JSON noncharacter parity: \uFFFF and \uFDD0 refused in JSON manifests just as in YAML manifests.
+		noncharJobJSON := []byte(`{"version":"1.0","connection":{"provider":"s3","bucket":"demo","region":"bad-\uFFFF"},"match":{"includes":["**"]}}`)
+		_, err = loadFromBytesWithWarnings(noncharJobJSON, "job.json", &bytes.Buffer{})
+		require.ErrorContains(t, err, "noncharacter")
+		_, err = loadFromBytesWithWarnings(noncharJobJSON, "", &bytes.Buffer{})
+		require.Error(t, err)
+
+		noncharIndexJSON := []byte(`{"version":"1.0","connection":{"provider":"s3","bucket":"demo","base_uri":"s3://demo/data/","region":"bad-\uFFFF"}}`)
+		_, err = loadIndexManifestFromBytesWithWarnings(noncharIndexJSON, "index.json", &bytes.Buffer{})
+		require.ErrorContains(t, err, "noncharacter")
+
+		noncharTransferJSON := []byte(`{"version":"1.0","source":{"provider":"s3","bucket":"src","region":"bad-\uFDD0"},"target":{"provider":"s3","bucket":"dst"},"match":{"includes":["**"]},"transfer":{"mode":"copy"}}`)
+		_, err = loadTransferFromBytesWithWarnings(noncharTransferJSON, "transfer.json", &bytes.Buffer{})
+		require.ErrorContains(t, err, "noncharacter")
 	})
 
 	t.Run("oversize_manifest_files_readers_and_bytes_refused_with_ErrInputTooLarge", func(t *testing.T) {

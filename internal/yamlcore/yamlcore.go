@@ -148,6 +148,9 @@ func LintUserYAML(data []byte, path string) ([]yaml.LintDiagnostic, error) {
 	if len(data) > opts.Limits.MaxInputBytes {
 		return nil, fmt.Errorf("%w: %d bytes (%d max)", ErrInputTooLarge, len(data), opts.Limits.MaxInputBytes)
 	}
+	if HasUTF8BOMJSONPrefix(data) {
+		return nil, errors.New("UTF-8 BOM is not permitted in RFC 8259 JSON")
+	}
 	res, lerr := yaml.LintYAML11Bytes(data, opts)
 	if lerr != nil {
 		return nil, lerr
@@ -467,6 +470,9 @@ func UnmarshalStrictJSON(data []byte, path string, target any, disallowNull bool
 		return err
 	}
 	opts := StrictOptions()
+	if len(normalized) > opts.Limits.MaxInputBytes {
+		opts.Limits.MaxInputBytes = len(normalized)
+	}
 	doc, lerr := yaml.LoadBytes(normalized, opts)
 	if lerr != nil {
 		return lerr
@@ -481,6 +487,23 @@ func UnmarshalStrictJSON(data []byte, path string, target any, disallowNull bool
 		return uerr
 	}
 	return nil
+}
+
+// HasUTF8BOMJSONPrefix reports whether data begins with a UTF-8 BOM followed by
+// optional RFC 8259 whitespace and a '{' or '[' JSON container delimiter.
+func HasUTF8BOMJSONPrefix(data []byte) bool {
+	if len(data) < 4 || data[0] != 0xEF || data[1] != 0xBB || data[2] != 0xBF {
+		return false
+	}
+	i := skipJSONWS(data, 3)
+	return i < len(data) && (data[i] == '{' || data[i] == '[')
+}
+
+// LooksLikeJSONDocument reports whether data begins (after optional RFC 8259
+// whitespace) with a '{' or '[' JSON container delimiter.
+func LooksLikeJSONDocument(data []byte) bool {
+	i := skipJSONWS(data, 0)
+	return i < len(data) && (data[i] == '{' || data[i] == '[')
 }
 
 type jsonFrameState uint8
@@ -503,10 +526,10 @@ type jsonContainerFrame struct {
 	seen       map[string]struct{}
 }
 
-type jsonSurrogateSpan struct {
-	start int
-	end   int
-	r     rune
+type jsonRewriteSpan struct {
+	start       int
+	end         int
+	replacement string
 }
 
 // ValidateStrictRFC8259JSON validates that data is a single well-formed RFC 8259
@@ -518,11 +541,22 @@ func ValidateStrictRFC8259JSON(data []byte, disallowNull bool) error {
 }
 
 // NormalizeStrictRFC8259JSON validates data under ValidateStrictRFC8259JSON and
-// rewrites any valid paired UTF-16 surrogate escapes (\uD800..\uDBFF followed by
-// \uDC00..\uDFFF) inside JSON string tokens into their equivalent UTF-8 scalar
-// bytes so downstream YAML 1.2.2 Core / JSON Schema decoders see valid Unicode
-// scalars without lossy U+FFFD replacement.
+// rewrites paired UTF-16 surrogate escapes into UTF-8 scalars and raw non-YAML
+// printable scalars (U+007F, C1 controls other than U+0085, U+FFFE, U+FFFF)
+// into \uXXXX escapes so downstream YAML 1.2.2 Core / JSON Schema decoders
+// accept the exact RFC 8259 string domain without lossy U+FFFD replacement.
 func NormalizeStrictRFC8259JSON(data []byte, disallowNull bool) ([]byte, error) {
+	return normalizeStrictJSON(data, disallowNull, false)
+}
+
+// NormalizeStrictIJSON validates data under NormalizeStrictRFC8259JSON and
+// additionally enforces RFC 7493 I-JSON Unicode noncharacter refusal across all
+// object keys and string values (matching LoadIJSON on YAML inputs).
+func NormalizeStrictIJSON(data []byte, disallowNull bool) ([]byte, error) {
+	return normalizeStrictJSON(data, disallowNull, true)
+}
+
+func normalizeStrictJSON(data []byte, disallowNull bool, requireIJSON bool) ([]byte, error) {
 	limits := StrictOptions().Limits
 	if len(data) > limits.MaxInputBytes {
 		return nil, fmt.Errorf("%w: %d bytes (%d max)", ErrInputTooLarge, len(data), limits.MaxInputBytes)
@@ -540,7 +574,7 @@ func NormalizeStrictRFC8259JSON(data []byte, disallowNull bool) ([]byte, error) 
 	}
 
 	var stack []jsonContainerFrame
-	var surrogates []jsonSurrogateSpan
+	var rewrites []jsonRewriteSpan
 	nodes := 0
 	chargeNode := func() error {
 		nodes++
@@ -576,7 +610,7 @@ func NormalizeStrictRFC8259JSON(data []byte, disallowNull bool) ([]byte, error) 
 				if i >= len(data) || data[i] != '"' {
 					return nil, fmt.Errorf("expected JSON object key string at byte %d", i)
 				}
-				key, next, err := scanStrictJSONString(data, i, limits.MaxKeyBytes, &surrogates)
+				key, next, err := scanStrictJSONString(data, i, limits.MaxKeyBytes, requireIJSON, &rewrites)
 				if err != nil {
 					return nil, err
 				}
@@ -688,7 +722,7 @@ func NormalizeStrictRFC8259JSON(data []byte, disallowNull bool) ([]byte, error) 
 			})
 			expectValue = false
 		case '"':
-			_, next, err := scanStrictJSONString(data, i, limits.MaxScalarBytes, &surrogates)
+			_, next, err := scanStrictJSONString(data, i, limits.MaxScalarBytes, requireIJSON, &rewrites)
 			if err != nil {
 				return nil, err
 			}
@@ -748,17 +782,15 @@ func NormalizeStrictRFC8259JSON(data []byte, disallowNull bool) ([]byte, error) 
 	if i != len(data) {
 		return nil, fmt.Errorf("unexpected trailing JSON content at byte %d", i)
 	}
-	if len(surrogates) == 0 {
+	if len(rewrites) == 0 {
 		return data, nil
 	}
 	out := make([]byte, 0, len(data))
 	cursor := 0
-	var utf8Buf [utf8.UTFMax]byte
-	for _, sp := range surrogates {
-		out = append(out, data[cursor:sp.start]...)
-		n := utf8.EncodeRune(utf8Buf[:], sp.r)
-		out = append(out, utf8Buf[:n]...)
-		cursor = sp.end
+	for _, rw := range rewrites {
+		out = append(out, data[cursor:rw.start]...)
+		out = append(out, rw.replacement...)
+		cursor = rw.end
 	}
 	out = append(out, data[cursor:]...)
 	return out, nil
@@ -776,7 +808,15 @@ func skipJSONWS(data []byte, i int) int {
 	return i
 }
 
-func scanStrictJSONString(data []byte, start int, maxBytes int, surrogates *[]jsonSurrogateSpan) (string, int, error) {
+func isUnicodeNoncharacter(r rune) bool {
+	return (r >= 0xFDD0 && r <= 0xFDEF) || (r&0xFFFE) == 0xFFFE
+}
+
+func needsJSONEscapeForYAML(r rune) bool {
+	return r == 0x7F || (r >= 0x80 && r <= 0x9F && r != 0x85) || r == 0xFFFE || r == 0xFFFF
+}
+
+func scanStrictJSONString(data []byte, start int, maxBytes int, requireIJSON bool, rewrites *[]jsonRewriteSpan) (string, int, error) {
 	i := start + 1
 	var b strings.Builder
 	for i < len(data) {
@@ -792,8 +832,18 @@ func scanStrictJSONString(data []byte, start int, maxBytes int, surrogates *[]js
 			if r == utf8.RuneError && width == 1 {
 				return "", 0, fmt.Errorf("invalid UTF-8 in JSON string at byte %d", i)
 			}
+			if requireIJSON && isUnicodeNoncharacter(r) {
+				return "", 0, fmt.Errorf("unicode noncharacter U+%04X is not permitted in RFC 7493 I-JSON", r)
+			}
 			if b.Len()+width > maxBytes {
 				return "", 0, fmt.Errorf("JSON string exceeds byte budget (%d)", maxBytes)
+			}
+			if needsJSONEscapeForYAML(r) && rewrites != nil {
+				*rewrites = append(*rewrites, jsonRewriteSpan{
+					start:       i,
+					end:         i + width,
+					replacement: fmt.Sprintf("\\u%04x", r),
+				})
 			}
 			b.Write(data[i : i+width])
 			i += width
@@ -849,15 +899,23 @@ func scanStrictJSONString(data []byte, start int, maxBytes int, surrogates *[]js
 				}
 				i += 6
 				outRune = utf16.DecodeRune(r1, r2)
-				if surrogates != nil {
-					*surrogates = append(*surrogates, jsonSurrogateSpan{
-						start: escStart,
-						end:   i,
-						r:     outRune,
+				if requireIJSON && isUnicodeNoncharacter(outRune) {
+					return "", 0, fmt.Errorf("unicode noncharacter U+%04X is not permitted in RFC 7493 I-JSON", outRune)
+				}
+				if rewrites != nil {
+					var utf8Buf [utf8.UTFMax]byte
+					n := utf8.EncodeRune(utf8Buf[:], outRune)
+					*rewrites = append(*rewrites, jsonRewriteSpan{
+						start:       escStart,
+						end:         i,
+						replacement: string(utf8Buf[:n]),
 					})
 				}
 			} else {
 				outRune = r1
+				if requireIJSON && isUnicodeNoncharacter(outRune) {
+					return "", 0, fmt.Errorf("unicode noncharacter U+%04X is not permitted in RFC 7493 I-JSON", outRune)
+				}
 			}
 		default:
 			return "", 0, fmt.Errorf("invalid escape \\%c in JSON string at byte %d", data[i], i)

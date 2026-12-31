@@ -293,6 +293,24 @@ func TestReadBoundedAndStrictRFC8259JSON_SecurityInvariants(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "prefix-😀-suffix", okDst.S)
 		require.False(t, strings.ContainsRune(okDst.S, '\uFFFD'))
+
+		// Raw RFC 8259 scalars outside YAML c-printable (U+007F, C1 U+0080, U+FFFE, U+FFFF)
+		// decode identically to their \uXXXX escaped forms under UnmarshalStrictJSON.
+		rawNonYAML := []byte("{\"s\":\"del-\x7f-c1-\u0080-nonchar-\ufffe\uffff\"}")
+		var rawDst sample
+		require.NoError(t, yamlcore.UnmarshalStrictJSON(rawNonYAML, "raw.json", &rawDst, true))
+		require.Equal(t, "del-\x7f-c1-\u0080-nonchar-\ufffe\uffff", rawDst.S)
+
+		// NormalizeStrictIJSON refuses Unicode noncharacters (both raw and \u-escaped).
+		for _, noncharJSON := range [][]byte{
+			[]byte(`{"s":"bad-\uFFFF"}`),
+			[]byte(`{"s":"bad-\uFDD0"}`),
+			[]byte(`{"s":"bad-\uD83F\uDFFE"}`),
+			[]byte("{\"s\":\"bad-\uffff\"}"),
+		} {
+			_, err := yamlcore.NormalizeStrictIJSON(noncharJSON, false)
+			require.ErrorContains(t, err, "noncharacter")
+		}
 	})
 
 	t.Run("exact-case struct matching and disallowNull enforcement on JSON", func(t *testing.T) {

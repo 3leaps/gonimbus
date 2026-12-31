@@ -40,6 +40,12 @@ func DecodeConfigBytes(data []byte, path string, warnOut io.Writer) (*Config, er
 	var err error
 	if ext == ".json" {
 		err = yamlcore.UnmarshalStrictJSON(data, path, &wire, true)
+	} else if ext != ".yaml" && ext != ".yml" && yamlcore.LooksLikeJSONDocument(data) {
+		if _, jerr := yamlcore.NormalizeStrictRFC8259JSON(data, true); jerr == nil {
+			err = yamlcore.UnmarshalStrictJSON(data, path, &wire, true)
+		} else {
+			warnings, err = yamlcore.UnmarshalStrictDeferredWarnings(data, path, &wire, true)
+		}
 	} else {
 		warnings, err = yamlcore.UnmarshalStrictDeferredWarnings(data, path, &wire, true)
 	}

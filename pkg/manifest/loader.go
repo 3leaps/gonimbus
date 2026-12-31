@@ -109,7 +109,7 @@ func loadAndValidateJobManifest(data []byte, path string) (*Manifest, []yaml.Lin
 			return nil, nil, err
 		}
 		if looksLikeJSONDocument(data) {
-			if jsonData, jsonErr := yamlcore.NormalizeStrictRFC8259JSON(data, false); jsonErr == nil {
+			if jsonData, jsonErr := yamlcore.NormalizeStrictIJSON(data, false); jsonErr == nil {
 				if err := ValidateRaw(jsonData); err != nil {
 					return nil, nil, err
 				}
@@ -204,7 +204,7 @@ func validateConnectionSemantics(m *Manifest) error {
 }
 
 func validateRawJSONSyntax(data []byte, kind string) ([]byte, error) {
-	norm, err := yamlcore.NormalizeStrictRFC8259JSON(data, false)
+	norm, err := yamlcore.NormalizeStrictIJSON(data, false)
 	if err != nil {
 		return nil, fmt.Errorf("invalid JSON in %s: %w", kind, err)
 	}

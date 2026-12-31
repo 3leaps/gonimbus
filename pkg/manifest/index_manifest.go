@@ -295,7 +295,7 @@ func loadIndexManifestFromBytesWithWarnings(data []byte, path string, warnOut io
 			return nil, err
 		}
 		if looksLikeJSONDocument(data) {
-			if jsonData, jsonErr := yamlcore.NormalizeStrictRFC8259JSON(data, false); jsonErr == nil {
+			if jsonData, jsonErr := yamlcore.NormalizeStrictIJSON(data, false); jsonErr == nil {
 				if err := validateIndexManifestRaw(jsonData); err != nil {
 					return nil, err
 				}
