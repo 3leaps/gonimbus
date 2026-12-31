@@ -11,8 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	"github.com/3leaps/yamlprims/yaml"
 
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 	"github.com/3leaps/gonimbus/pkg/manifest"
 	"github.com/3leaps/gonimbus/pkg/match"
 	"github.com/3leaps/gonimbus/pkg/uri"
@@ -325,7 +326,7 @@ func PlanMatchPrefixMigration(raw []byte, opts PlanOptions) (*MigrationPlan, err
 		IncludeHidden: false,
 	}
 
-	emittedYAML, err := yaml.Marshal(proposed)
+	emittedYAML, err := yamlcore.MarshalCanonical(proposed)
 	if err != nil {
 		return nil, fmt.Errorf("marshal proposed manifest: %w", err)
 	}
@@ -775,7 +776,7 @@ func buildDiscoveredScopeProposal(
 		IncludeHidden: false,
 	}
 
-	emittedYAML, err := yaml.Marshal(proposed)
+	emittedYAML, err := yamlcore.MarshalCanonical(proposed)
 	if err != nil {
 		return nil, nil
 	}
@@ -854,8 +855,8 @@ func parseDateTailSegments(parts []string) (tailLen int, dateFormat string, afte
 }
 
 func cloneManifestForEmit(m *manifest.IndexManifest) *manifest.IndexManifest {
-	// Round-trip via YAML to deep-copy without sharing pointers, then adjust build.
-	b, err := yaml.Marshal(m)
+	// Round-trip via canonical YAML 1.2.2 Core to deep-copy without sharing pointers, then adjust build.
+	b, err := yamlcore.MarshalCanonical(m)
 	if err != nil {
 		// Fallback shallow structure.
 		out := *m
@@ -866,7 +867,7 @@ func cloneManifestForEmit(m *manifest.IndexManifest) *manifest.IndexManifest {
 		return &out
 	}
 	var out manifest.IndexManifest
-	if err := yaml.Unmarshal(b, &out); err != nil {
+	if yerr := yaml.UnmarshalWith(b, &out, yamlcore.StrictOptions()); yerr != nil {
 		cp := *m
 		return &cp
 	}

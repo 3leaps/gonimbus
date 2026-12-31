@@ -16,7 +16,6 @@ import (
 
 	"github.com/fulmenhq/gofulmen/foundry"
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v3"
 
 	"github.com/3leaps/gonimbus/pkg/content"
 	"github.com/3leaps/gonimbus/pkg/match"
@@ -880,13 +879,7 @@ func isIncompleteProbeParseError(err error) bool {
 }
 
 func loadProbeConfig(data []byte, path string) (*probe.Config, error) {
-	var cfg probe.Config
-	// Heuristic: yaml.v3 can parse JSON as well; use extension only for better errors later.
-	_ = path
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, err
-	}
-	return &cfg, nil
+	return probe.DecodeConfigBytes(data, path, os.Stderr)
 }
 
 func newContentProbeProber(cfg *probe.Config, rewriteCaptureNames []string) (*probe.Prober, error) {

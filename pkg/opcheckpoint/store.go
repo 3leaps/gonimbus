@@ -921,6 +921,16 @@ func checkpointID(operation, runID, fingerprint string, at time.Time) string {
 	return "chk_" + hex.EncodeToString(sum[:8])
 }
 
+// writeCanonicalJSON computes the v1 operation checkpoint config fingerprint
+// payload.
+//
+// FROZEN ON-DISK CONTRACT — DO NOT REPLACE WITH RFC 8785 JCS IN-PLACE:
+// Leaf strings are serialized via stdlib encoding/json.Marshal, which HTML-escapes
+// '<', '>', and '&' to \u003c, \u003e, and \u0026. RFC 8785 JCS leaves those
+// characters unescaped, so replacing this helper in-place would alter config
+// fingerprints for URIs, filters, or globs containing '<', '>', or '&' and break
+// --resume / --resume-run across release upgrades. Any future JCS fingerprint
+// must introduce an explicit new versioned prefix.
 func writeCanonicalJSON(buf *bytes.Buffer, value any) {
 	switch v := value.(type) {
 	case map[string]any:

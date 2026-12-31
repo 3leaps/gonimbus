@@ -1,6 +1,7 @@
 package manifest
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,8 +10,13 @@ import (
 	"path/filepath"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 )
+
+// manifestWarningWriter receives YAML 1.1 compatibility warnings emitted on
+// string-context scalars. Tests may swap it temporarily within single-threaded
+// test cases or inspect CLI stderr.
+var manifestWarningWriter io.Writer = os.Stderr
 
 // Load reads and validates a manifest from the given file path.
 //
@@ -53,21 +59,7 @@ func LoadFromBytes(data []byte, path string) (*Manifest, error) {
 		return nil, errors.New("manifest file is empty")
 	}
 
-	// Convert to JSON for schema validation
-	// This preserves all fields including unknown ones for additionalProperties check
-	jsonData, err := toJSON(data, path)
-	if err != nil {
-		return nil, err
-	}
-
-	// Validate raw JSON against schema BEFORE parsing into struct
-	// This catches unknown fields that would be silently ignored by struct unmarshaling
-	if err := ValidateRaw(jsonData); err != nil {
-		return nil, err
-	}
-
-	// Parse into typed struct
-	manifest, err := parseManifest(data, path)
+	manifest, err := loadAndValidateJobManifest(data, path)
 	if err != nil {
 		return nil, err
 	}
@@ -94,44 +86,66 @@ func LoadFromReader(r io.Reader, path string) (*Manifest, error) {
 	return LoadFromBytes(data, path)
 }
 
-// parseManifest parses the manifest data based on file extension.
-func parseManifest(data []byte, path string) (*Manifest, error) {
+func loadAndValidateJobManifest(data []byte, path string) (*Manifest, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 
 	switch ext {
 	case ".json":
+		jsonData, err := validateRawJSONSyntax(data, "manifest")
+		if err != nil {
+			return nil, err
+		}
+		if err := ValidateRaw(jsonData); err != nil {
+			return nil, err
+		}
 		return parseJSON(data)
 	case ".yaml", ".yml":
-		return parseYAML(data)
+		return loadJobManifestYAML(data, path, manifestWarningWriter)
 	default:
-		// Unknown extension: try YAML first (more permissive), then JSON
-		manifest, yamlErr := parseYAML(data)
+		var warnBuf bytes.Buffer
+		m, yamlErr := loadJobManifestYAML(data, path, &warnBuf)
 		if yamlErr == nil {
-			return manifest, nil
+			if manifestWarningWriter != nil && warnBuf.Len() > 0 {
+				_, _ = manifestWarningWriter.Write(warnBuf.Bytes())
+			}
+			return m, nil
 		}
-		manifest, jsonErr := parseJSON(data)
-		if jsonErr == nil {
-			return manifest, nil
+		if yamlcore.CanFallbackToJSON(yamlErr, data) {
+			if jsonData, jErr := validateRawJSONSyntax(data, "manifest"); jErr == nil {
+				if err := ValidateRaw(jsonData); err != nil {
+					return nil, err
+				}
+				return parseJSON(data)
+			}
 		}
-		// Both failed - return YAML error as it's the preferred format
+		var vErrs ValidationErrors
+		if errors.As(yamlErr, &vErrs) {
+			return nil, yamlErr
+		}
 		return nil, fmt.Errorf("failed to parse manifest (tried YAML and JSON): %w", yamlErr)
 	}
 }
 
-// parseJSON parses manifest data as JSON.
-func parseJSON(data []byte) (*Manifest, error) {
-	var manifest Manifest
-	if err := json.Unmarshal(data, &manifest); err != nil {
-		return nil, fmt.Errorf("invalid JSON in manifest: %w", err)
+func loadJobManifestYAML(data []byte, path string, warnOut io.Writer) (*Manifest, error) {
+	ijsonData, warnings, rawErr := yamlcore.LoadIJSON(data, path)
+	if rawErr != nil {
+		return nil, fmt.Errorf("invalid YAML in manifest: %w", rawErr)
 	}
-	return &manifest, nil
+	if err := ValidateRaw(ijsonData); err != nil {
+		return nil, yamlcore.EnrichDecodeError(err, path, warnings)
+	}
+	var m Manifest
+	if err := yamlcore.UnmarshalAfterIJSON(data, path, &m, warnings, warnOut); err != nil {
+		return nil, fmt.Errorf("invalid YAML in manifest: %w", err)
+	}
+	return &m, nil
 }
 
-// parseYAML parses manifest data as YAML.
-func parseYAML(data []byte) (*Manifest, error) {
+// parseJSON parses manifest data as JSON into a fresh Manifest value.
+func parseJSON(data []byte) (*Manifest, error) {
 	var manifest Manifest
-	if err := yaml.Unmarshal(data, &manifest); err != nil {
-		return nil, fmt.Errorf("invalid YAML in manifest: %w", err)
+	if err := yamlcore.UnmarshalStrictJSON(data, &manifest); err != nil {
+		return nil, fmt.Errorf("invalid JSON in manifest: %w", err)
 	}
 	return &manifest, nil
 }
@@ -162,51 +176,13 @@ func validateConnectionSemantics(m *Manifest) error {
 	return nil
 }
 
-// toJSON converts the input data to JSON format for schema validation.
-// If the data is YAML, it's converted to JSON. If already JSON, it's returned as-is.
-func toJSON(data []byte, path string) ([]byte, error) {
-	ext := strings.ToLower(filepath.Ext(path))
-
-	switch ext {
-	case ".json":
-		// Already JSON, but validate it's valid JSON
-		var raw any
-		if err := json.Unmarshal(data, &raw); err != nil {
-			return nil, fmt.Errorf("invalid JSON in manifest: %w", err)
-		}
-		return data, nil
-
-	case ".yaml", ".yml":
-		return yamlToJSON(data)
-
-	default:
-		// Try YAML first (superset of JSON)
-		jsonData, err := yamlToJSON(data)
-		if err == nil {
-			return jsonData, nil
-		}
-		// Try raw JSON
-		var raw any
-		if jsonErr := json.Unmarshal(data, &raw); jsonErr == nil {
-			return data, nil
-		}
-		return nil, fmt.Errorf("failed to parse manifest (tried YAML and JSON): %w", err)
-	}
-}
-
-// yamlToJSON converts YAML data to JSON.
-func yamlToJSON(data []byte) ([]byte, error) {
-	// Parse YAML into generic structure
+func validateRawJSONSyntax(data []byte, kind string) ([]byte, error) {
 	var raw any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("invalid YAML in manifest: %w", err)
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, fmt.Errorf("invalid JSON in %s: %w", kind, err)
 	}
-
-	// Convert to JSON
-	jsonData, err := json.Marshal(raw)
-	if err != nil {
-		return nil, fmt.Errorf("failed to convert manifest to JSON: %w", err)
+	if err := yamlcore.ValidateJSONNoDuplicateKeys(data); err != nil {
+		return nil, fmt.Errorf("invalid JSON in %s: %w", kind, err)
 	}
-
-	return jsonData, nil
+	return data, nil
 }

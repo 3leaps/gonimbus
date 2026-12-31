@@ -1,16 +1,18 @@
 package manifest
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"sync"
 
 	schemasassets "github.com/3leaps/gonimbus/internal/assets/schemas"
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 	"github.com/fulmenhq/gofulmen/schema"
-	"gopkg.in/yaml.v3"
 )
 
 // TransferSchemaID is the schema identifier for transfer manifests.
@@ -221,25 +223,87 @@ func LoadTransferFromBytes(data []byte, path string) (*TransferManifest, error) 
 		return nil, errors.New("transfer manifest file is empty")
 	}
 
-	jsonData, err := toJSON(data, path)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := rejectTransferFileSource(jsonData); err != nil {
-		return nil, err
-	}
-	if err := ValidateTransferRaw(jsonData); err != nil {
-		return nil, err
-	}
-
-	manifest, err := parseTransferManifest(data, path)
+	manifest, err := loadAndValidateTransferManifest(data, path)
 	if err != nil {
 		return nil, err
 	}
 
 	manifest.ApplyDefaults()
 	return manifest, nil
+}
+
+func loadAndValidateTransferManifest(data []byte, path string) (*TransferManifest, error) {
+	ext := strings.ToLower(filepath.Ext(path))
+
+	switch ext {
+	case ".json":
+		jsonData, err := validateRawJSONSyntax(data, "transfer manifest")
+		if err != nil {
+			return nil, err
+		}
+		if err := rejectTransferFileSource(jsonData); err != nil {
+			return nil, err
+		}
+		if err := ValidateTransferRaw(jsonData); err != nil {
+			return nil, err
+		}
+		return parseTransferJSON(data)
+
+	case ".yaml", ".yml":
+		return loadTransferManifestYAML(data, path, manifestWarningWriter)
+
+	default:
+		var warnBuf bytes.Buffer
+		m, yamlErr := loadTransferManifestYAML(data, path, &warnBuf)
+		if yamlErr == nil {
+			if manifestWarningWriter != nil && warnBuf.Len() > 0 {
+				_, _ = manifestWarningWriter.Write(warnBuf.Bytes())
+			}
+			return m, nil
+		}
+		if yamlcore.CanFallbackToJSON(yamlErr, data) {
+			if jsonData, jErr := validateRawJSONSyntax(data, "transfer manifest"); jErr == nil {
+				if err := rejectTransferFileSource(jsonData); err != nil {
+					return nil, err
+				}
+				if err := ValidateTransferRaw(jsonData); err != nil {
+					return nil, err
+				}
+				return parseTransferJSON(data)
+			}
+		}
+		var tvErrs transferValidationErrors
+		if errors.As(yamlErr, &tvErrs) || strings.Contains(yamlErr.Error(), "provider=file sources") {
+			return nil, yamlErr
+		}
+		return nil, fmt.Errorf("failed to parse transfer manifest (tried YAML and JSON): %w", yamlErr)
+	}
+}
+
+func loadTransferManifestYAML(data []byte, path string, warnOut io.Writer) (*TransferManifest, error) {
+	ijsonData, warnings, rawErr := yamlcore.LoadIJSON(data, path)
+	if rawErr != nil {
+		return nil, fmt.Errorf("invalid YAML in transfer manifest: %w", rawErr)
+	}
+	if err := rejectTransferFileSource(ijsonData); err != nil {
+		return nil, err
+	}
+	if err := ValidateTransferRaw(ijsonData); err != nil {
+		return nil, yamlcore.EnrichDecodeError(err, path, warnings)
+	}
+	var m TransferManifest
+	if err := yamlcore.UnmarshalAfterIJSON(data, path, &m, warnings, warnOut); err != nil {
+		return nil, fmt.Errorf("invalid YAML in transfer manifest: %w", err)
+	}
+	return &m, nil
+}
+
+func parseTransferJSON(data []byte) (*TransferManifest, error) {
+	var m TransferManifest
+	if err := yamlcore.UnmarshalStrictJSON(data, &m); err != nil {
+		return nil, fmt.Errorf("invalid JSON in transfer manifest: %w", err)
+	}
+	return &m, nil
 }
 
 func rejectTransferFileSource(jsonData []byte) error {
@@ -255,37 +319,6 @@ func rejectTransferFileSource(jsonData []byte) error {
 		return fmt.Errorf("transfer manifests do not support provider=file sources yet; use `gonimbus crawl --job <file-manifest> --emit reflow-input | gonimbus transfer reflow --stdin --dest <dest-uri>` for file-source backups")
 	}
 	return nil
-}
-
-func parseTransferManifest(data []byte, path string) (*TransferManifest, error) {
-	ext := strings.ToLower(filepath.Ext(path))
-
-	switch ext {
-	case ".json":
-		var m TransferManifest
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil, fmt.Errorf("invalid JSON in transfer manifest: %w", err)
-		}
-		return &m, nil
-	case ".yaml", ".yml":
-		var m TransferManifest
-		if err := yaml.Unmarshal(data, &m); err != nil {
-			return nil, fmt.Errorf("invalid YAML in transfer manifest: %w", err)
-		}
-		return &m, nil
-	default:
-		// Unknown extension: try YAML first (more permissive), then JSON.
-		var m TransferManifest
-		yamlErr := yaml.Unmarshal(data, &m)
-		if yamlErr == nil {
-			return &m, nil
-		}
-		jsonErr := json.Unmarshal(data, &m)
-		if jsonErr == nil {
-			return &m, nil
-		}
-		return nil, fmt.Errorf("failed to parse transfer manifest (tried YAML and JSON): %w", yamlErr)
-	}
 }
 
 // getTransferValidator returns a cached validator compiled from the embedded transfer schema.

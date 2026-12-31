@@ -38,6 +38,7 @@ const (
 // The intent is to support generic extraction without embedding dataset-specific logic.
 // Extractors are applied to the provided byte window (usually a header read).
 type Config struct {
+	Schema           string             `json:"$schema,omitempty" yaml:"$schema,omitempty"`
 	ReadStrategy     ReadStrategyConfig `json:"read_strategy,omitempty" yaml:"read_strategy,omitempty"`
 	QuarantinePrefix string             `json:"quarantine_prefix,omitempty" yaml:"quarantine_prefix,omitempty"`
 	Extract          []ExtractorConfig  `json:"extract" yaml:"extract"`

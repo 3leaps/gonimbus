@@ -1,18 +1,22 @@
 package atlas
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
-	"gopkg.in/yaml.v3"
-
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 	"github.com/3leaps/gonimbus/pkg/probe"
 )
+
+var recipeWarningWriter io.Writer = os.Stderr
 
 type Recipe struct {
 	Schema       string                 `json:"$schema,omitempty" yaml:"$schema,omitempty"`
@@ -43,14 +47,57 @@ func LoadRecipeFile(path string) (*Recipe, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read atlas recipe: %w", err)
 	}
+	return LoadRecipeFromBytes(data, path)
+}
+
+func LoadRecipeFromBytes(data []byte, path string) (*Recipe, error) {
+	return loadRecipeFromBytesWithWarnings(data, path, recipeWarningWriter)
+}
+
+func loadRecipeFromBytesWithWarnings(data []byte, path string, warnOut io.Writer) (*Recipe, error) {
+	ext := strings.ToLower(filepath.Ext(path))
 	var recipe Recipe
-	if err := yaml.Unmarshal(data, &recipe); err != nil {
-		return nil, fmt.Errorf("parse atlas recipe: %w", err)
+	switch ext {
+	case ".json":
+		if err := decodeRecipeJSONStrict(data, &recipe); err != nil {
+			return nil, fmt.Errorf("parse atlas recipe: %w", err)
+		}
+	default:
+		var warnBuf bytes.Buffer
+		yamlErr := yamlcore.UnmarshalStrict(data, path, &recipe, &warnBuf)
+		if yamlErr != nil {
+			if ext != ".yaml" && ext != ".yml" && yamlcore.CanFallbackToJSON(yamlErr, data) {
+				var jsonRecipe Recipe
+				if jErr := decodeRecipeJSONStrict(data, &jsonRecipe); jErr == nil {
+					if err := jsonRecipe.Validate(); err != nil {
+						return nil, err
+					}
+					return &jsonRecipe, nil
+				}
+			}
+			return nil, fmt.Errorf("parse atlas recipe: %w", yamlErr)
+		}
+		if warnOut != nil && warnBuf.Len() > 0 {
+			_, _ = warnOut.Write(warnBuf.Bytes())
+		}
 	}
 	if err := recipe.Validate(); err != nil {
 		return nil, err
 	}
 	return &recipe, nil
+}
+
+func decodeRecipeJSONStrict(data []byte, recipe *Recipe) error {
+	var rawMap map[string]json.RawMessage
+	if err := yamlcore.UnmarshalStrictJSON(data, &rawMap); err != nil {
+		return err
+	}
+	for _, k := range []string{"$schema", "version", "hash", "coverage", "dimensions", "shard_by", "system_fields"} {
+		if v, exists := rawMap[k]; exists && bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			return fmt.Errorf("%s: expected value, found null", k)
+		}
+	}
+	return yamlcore.UnmarshalStrictJSON(data, recipe)
 }
 
 func (r *Recipe) Validate() error {
