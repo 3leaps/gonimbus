@@ -26,8 +26,8 @@ func loadProbeConfigSchemaValidator(t *testing.T) *schema.Validator {
 	return v
 }
 
-func TestDecodeConfigBytes_BehaviourChangeTable(t *testing.T) {
-	t.Run("Row2_top_level_schema_field_accepted", func(t *testing.T) {
+func TestDecodeConfigBytes_StrictYAML12AndRFC8259Parity(t *testing.T) {
+	t.Run("top_level_schema_field_accepted", func(t *testing.T) {
 		input := []byte(`$schema: "https://schemas.3leaps.dev/gonimbus/v1.0.0/probe-config.schema.json"
 extract:
   - name: doc_date
@@ -43,7 +43,7 @@ extract:
 		require.Empty(t, warn.String())
 	})
 
-	t.Run("Row3_unknown_fields_refused_in_YAML_and_JSON", func(t *testing.T) {
+	t.Run("unknown_and_case_mismatched_fields_refused_in_YAML_and_JSON", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			path string
@@ -64,6 +64,16 @@ extract:
 				path: "probe.json",
 				raw:  `{"unknown_key":1,"extract":[{"name":"a","type":"regex","pattern":"x"}]}`,
 			},
+			{
+				name: "case-mismatched top-level key json",
+				path: "probe.json",
+				raw:  `{"QUARANTINE_PREFIX":"q/","extract":[{"name":"a","type":"regex","pattern":"x"}]}`,
+			},
+			{
+				name: "case-mismatched nested key json",
+				path: "probe.json",
+				raw:  `{"extract":[{"NAME":"a","type":"regex","pattern":"x"}]}`,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := probe.DecodeConfigBytes([]byte(tc.raw), tc.path, &bytes.Buffer{})
@@ -72,7 +82,7 @@ extract:
 		}
 	})
 
-	t.Run("Row4_numeric_and_string_byte_counts_aligned_with_schema", func(t *testing.T) {
+	t.Run("positive_numeric_and_string_byte_counts_aligned_with_schema", func(t *testing.T) {
 		validator := loadProbeConfigSchemaValidator(t)
 		for _, jsonSample := range []string{
 			`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":64,"chunk_bytes":16},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`,
@@ -96,11 +106,18 @@ extract:
 		require.EqualValues(t, 64, cfg.ReadStrategy.MaxBytesValue)
 		require.EqualValues(t, 16, cfg.ReadStrategy.ChunkBytesValue)
 
-		// Invalid types and overflow at max_bytes / chunk_bytes must fail closed.
+		// Zero, negative, non-integer, null, and overflow counts fail closed at decode time
+		// even when read_strategy.mode is fixed_window.
 		for _, bad := range []struct {
 			path string
 			raw  string
 		}{
+			{"probe.yaml", "read_strategy:\n  mode: fixed_window\n  max_bytes: 0\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.yaml", "read_strategy:\n  mode: fixed_window\n  max_bytes: -1\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.yaml", "read_strategy:\n  mode: fixed_window\n  chunk_bytes: 0\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.json", `{"read_strategy":{"mode":"fixed_window","max_bytes":0},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
+			{"probe.json", `{"read_strategy":{"mode":"fixed_window","max_bytes":-16},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
+			{"probe.json", `{"read_strategy":{"mode":"fixed_window","chunk_bytes":0},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
 			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: 1.5\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
 			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: true\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
 			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes:\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
@@ -114,13 +131,19 @@ extract:
 		}
 	})
 
-	t.Run("Row13_unquoted_ISO_dates_in_derived_args_resolve_as_strings", func(t *testing.T) {
+	t.Run("unquoted_ISO_dates_and_integer_args_in_derived_transforms", func(t *testing.T) {
 		raw := []byte(`extract:
   - name: raw_day
     type: regex
     pattern: "([0-9]{4}-[0-9]{2}-[0-9]{2})"
     group: 1
 derived:
+  - name: year_part
+    from: raw_day
+    transform: substring
+    args:
+      start: 0
+      end: 4
   - name: slash_day
     from: raw_day
     transform: format
@@ -142,10 +165,28 @@ derived:
 		require.NoError(t, err)
 		require.NoError(t, cfg.Validate())
 		require.Empty(t, warn.String())
+
+		// Whole-number float literals (e.g. 0.0 / 4.0) into integer derived args fail closed in YAML & JSON.
+		for _, floatArg := range []struct {
+			path string
+			raw  string
+		}{
+			{
+				path: "probe.yaml",
+				raw:  "extract:\n  - name: a\n    type: regex\n    pattern: (x)\n    group: 1\nderived:\n  - name: d\n    from: a\n    transform: pad\n    args:\n      width: 4.0\n",
+			},
+			{
+				path: "probe.json",
+				raw:  `{"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}],"derived":[{"name":"d","from":"a","transform":"pad","args":{"width":4.0}}]}`,
+			},
+		} {
+			decoded, err := probe.DecodeConfigBytes([]byte(floatArg.raw), floatArg.path, &bytes.Buffer{})
+			require.NoError(t, err)
+			require.ErrorContains(t, decoded.Validate(), "must be an integer")
+		}
 	})
 
-	t.Run("Rows5_to_9_and_14_to_18_refusals_and_warnings", func(t *testing.T) {
-		// Row 8: YAML 1.1 scalar in string field warns on stderr.
+	t.Run("recursive_null_and_surrogate_and_yaml12_refusals", func(t *testing.T) {
 		var warn bytes.Buffer
 		cfg, err := probe.DecodeConfigBytes([]byte("quarantine_prefix: off\nextract:\n  - name: a\n    type: regex\n    pattern: '(1:30)'\n    group: 1\n    required: true\n    on_missing: quarantine\n"), "probe.yaml", &warn)
 		require.NoError(t, err)
@@ -155,33 +196,44 @@ derived:
 
 		refusals := []struct {
 			name string
+			path string
 			raw  string
 		}{
-			{"Row5_merge_key", "base: &b\n  quarantine_prefix: q/\n<<: *b\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
-			{"Row6_legacy_octal", "extract:\n  - name: a\n    type: regex\n    pattern: (x)\n    group: 0755\n"},
-			{"Row6_underscore_in_string", "quarantine_prefix: 2026_12_31\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
-			{"Row7_yaml11_bool_in_bool", "extract:\n  - name: a\n    type: regex\n    pattern: x\n    required: yes\n"},
-			{"Row9_duplicate_key", "quarantine_prefix: a/\nquarantine_prefix: b/\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
-			{"Row14_unquoted_int_in_string", "quarantine_prefix: 20261231\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
-			{"Row14_unquoted_int_in_string_slice", "extract:\n  - name: a\n    type: xml_xpath\n    xpath_priority: [//a, 1]\n"},
-			{"Row15_empty_null_into_string", "quarantine_prefix:\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
-			{"Row15_empty_null_into_struct", "read_strategy:\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
-			{"Row16_empty_file", ""},
-			{"Row16_comment_only", "# only a comment\n"},
-			{"Row17_multiple_documents", "extract:\n  - name: a\n    type: regex\n    pattern: x\n---\nextract:\n  - name: b\n    type: regex\n    pattern: y\n"},
-			{"Row18_float_into_int", "extract:\n  - name: a\n    type: regex\n    pattern: (x)\n    group: 1.0\n"},
-			{"Row18_int64_overflow", "extract:\n  - name: a\n    type: regex\n    pattern: (x)\n    group: 99999999999999999999999\n"},
-			{"Row18_custom_tag", "quarantine_prefix: !custom foo\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"merge_key", "probe.yaml", "base: &b\n  quarantine_prefix: q/\n<<: *b\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"legacy_octal", "probe.yaml", "extract:\n  - name: a\n    type: regex\n    pattern: (x)\n    group: 0755\n"},
+			{"underscore_in_string", "probe.yaml", "quarantine_prefix: 2026_12_31\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"yaml11_bool_in_bool", "probe.yaml", "extract:\n  - name: a\n    type: regex\n    pattern: x\n    required: yes\n"},
+			{"duplicate_key_yaml", "probe.yaml", "quarantine_prefix: a/\nquarantine_prefix: b/\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"duplicate_key_json", "probe.json", `{"quarantine_prefix":"a/","quarantine_prefix":"b/","extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
+			{"unquoted_int_in_string", "probe.yaml", "quarantine_prefix: 20261231\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"unquoted_int_in_string_slice", "probe.yaml", "extract:\n  - name: a\n    type: xml_xpath\n    xpath_priority: [//a, 1]\n"},
+			{"empty_null_into_string", "probe.yaml", "quarantine_prefix:\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"empty_null_into_struct", "probe.yaml", "read_strategy:\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"empty_null_into_extract_slice_yaml", "probe.yaml", "extract:\n"},
+			{"empty_null_into_derived_slice_yaml", "probe.yaml", "extract:\n  - name: a\n    type: regex\n    pattern: x\nderived:\n"},
+			{"explicit_null_xpath_priority_yaml", "probe.yaml", "extract:\n  - name: a\n    type: xml_xpath\n    xpath: //a\n    xpath_priority: null\n"},
+			{"explicit_null_derived_args_yaml", "probe.yaml", "extract:\n  - name: a\n    type: regex\n    pattern: x\nderived:\n  - name: d\n    from: a\n    transform: lowercase\n    args: null\n"},
+			{"nested_null_group_json", "probe.json", `{"extract":[{"name":"a","type":"regex","pattern":"(x)","group":null}]}`},
+			{"nested_null_has_header_json", "probe.json", `{"extract":[{"name":"a","type":"delimited","column":"c","has_header":null}]}`},
+			{"unpaired_surrogate_json", "probe.json", `{"quarantine_prefix":"bad-\uD800","extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
+			{"deep_nesting_json", "probe.json", strings.Repeat("[", 130) + strings.Repeat("]", 130)},
+			{"empty_file", "probe.yaml", ""},
+			{"comment_only", "probe.yaml", "# only a comment\n"},
+			{"multiple_documents", "probe.yaml", "extract:\n  - name: a\n    type: regex\n    pattern: x\n---\nextract:\n  - name: b\n    type: regex\n    pattern: y\n"},
+			{"float_into_int_yaml", "probe.yaml", "extract:\n  - name: a\n    type: regex\n    pattern: (x)\n    group: 1.0\n"},
+			{"float_into_int_json", "probe.json", `{"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1.0}]}`},
+			{"int64_overflow", "probe.yaml", "extract:\n  - name: a\n    type: regex\n    pattern: (x)\n    group: 99999999999999999999999\n"},
+			{"custom_tag", "probe.yaml", "quarantine_prefix: !custom foo\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
 		}
 		for _, tc := range refusals {
 			t.Run(tc.name, func(t *testing.T) {
-				_, err := probe.DecodeConfigBytes([]byte(tc.raw), "probe.yaml", &bytes.Buffer{})
+				_, err := probe.DecodeConfigBytes([]byte(tc.raw), tc.path, &bytes.Buffer{})
 				require.Error(t, err)
 			})
 		}
 	})
 
-	t.Run("Row9_alias_expansion_budget_refused", func(t *testing.T) {
+	t.Run("alias_expansion_budget_refused", func(t *testing.T) {
 		raw := []byte(`extract:
   - name: a
     type: xml_xpath
@@ -190,7 +242,6 @@ derived:
 		_, err := probe.DecodeConfigBytes(raw, "probe.yaml", &bytes.Buffer{})
 		require.NoError(t, err)
 
-		// Exceed MaxExpandedNodes (100,000) via geometric alias fan-out into nested derived args.
 		var b strings.Builder
 		b.WriteString("extract:\n  - name: a\n    type: regex\n    pattern: x\nderived:\n  - name: d\n    from: a\n    transform: lowercase\n    args:\n")
 		b.WriteString("      l0: &l0 [1,2,3,4,5,6,7,8,9,10]\n")

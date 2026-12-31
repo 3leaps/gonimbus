@@ -2,6 +2,7 @@ package yamlcore_test
 
 import (
 	"bytes"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -128,20 +129,31 @@ func TestRepositoryYAMLFixturesYAML11Audit(t *testing.T) {
 	require.GreaterOrEqual(t, checked, 20)
 }
 
-func TestYAML11LintPolicy_RefusalsAndWarnings(t *testing.T) {
+func TestYAML11LintPolicy_RefusalsWarningsTruncationAndSignedOctal(t *testing.T) {
 	type sample struct {
 		Count int    `yaml:"count,omitempty"`
 		Flag  bool   `yaml:"flag,omitempty"`
 		Label string `yaml:"label,omitempty"`
 	}
 
-	t.Run("legacy octal refused with 0o and decimal guidance", func(t *testing.T) {
+	t.Run("unsigned legacy octal refused with 0o and decimal guidance", func(t *testing.T) {
 		var dst sample
 		var warn bytes.Buffer
 		err := yamlcore.UnmarshalStrict([]byte("count: 0755\n"), "sample.yaml", &dst, &warn)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), `"0o755"`)
 		require.Contains(t, err.Error(), `"755"`)
+		require.Empty(t, warn.String())
+	})
+
+	t.Run("signed legacy octal refused without invalid signed 0o syntax", func(t *testing.T) {
+		var dst sample
+		var warn bytes.Buffer
+		err := yamlcore.UnmarshalStrict([]byte("count: -0755\n"), "sample.yaml", &dst, &warn)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), "-0o")
+		require.Contains(t, err.Error(), `"-493"`)
+		require.Contains(t, err.Error(), `"-755"`)
 		require.Empty(t, warn.String())
 	})
 
@@ -165,14 +177,43 @@ func TestYAML11LintPolicy_RefusalsAndWarnings(t *testing.T) {
 		require.Empty(t, warn.String())
 	})
 
-	t.Run("yaml11 bool into bool field refused with hint and no stderr warning", func(t *testing.T) {
+	t.Run("yaml11 bool into bool field refused with path-matched hint and no stderr warning", func(t *testing.T) {
 		var dst sample
 		var warn bytes.Buffer
-		err := yamlcore.UnmarshalStrict([]byte("flag: yes\n"), "sample.yaml", &dst, &warn)
+		err := yamlcore.UnmarshalStrict([]byte("label: no\nflag: yes\n"), "sample.yaml", &dst, &warn)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "expected bool, found string")
 		require.Contains(t, err.Error(), `unquoted YAML 1.1 literal "yes"`)
+		require.NotContains(t, err.Error(), `unquoted YAML 1.1 literal "no"`)
 		require.Empty(t, warn.String())
+	})
+
+	t.Run("unrelated type mismatch does not misattribute pending yaml11 warning", func(t *testing.T) {
+		var dst sample
+		var warn bytes.Buffer
+		err := yamlcore.UnmarshalStrict([]byte("label: no\ncount: not_an_int\n"), "sample.yaml", &dst, &warn)
+		require.Error(t, err)
+		require.NotContains(t, err.Error(), `unquoted YAML 1.1 literal "no"`)
+		require.Empty(t, warn.String())
+	})
+
+	t.Run("truncated warning stream fails closed so trailing octal cannot bypass lint", func(t *testing.T) {
+		maxWarn := yamlcore.StrictOptions().Limits.MaxWarnings
+		var b strings.Builder
+		b.WriteString("items:\n")
+		for i := 0; i < maxWarn+10; i++ {
+			b.WriteString("  - no\n")
+		}
+		b.WriteString("count: 0755\n")
+
+		var dst struct {
+			Items []string `yaml:"items"`
+			Count int      `yaml:"count"`
+		}
+		err := yamlcore.UnmarshalStrict([]byte(b.String()), "truncated.yaml", &dst, &bytes.Buffer{})
+		require.Error(t, err)
+		var refusal *yamlcore.LintRefusalError
+		require.ErrorAs(t, err, &refusal)
 	})
 
 	t.Run("yaml11 bool and sexagesimal into string field succeed with warning", func(t *testing.T) {
@@ -190,23 +231,89 @@ func TestYAML11LintPolicy_RefusalsAndWarnings(t *testing.T) {
 	})
 }
 
-func TestCanFallbackToJSON_BlocksSecurityRefusals(t *testing.T) {
-	type sample struct {
-		A string `json:"a" yaml:"a"`
-	}
-	dupJSON := []byte(`{"a":"first","a":"second"}`)
-	var s sample
-	err := yamlcore.UnmarshalStrict(dupJSON, "", &s, nil)
-	require.Error(t, err)
-	require.False(t, yamlcore.CanFallbackToJSON(err, dupJSON), "duplicate-key JSON must never fall back")
+func TestReadBoundedAndStrictRFC8259JSON_SecurityInvariants(t *testing.T) {
+	t.Run("ReadBounded and ReadFileBounded refuse inputs over MaxInputBytes", func(t *testing.T) {
+		maxBytes := yamlcore.StrictOptions().Limits.MaxInputBytes
+		oversize := bytes.Repeat([]byte("a"), maxBytes+1)
 
-	// A synthetic YAML syntax error on valid duplicate-free JSON is eligible, while
-	// duplicate-key JSON is still blocked even if wrapped in a syntax error.
-	validJSON := []byte(`{"a":"ok"}`)
-	synErr := &yaml.Error{Kind: yaml.ErrorKindSyntax, Message: "synthetic syntax error"}
-	require.True(t, yamlcore.CanFallbackToJSON(synErr, validJSON))
-	require.False(t, yamlcore.CanFallbackToJSON(synErr, dupJSON))
-	var fresh sample
-	require.NoError(t, yamlcore.UnmarshalStrictJSON(validJSON, &fresh))
-	require.Equal(t, "ok", fresh.A)
+		_, err := yamlcore.ReadBounded(bytes.NewReader(oversize))
+		require.ErrorIs(t, err, yamlcore.ErrInputTooLarge)
+
+		tmpPath := filepath.Join(t.TempDir(), "oversize.yaml")
+		require.NoError(t, os.WriteFile(tmpPath, oversize, 0o600))
+		_, err = yamlcore.ReadFileBounded(tmpPath)
+		require.ErrorIs(t, err, yamlcore.ErrInputTooLarge)
+	})
+
+	t.Run("iterative depth cap blocks deep nesting without recursion", func(t *testing.T) {
+		maxDepth := yamlcore.StrictOptions().Limits.MaxDepth
+		deepArrays := strings.Repeat("[", maxDepth+1) + strings.Repeat("]", maxDepth+1)
+		err := yamlcore.ValidateStrictRFC8259JSON([]byte(deepArrays), false)
+		require.ErrorContains(t, err, "exceeds max_depth")
+
+		// Massive unclosed bracket prefix fails immediately at depth 129 without stack growth.
+		unclosed := bytes.Repeat([]byte("["), 200_000)
+		err = yamlcore.ValidateStrictRFC8259JSON(unclosed, false)
+		require.ErrorContains(t, err, "exceeds max_depth")
+	})
+
+	t.Run("duplicate JSON keys including unicode escapes are refused", func(t *testing.T) {
+		type sample struct {
+			A     string `yaml:"a,omitempty"`
+			Emoji string `yaml:"😀,omitempty"`
+		}
+		for _, raw := range []string{
+			`{"a":"first","a":"second"}`,
+			`{"a":"first","\u0061":"second"}`,
+			`{"😀":"first","\uD83D\uDE00":"second"}`,
+		} {
+			var dst sample
+			err := yamlcore.UnmarshalStrictJSON([]byte(raw), "sample.json", &dst, false)
+			require.ErrorContains(t, err, "duplicate JSON object key", raw)
+		}
+	})
+
+	t.Run("unpaired UTF-16 surrogates refused while valid surrogate pairs round-trip", func(t *testing.T) {
+		type sample struct {
+			S string `yaml:"s"`
+		}
+		for _, bad := range []string{
+			`{"s":"\uD83D"}`,
+			`{"s":"\uDE00"}`,
+			`{"s":"\uD83D\u0041"}`,
+			`{"s":"\\uD83D\uDE00"}`,
+		} {
+			var dst sample
+			err := yamlcore.UnmarshalStrictJSON([]byte(bad), "bad.json", &dst, false)
+			require.ErrorContains(t, err, "surrogate", bad)
+		}
+
+		var okDst sample
+		err := yamlcore.UnmarshalStrictJSON([]byte(`{"s":"prefix-\uD83D\uDE00-suffix"}`), "ok.json", &okDst, true)
+		require.NoError(t, err)
+		require.Equal(t, "prefix-😀-suffix", okDst.S)
+		require.False(t, strings.ContainsRune(okDst.S, '\uFFFD'))
+	})
+
+	t.Run("exact-case struct matching and disallowNull enforcement on JSON", func(t *testing.T) {
+		type inner struct {
+			Count int `yaml:"count"`
+		}
+		type sample struct {
+			Name  string `yaml:"name"`
+			Inner inner  `yaml:"inner"`
+		}
+
+		var dst sample
+		err := yamlcore.UnmarshalStrictJSON([]byte(`{"NAME":"wrong-case","inner":{"count":1}}`), "case.json", &dst, true)
+		require.Error(t, err, "case-mismatched JSON keys must be rejected")
+
+		err = yamlcore.UnmarshalStrictJSON([]byte(`{"name":"ok","inner":null}`), "null.json", &dst, true)
+		require.ErrorContains(t, err, "null")
+
+		err = yamlcore.UnmarshalStrictJSON([]byte(fmt.Sprintf(`{"name":"ok","inner":{"count":%d}}`, 1)), "valid.json", &dst, true)
+		require.NoError(t, err)
+		require.Equal(t, "ok", dst.Name)
+		require.Equal(t, 1, dst.Inner.Count)
+	})
 }

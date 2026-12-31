@@ -1,8 +1,6 @@
 package manifest
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,11 +10,6 @@ import (
 
 	"github.com/3leaps/gonimbus/internal/yamlcore"
 )
-
-// manifestWarningWriter receives YAML 1.1 compatibility warnings emitted on
-// string-context scalars. Tests may swap it temporarily within single-threaded
-// test cases or inspect CLI stderr.
-var manifestWarningWriter io.Writer = os.Stderr
 
 // Load reads and validates a manifest from the given file path.
 //
@@ -31,8 +24,8 @@ var manifestWarningWriter io.Writer = os.Stderr
 //   - The file content is not valid YAML or JSON
 //   - The manifest fails schema validation
 func Load(path string) (*Manifest, error) {
-	// Read file contents
-	data, err := os.ReadFile(path)
+	// Read file contents within MaxInputBytes budget.
+	data, err := yamlcore.ReadFileBounded(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, fmt.Errorf("manifest file not found: %s", path)
@@ -55,11 +48,15 @@ func Load(path string) (*Manifest, error) {
 // into the typed struct. This ensures strict validation including rejection
 // of unknown fields (additionalProperties: false in the schema).
 func LoadFromBytes(data []byte, path string) (*Manifest, error) {
+	return loadFromBytesWithWarnings(data, path, os.Stderr)
+}
+
+func loadFromBytesWithWarnings(data []byte, path string, warnOut io.Writer) (*Manifest, error) {
 	if len(data) == 0 {
 		return nil, errors.New("manifest file is empty")
 	}
 
-	manifest, err := loadAndValidateJobManifest(data, path)
+	manifest, err := loadAndValidateJobManifest(data, path, warnOut)
 	if err != nil {
 		return nil, err
 	}
@@ -74,19 +71,19 @@ func LoadFromBytes(data []byte, path string) (*Manifest, error) {
 	return manifest, nil
 }
 
-// LoadFromReader reads and validates a manifest from an io.Reader.
+// LoadFromReader reads and validates a manifest from an io.Reader within MaxInputBytes.
 //
 // The path parameter is used for error messages and format detection.
-// If path is empty, format detection falls back to trying YAML first.
+// If path is empty, format detection falls back to YAML 1.2.2 Core (a superset of JSON).
 func LoadFromReader(r io.Reader, path string) (*Manifest, error) {
-	data, err := io.ReadAll(r)
+	data, err := yamlcore.ReadBounded(r)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read manifest: %w", err)
 	}
 	return LoadFromBytes(data, path)
 }
 
-func loadAndValidateJobManifest(data []byte, path string) (*Manifest, error) {
+func loadAndValidateJobManifest(data []byte, path string, warnOut io.Writer) (*Manifest, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 
 	switch ext {
@@ -98,25 +95,21 @@ func loadAndValidateJobManifest(data []byte, path string) (*Manifest, error) {
 		if err := ValidateRaw(jsonData); err != nil {
 			return nil, err
 		}
-		return parseJSON(data)
+		return parseJSON(jsonData, path)
 	case ".yaml", ".yml":
-		return loadJobManifestYAML(data, path, manifestWarningWriter)
+		return loadJobManifestYAML(data, path, warnOut)
 	default:
-		var warnBuf bytes.Buffer
-		m, yamlErr := loadJobManifestYAML(data, path, &warnBuf)
-		if yamlErr == nil {
-			if manifestWarningWriter != nil && warnBuf.Len() > 0 {
-				_, _ = manifestWarningWriter.Write(warnBuf.Bytes())
-			}
-			return m, nil
-		}
-		if yamlcore.CanFallbackToJSON(yamlErr, data) {
-			if jsonData, jErr := validateRawJSONSyntax(data, "manifest"); jErr == nil {
+		if looksLikeJSONDocument(data) {
+			if jsonData, jsonErr := yamlcore.NormalizeStrictRFC8259JSON(data, false); jsonErr == nil {
 				if err := ValidateRaw(jsonData); err != nil {
 					return nil, err
 				}
-				return parseJSON(data)
+				return parseJSON(jsonData, path)
 			}
+		}
+		m, yamlErr := loadJobManifestYAML(data, path, warnOut)
+		if yamlErr == nil {
+			return m, nil
 		}
 		var vErrs ValidationErrors
 		if errors.As(yamlErr, &vErrs) {
@@ -132,7 +125,7 @@ func loadJobManifestYAML(data []byte, path string, warnOut io.Writer) (*Manifest
 		return nil, fmt.Errorf("invalid YAML in manifest: %w", rawErr)
 	}
 	if err := ValidateRaw(ijsonData); err != nil {
-		return nil, yamlcore.EnrichDecodeError(err, path, warnings)
+		return nil, yamlcore.EnrichDecodeError(err, path, warnings, validationErrorPointers(err)...)
 	}
 	var m Manifest
 	if err := yamlcore.UnmarshalAfterIJSON(data, path, &m, warnings, warnOut); err != nil {
@@ -141,10 +134,34 @@ func loadJobManifestYAML(data []byte, path string, warnOut io.Writer) (*Manifest
 	return &m, nil
 }
 
-// parseJSON parses manifest data as JSON into a fresh Manifest value.
-func parseJSON(data []byte) (*Manifest, error) {
+func validationErrorPointers(err error) []string {
+	var vErrs ValidationErrors
+	if errors.As(err, &vErrs) {
+		ptrs := make([]string, 0, len(vErrs))
+		for _, ve := range vErrs {
+			if ve.Path != "" {
+				ptrs = append(ptrs, ve.Path)
+			}
+		}
+		return ptrs
+	}
+	var tvErrs transferValidationErrors
+	if errors.As(err, &tvErrs) {
+		ptrs := make([]string, 0, len(tvErrs))
+		for _, ve := range tvErrs {
+			if ve.Path != "" {
+				ptrs = append(ptrs, ve.Path)
+			}
+		}
+		return ptrs
+	}
+	return nil
+}
+
+// parseJSON parses manifest data as bounded RFC 8259 JSON into a fresh Manifest value.
+func parseJSON(data []byte, path string) (*Manifest, error) {
 	var manifest Manifest
-	if err := yamlcore.UnmarshalStrictJSON(data, &manifest); err != nil {
+	if err := yamlcore.UnmarshalStrictJSON(data, path, &manifest, false); err != nil {
 		return nil, fmt.Errorf("invalid JSON in manifest: %w", err)
 	}
 	return &manifest, nil
@@ -177,12 +194,23 @@ func validateConnectionSemantics(m *Manifest) error {
 }
 
 func validateRawJSONSyntax(data []byte, kind string) ([]byte, error) {
-	var raw any
-	if err := json.Unmarshal(data, &raw); err != nil {
+	norm, err := yamlcore.NormalizeStrictRFC8259JSON(data, false)
+	if err != nil {
 		return nil, fmt.Errorf("invalid JSON in %s: %w", kind, err)
 	}
-	if err := yamlcore.ValidateJSONNoDuplicateKeys(data); err != nil {
-		return nil, fmt.Errorf("invalid JSON in %s: %w", kind, err)
+	return norm, nil
+}
+
+func looksLikeJSONDocument(data []byte) bool {
+	for _, b := range data {
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{', '[':
+			return true
+		default:
+			return false
+		}
 	}
-	return data, nil
+	return false
 }

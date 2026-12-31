@@ -9,6 +9,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -102,7 +103,7 @@ func roleFiles(rolesDir string) ([]string, error) {
 // yamlprims (enforcing YAML 1.2.2 Core semantics, duplicate-key refusal, and
 // YAML 1.1 hazard checks) and validates it against the compiled role schema.
 func validateFile(schema *jsonschema.Schema, path string) error {
-	raw, err := os.ReadFile(path) // #nosec G304 -- repo-relative role path
+	raw, err := yamlcore.ReadFileBounded(path)
 	if err != nil {
 		return fmt.Errorf("%s: read: %v", filepath.Base(path), err)
 	}
@@ -115,8 +116,31 @@ func validateFile(schema *jsonschema.Schema, path string) error {
 		return fmt.Errorf("%s: decode json: %v", filepath.Base(path), err)
 	}
 	if err := schema.Validate(doc); err != nil {
-		return fmt.Errorf("%s: %v", filepath.Base(path), yamlcore.EnrichDecodeError(err, filepath.Base(path), warnings))
+		ptrs := collectSchemaErrorPointers(err)
+		return fmt.Errorf("%s: %v", filepath.Base(path), yamlcore.EnrichDecodeError(err, filepath.Base(path), warnings, ptrs...))
 	}
 	yamlcore.EmitWarnings(os.Stderr, filepath.Base(path), warnings)
 	return nil
+}
+
+func collectSchemaErrorPointers(err error) []string {
+	var ve *jsonschema.ValidationError
+	if !errors.As(err, &ve) || ve == nil {
+		return nil
+	}
+	var out []string
+	stack := []*jsonschema.ValidationError{ve}
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if cur.InstanceLocation != "" {
+			out = append(out, cur.InstanceLocation)
+		}
+		for i := len(cur.Causes) - 1; i >= 0; i-- {
+			if cur.Causes[i] != nil {
+				stack = append(stack, cur.Causes[i])
+			}
+		}
+	}
+	return out
 }

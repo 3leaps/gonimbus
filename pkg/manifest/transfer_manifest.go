@@ -1,11 +1,11 @@
 package manifest
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -219,11 +219,15 @@ func ValidateTransfer(m *TransferManifest) error {
 
 // LoadTransferFromBytes parses and validates a transfer manifest from raw bytes.
 func LoadTransferFromBytes(data []byte, path string) (*TransferManifest, error) {
+	return loadTransferFromBytesWithWarnings(data, path, os.Stderr)
+}
+
+func loadTransferFromBytesWithWarnings(data []byte, path string, warnOut io.Writer) (*TransferManifest, error) {
 	if len(data) == 0 {
 		return nil, errors.New("transfer manifest file is empty")
 	}
 
-	manifest, err := loadAndValidateTransferManifest(data, path)
+	manifest, err := loadAndValidateTransferManifest(data, path, warnOut)
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +236,7 @@ func LoadTransferFromBytes(data []byte, path string) (*TransferManifest, error) 
 	return manifest, nil
 }
 
-func loadAndValidateTransferManifest(data []byte, path string) (*TransferManifest, error) {
+func loadAndValidateTransferManifest(data []byte, path string, warnOut io.Writer) (*TransferManifest, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 
 	switch ext {
@@ -247,30 +251,26 @@ func loadAndValidateTransferManifest(data []byte, path string) (*TransferManifes
 		if err := ValidateTransferRaw(jsonData); err != nil {
 			return nil, err
 		}
-		return parseTransferJSON(data)
+		return parseTransferJSON(jsonData, path)
 
 	case ".yaml", ".yml":
-		return loadTransferManifestYAML(data, path, manifestWarningWriter)
+		return loadTransferManifestYAML(data, path, warnOut)
 
 	default:
-		var warnBuf bytes.Buffer
-		m, yamlErr := loadTransferManifestYAML(data, path, &warnBuf)
-		if yamlErr == nil {
-			if manifestWarningWriter != nil && warnBuf.Len() > 0 {
-				_, _ = manifestWarningWriter.Write(warnBuf.Bytes())
-			}
-			return m, nil
-		}
-		if yamlcore.CanFallbackToJSON(yamlErr, data) {
-			if jsonData, jErr := validateRawJSONSyntax(data, "transfer manifest"); jErr == nil {
+		if looksLikeJSONDocument(data) {
+			if jsonData, jsonErr := yamlcore.NormalizeStrictRFC8259JSON(data, false); jsonErr == nil {
 				if err := rejectTransferFileSource(jsonData); err != nil {
 					return nil, err
 				}
 				if err := ValidateTransferRaw(jsonData); err != nil {
 					return nil, err
 				}
-				return parseTransferJSON(data)
+				return parseTransferJSON(jsonData, path)
 			}
+		}
+		m, yamlErr := loadTransferManifestYAML(data, path, warnOut)
+		if yamlErr == nil {
+			return m, nil
 		}
 		var tvErrs transferValidationErrors
 		if errors.As(yamlErr, &tvErrs) || strings.Contains(yamlErr.Error(), "provider=file sources") {
@@ -289,7 +289,7 @@ func loadTransferManifestYAML(data []byte, path string, warnOut io.Writer) (*Tra
 		return nil, err
 	}
 	if err := ValidateTransferRaw(ijsonData); err != nil {
-		return nil, yamlcore.EnrichDecodeError(err, path, warnings)
+		return nil, yamlcore.EnrichDecodeError(err, path, warnings, validationErrorPointers(err)...)
 	}
 	var m TransferManifest
 	if err := yamlcore.UnmarshalAfterIJSON(data, path, &m, warnings, warnOut); err != nil {
@@ -298,9 +298,9 @@ func loadTransferManifestYAML(data []byte, path string, warnOut io.Writer) (*Tra
 	return &m, nil
 }
 
-func parseTransferJSON(data []byte) (*TransferManifest, error) {
+func parseTransferJSON(data []byte, path string) (*TransferManifest, error) {
 	var m TransferManifest
-	if err := yamlcore.UnmarshalStrictJSON(data, &m); err != nil {
+	if err := yamlcore.UnmarshalStrictJSON(data, path, &m, false); err != nil {
 		return nil, fmt.Errorf("invalid JSON in transfer manifest: %w", err)
 	}
 	return &m, nil

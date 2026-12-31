@@ -355,18 +355,11 @@ func requiredIntArg(args map[string]any, name string) (int, error) {
 	case int:
 		return x, nil
 	case int64:
+		if int64(int(x)) != x {
+			return 0, fmt.Errorf("integer out of range")
+		}
 		return int(x), nil
 	case int32:
-		return int(x), nil
-	case float64:
-		if x != float64(int(x)) {
-			return 0, fmt.Errorf("must be an integer")
-		}
-		return int(x), nil
-	case float32:
-		if x != float32(int(x)) {
-			return 0, fmt.Errorf("must be an integer")
-		}
 		return int(x), nil
 	default:
 		return 0, fmt.Errorf("must be an integer")
