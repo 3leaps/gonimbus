@@ -16,8 +16,8 @@ import (
 
 	"github.com/fulmenhq/gofulmen/foundry"
 	"github.com/spf13/cobra"
-	"gopkg.in/yaml.v3"
 
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 	"github.com/3leaps/gonimbus/pkg/content"
 	"github.com/3leaps/gonimbus/pkg/match"
 	"github.com/3leaps/gonimbus/pkg/output"
@@ -219,8 +219,11 @@ func runContentProbeWork(cmd *cobra.Command, args []string, ctx context.Context,
 		return probeSetupExit(foundry.ExitInvalidArgument, "Invalid probe emit mode")
 	}
 
-	cfgBytes, err := os.ReadFile(contentProbeConfigPath) // #nosec G304 -- operator-supplied probe config path is the CLI input being read.
+	cfgBytes, err := yamlcore.ReadFileBounded(contentProbeConfigPath)
 	if err != nil {
+		if errors.Is(err, yamlcore.ErrInputTooLarge) {
+			return probeSetupExit(foundry.ExitInvalidArgument, "Invalid probe configuration encoding")
+		}
 		return probeSetupExit(foundry.ExitFileReadError, "Failed to read probe configuration")
 	}
 	probeCfg, err := loadProbeConfig(cfgBytes, contentProbeConfigPath)
@@ -880,13 +883,7 @@ func isIncompleteProbeParseError(err error) bool {
 }
 
 func loadProbeConfig(data []byte, path string) (*probe.Config, error) {
-	var cfg probe.Config
-	// Heuristic: yaml.v3 can parse JSON as well; use extension only for better errors later.
-	_ = path
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return nil, err
-	}
-	return &cfg, nil
+	return probe.DecodeConfigBytes(data, path, os.Stderr)
 }
 
 func newContentProbeProber(cfg *probe.Config, rewriteCaptureNames []string) (*probe.Prober, error) {

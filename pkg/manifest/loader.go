@@ -1,7 +1,6 @@
 package manifest
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -9,7 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"github.com/3leaps/yamlprims/yaml"
+
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 )
 
 // Load reads and validates a manifest from the given file path.
@@ -25,8 +26,8 @@ import (
 //   - The file content is not valid YAML or JSON
 //   - The manifest fails schema validation
 func Load(path string) (*Manifest, error) {
-	// Read file contents
-	data, err := os.ReadFile(path)
+	// Read file contents within MaxInputBytes budget.
+	data, err := yamlcore.ReadFileBounded(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, fmt.Errorf("manifest file not found: %s", path)
@@ -49,25 +50,15 @@ func Load(path string) (*Manifest, error) {
 // into the typed struct. This ensures strict validation including rejection
 // of unknown fields (additionalProperties: false in the schema).
 func LoadFromBytes(data []byte, path string) (*Manifest, error) {
+	return loadFromBytesWithWarnings(data, path, os.Stderr)
+}
+
+func loadFromBytesWithWarnings(data []byte, path string, warnOut io.Writer) (*Manifest, error) {
 	if len(data) == 0 {
 		return nil, errors.New("manifest file is empty")
 	}
 
-	// Convert to JSON for schema validation
-	// This preserves all fields including unknown ones for additionalProperties check
-	jsonData, err := toJSON(data, path)
-	if err != nil {
-		return nil, err
-	}
-
-	// Validate raw JSON against schema BEFORE parsing into struct
-	// This catches unknown fields that would be silently ignored by struct unmarshaling
-	if err := ValidateRaw(jsonData); err != nil {
-		return nil, err
-	}
-
-	// Parse into typed struct
-	manifest, err := parseManifest(data, path)
+	manifest, warnings, err := loadAndValidateJobManifest(data, path)
 	if err != nil {
 		return nil, err
 	}
@@ -76,62 +67,112 @@ func LoadFromBytes(data []byte, path string) (*Manifest, error) {
 		return nil, err
 	}
 
+	yamlcore.EmitWarnings(warnOut, path, warnings)
+
 	// Apply defaults
 	manifest.ApplyDefaults()
 
 	return manifest, nil
 }
 
-// LoadFromReader reads and validates a manifest from an io.Reader.
+// LoadFromReader reads and validates a manifest from an io.Reader within MaxInputBytes.
 //
 // The path parameter is used for error messages and format detection.
-// If path is empty, format detection falls back to trying YAML first.
+// If path is empty, format detection falls back to YAML 1.2.2 Core (a superset of JSON).
 func LoadFromReader(r io.Reader, path string) (*Manifest, error) {
-	data, err := io.ReadAll(r)
+	data, err := yamlcore.ReadBounded(r)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read manifest: %w", err)
 	}
 	return LoadFromBytes(data, path)
 }
 
-// parseManifest parses the manifest data based on file extension.
-func parseManifest(data []byte, path string) (*Manifest, error) {
+func loadAndValidateJobManifest(data []byte, path string) (*Manifest, []yaml.LintDiagnostic, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 
 	switch ext {
 	case ".json":
-		return parseJSON(data)
+		jsonData, err := validateRawJSONSyntax(data, "manifest")
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := ValidateRaw(jsonData); err != nil {
+			return nil, nil, err
+		}
+		m, err := parseJSON(jsonData, path)
+		return m, nil, err
 	case ".yaml", ".yml":
-		return parseYAML(data)
+		return loadJobManifestYAML(data, path)
 	default:
-		// Unknown extension: try YAML first (more permissive), then JSON
-		manifest, yamlErr := parseYAML(data)
+		if hasUTF8BOM(data) && looksLikeJSONDocument(data[3:]) {
+			_, err := validateRawJSONSyntax(data, "manifest")
+			return nil, nil, err
+		}
+		if looksLikeJSONDocument(data) {
+			if jsonData, jsonErr := yamlcore.NormalizeStrictIJSON(data, false); jsonErr == nil {
+				if err := ValidateRaw(jsonData); err != nil {
+					return nil, nil, err
+				}
+				m, err := parseJSON(jsonData, path)
+				return m, nil, err
+			}
+		}
+		m, warnings, yamlErr := loadJobManifestYAML(data, path)
 		if yamlErr == nil {
-			return manifest, nil
+			return m, warnings, nil
 		}
-		manifest, jsonErr := parseJSON(data)
-		if jsonErr == nil {
-			return manifest, nil
+		var vErrs ValidationErrors
+		if errors.As(yamlErr, &vErrs) {
+			return nil, nil, yamlErr
 		}
-		// Both failed - return YAML error as it's the preferred format
-		return nil, fmt.Errorf("failed to parse manifest (tried YAML and JSON): %w", yamlErr)
+		return nil, nil, fmt.Errorf("failed to parse manifest (tried YAML and JSON): %w", yamlErr)
 	}
 }
 
-// parseJSON parses manifest data as JSON.
-func parseJSON(data []byte) (*Manifest, error) {
+func loadJobManifestYAML(data []byte, path string) (*Manifest, []yaml.LintDiagnostic, error) {
+	ijsonData, warnings, rawErr := yamlcore.LoadIJSON(data, path)
+	if rawErr != nil {
+		return nil, nil, fmt.Errorf("invalid YAML in manifest: %w", rawErr)
+	}
+	if err := ValidateRaw(ijsonData); err != nil {
+		return nil, nil, yamlcore.EnrichDecodeError(err, path, warnings, validationErrorPointers(err)...)
+	}
+	var m Manifest
+	if err := yamlcore.UnmarshalAfterIJSONDeferredWarnings(data, path, &m, warnings); err != nil {
+		return nil, nil, fmt.Errorf("invalid YAML in manifest: %w", err)
+	}
+	return &m, warnings, nil
+}
+
+func validationErrorPointers(err error) []string {
+	var vErrs ValidationErrors
+	if errors.As(err, &vErrs) {
+		ptrs := make([]string, 0, len(vErrs))
+		for _, ve := range vErrs {
+			if ve.Path != "" {
+				ptrs = append(ptrs, ve.Path)
+			}
+		}
+		return ptrs
+	}
+	var tvErrs transferValidationErrors
+	if errors.As(err, &tvErrs) {
+		ptrs := make([]string, 0, len(tvErrs))
+		for _, ve := range tvErrs {
+			if ve.Path != "" {
+				ptrs = append(ptrs, ve.Path)
+			}
+		}
+		return ptrs
+	}
+	return nil
+}
+
+// parseJSON parses manifest data as bounded RFC 8259 JSON into a fresh Manifest value.
+func parseJSON(data []byte, path string) (*Manifest, error) {
 	var manifest Manifest
-	if err := json.Unmarshal(data, &manifest); err != nil {
+	if err := yamlcore.UnmarshalStrictJSON(data, path, &manifest, false); err != nil {
 		return nil, fmt.Errorf("invalid JSON in manifest: %w", err)
-	}
-	return &manifest, nil
-}
-
-// parseYAML parses manifest data as YAML.
-func parseYAML(data []byte) (*Manifest, error) {
-	var manifest Manifest
-	if err := yaml.Unmarshal(data, &manifest); err != nil {
-		return nil, fmt.Errorf("invalid YAML in manifest: %w", err)
 	}
 	return &manifest, nil
 }
@@ -162,51 +203,28 @@ func validateConnectionSemantics(m *Manifest) error {
 	return nil
 }
 
-// toJSON converts the input data to JSON format for schema validation.
-// If the data is YAML, it's converted to JSON. If already JSON, it's returned as-is.
-func toJSON(data []byte, path string) ([]byte, error) {
-	ext := strings.ToLower(filepath.Ext(path))
-
-	switch ext {
-	case ".json":
-		// Already JSON, but validate it's valid JSON
-		var raw any
-		if err := json.Unmarshal(data, &raw); err != nil {
-			return nil, fmt.Errorf("invalid JSON in manifest: %w", err)
-		}
-		return data, nil
-
-	case ".yaml", ".yml":
-		return yamlToJSON(data)
-
-	default:
-		// Try YAML first (superset of JSON)
-		jsonData, err := yamlToJSON(data)
-		if err == nil {
-			return jsonData, nil
-		}
-		// Try raw JSON
-		var raw any
-		if jsonErr := json.Unmarshal(data, &raw); jsonErr == nil {
-			return data, nil
-		}
-		return nil, fmt.Errorf("failed to parse manifest (tried YAML and JSON): %w", err)
+func validateRawJSONSyntax(data []byte, kind string) ([]byte, error) {
+	norm, err := yamlcore.NormalizeStrictIJSON(data, false)
+	if err != nil {
+		return nil, fmt.Errorf("invalid JSON in %s: %w", kind, err)
 	}
+	return norm, nil
 }
 
-// yamlToJSON converts YAML data to JSON.
-func yamlToJSON(data []byte) ([]byte, error) {
-	// Parse YAML into generic structure
-	var raw any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("invalid YAML in manifest: %w", err)
-	}
+func hasUTF8BOM(data []byte) bool {
+	return len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF
+}
 
-	// Convert to JSON
-	jsonData, err := json.Marshal(raw)
-	if err != nil {
-		return nil, fmt.Errorf("failed to convert manifest to JSON: %w", err)
+func looksLikeJSONDocument(data []byte) bool {
+	for _, b := range data {
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{', '[':
+			return true
+		default:
+			return false
+		}
 	}
-
-	return jsonData, nil
+	return false
 }

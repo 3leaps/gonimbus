@@ -1,10 +1,15 @@
 package jobregistry
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 )
 
 func TestInvocationRejectsSignedMaterialInEveryForwardedString(t *testing.T) {
@@ -69,5 +74,16 @@ func TestInvocationValidatesSinceAndNameBeforePersistence(t *testing.T) {
 	inv.Name = strings.Repeat("x", 129)
 	if err := validateIndexBuildInvocation(inv); err == nil {
 		t.Fatal("expected oversized name rejection")
+	}
+}
+
+func TestReadManifestBytesAndSHA256RejectsOversizedManifest(t *testing.T) {
+	maxBytes := yamlcore.StrictOptions().Limits.MaxInputBytes
+	oversizePath := filepath.Join(t.TempDir(), "oversize-index.yaml")
+	if err := os.WriteFile(oversizePath, bytes.Repeat([]byte("a"), maxBytes+1), 0o600); err != nil {
+		t.Fatalf("write oversize manifest: %v", err)
+	}
+	if _, _, err := ReadManifestBytesAndSHA256(oversizePath); !errors.Is(err, yamlcore.ErrInputTooLarge) {
+		t.Fatalf("expected ErrInputTooLarge, got %v", err)
 	}
 }

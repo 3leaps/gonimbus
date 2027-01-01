@@ -11,10 +11,11 @@ import (
 	"math"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/3leaps/canonprims/canon"
 
 	"github.com/3leaps/gonimbus/internal/indexsubstrate"
 	"github.com/3leaps/gonimbus/pkg/indexreader"
@@ -580,103 +581,73 @@ func sortedUniqueStrings(values []string) []string {
 	return out
 }
 
-// marshalJCSSubset emits RFC 8785-compatible bytes for the closed query-spec
-// value domain used above: objects with ASCII keys, arrays, strings, booleans,
-// null, and signed integer types. Floats and arbitrary structs are refused.
+// marshalJCSSubset emits RFC 8785 canonical JSON (JCS) bytes via
+// github.com/3leaps/canonprims/canon for the closed query-spec value domain
+// used above: objects with UTF-8 string keys, string slices, strings, booleans,
+// null, and signed integers within ±(2^53-1). Floats, arbitrary structs,
+// invalid UTF-8, and non-I-JSON Unicode noncharacters (such as U+FFFF) are
+// refused fail-closed before receipt publication.
 func marshalJCSSubset(value any) ([]byte, error) {
-	var out []byte
-	var err error
-	out, err = appendJCSValue(out, value)
-	return out, err
+	normalized, err := prepareJCSQuerySpecValue(value)
+	if err != nil {
+		return nil, err
+	}
+	rawJSON, err := json.Marshal(normalized)
+	if err != nil {
+		return nil, fmt.Errorf("encode query spec JSON: %w", err)
+	}
+	canonical, err := canon.Canonicalize(canon.JCS, rawJSON, canon.DefaultLimits())
+	if err != nil {
+		return nil, fmt.Errorf("RFC 8785 JCS / RFC 7493 I-JSON canonicalization failed: %w", err)
+	}
+	return canonical, nil
 }
 
-func appendJCSValue(dst []byte, value any) ([]byte, error) {
+func prepareJCSQuerySpecValue(value any) (any, error) {
 	switch v := value.(type) {
-	case nil:
-		return append(dst, "null"...), nil
-	case bool:
-		return strconv.AppendBool(dst, v), nil
+	case nil, bool:
+		return v, nil
 	case string:
-		return appendJCSString(dst, v)
+		if !utf8.ValidString(v) {
+			return nil, fmt.Errorf("string is not valid UTF-8")
+		}
+		return v, nil
 	case int:
 		if int64(v) < -maxJCSSafeInteger || int64(v) > maxJCSSafeInteger {
 			return nil, fmt.Errorf("integer %d exceeds the RFC 8785 interoperable range", v)
 		}
-		return strconv.AppendInt(dst, int64(v), 10), nil
+		return int64(v), nil
 	case int64:
 		if v < -maxJCSSafeInteger || v > maxJCSSafeInteger {
 			return nil, fmt.Errorf("integer %d exceeds the RFC 8785 interoperable range", v)
 		}
-		return strconv.AppendInt(dst, v, 10), nil
+		return v, nil
 	case []string:
-		dst = append(dst, '[')
-		for i, item := range v {
-			if i > 0 {
-				dst = append(dst, ',')
-			}
-			var err error
-			dst, err = appendJCSString(dst, item)
-			if err != nil {
-				return nil, err
+		if v == nil {
+			return []string{}, nil
+		}
+		for _, item := range v {
+			if !utf8.ValidString(item) {
+				return nil, fmt.Errorf("string is not valid UTF-8")
 			}
 		}
-		return append(dst, ']'), nil
+		return v, nil
 	case map[string]any:
-		keys := make([]string, 0, len(v))
-		for key := range v {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		dst = append(dst, '{')
-		for i, key := range keys {
-			if i > 0 {
-				dst = append(dst, ',')
+		out := make(map[string]any, len(v))
+		for key, elem := range v {
+			if !utf8.ValidString(key) {
+				return nil, fmt.Errorf("string is not valid UTF-8")
 			}
-			var err error
-			dst, err = appendJCSString(dst, key)
+			normElem, err := prepareJCSQuerySpecValue(elem)
 			if err != nil {
 				return nil, err
 			}
-			dst = append(dst, ':')
-			dst, err = appendJCSValue(dst, v[key])
-			if err != nil {
-				return nil, err
-			}
+			out[key] = normElem
 		}
-		return append(dst, '}'), nil
+		return out, nil
 	default:
 		return nil, fmt.Errorf("unsupported canonical JSON value %T", value)
 	}
-}
-
-func appendJCSString(dst []byte, value string) ([]byte, error) {
-	if !utf8.ValidString(value) {
-		return nil, fmt.Errorf("string is not valid UTF-8")
-	}
-	dst = append(dst, '"')
-	for _, r := range value {
-		switch r {
-		case '"', '\\':
-			dst = append(dst, '\\', byte(r))
-		case '\b':
-			dst = append(dst, '\\', 'b')
-		case '\t':
-			dst = append(dst, '\\', 't')
-		case '\n':
-			dst = append(dst, '\\', 'n')
-		case '\f':
-			dst = append(dst, '\\', 'f')
-		case '\r':
-			dst = append(dst, '\\', 'r')
-		default:
-			if r >= 0 && r <= 0x1f {
-				dst = append(dst, '\\', 'u', '0', '0', "0123456789abcdef"[byte(r)>>4], "0123456789abcdef"[byte(r)&0xf])
-				continue
-			}
-			dst = utf8.AppendRune(dst, r)
-		}
-	}
-	return append(dst, '"'), nil
 }
 
 func validateIndexQueryReceipt(receipt indexQueryReceiptRecord) error {

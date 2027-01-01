@@ -1,0 +1,29 @@
+# .fulmen/repo.yaml: repository metadata and EPR-0006 capability declarations.
+schema: "contract:taxonomy/v0/repo-declaration.schema.json"
+category: workhorse
+env_prefix: GONIMBUS_
+umbrella_prefix: null
+surfaces: [library, cli, http]
+capabilities:
+  choices:
+    - id: yaml-load/1.2.2-core
+      tree: go
+      role: runtime
+      provider:
+        repo: 3leaps/yamlprims
+        package: github.com/3leaps/yamlprims/yaml
+        version: v0.5.2
+    - id: canonical-json/rfc8785
+      tree: go
+      role: runtime
+      provider:
+        repo: 3leaps/canonprims
+        package: github.com/3leaps/canonprims/canon
+        version: v0.2.1
+    - id: object-storage/conditional-put
+      tree: go
+      role: runtime
+      exception:
+        kind: missing_language
+        record: docs/architecture/adr/ADR-0006-cli-as-adapter-over-library-engines.md
+        reason: "3leaps/storageprims Go binding is planned (not yet shipped); gonimbus implements conditional IfAbsent writes and capability probes in pkg/provider and pkg/reflow per ADR-0006."

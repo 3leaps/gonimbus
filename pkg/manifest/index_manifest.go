@@ -1,13 +1,15 @@
 package manifest
 
 import (
-	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
+	"strings"
 
 	schemasassets "github.com/3leaps/gonimbus/internal/assets/schemas"
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 	"github.com/fulmenhq/gofulmen/schema"
-	"gopkg.in/yaml.v3"
 )
 
 // IndexManifest represents a validated index build manifest.
@@ -247,7 +249,7 @@ func (m *IndexManifest) ApplyDefaults() {
 
 // LoadIndexManifest loads and validates an index manifest from given file path.
 func LoadIndexManifest(path string) (*IndexManifest, error) {
-	data, err := os.ReadFile(path)
+	data, err := yamlcore.ReadFileBounded(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, fmt.Errorf("index manifest file not found: %s", path)
@@ -263,25 +265,70 @@ func LoadIndexManifest(path string) (*IndexManifest, error) {
 
 // LoadIndexManifestFromBytes parses and validates an index manifest from raw bytes.
 func LoadIndexManifestFromBytes(data []byte, path string) (*IndexManifest, error) {
+	return loadIndexManifestFromBytesWithWarnings(data, path, os.Stderr)
+}
+
+func loadIndexManifestFromBytesWithWarnings(data []byte, path string, warnOut io.Writer) (*IndexManifest, error) {
 	if len(data) == 0 {
 		return nil, fmt.Errorf("index manifest file is empty")
 	}
 
-	jsonData, err := indexYamlToJSON(data)
-	if err != nil {
-		return nil, fmt.Errorf("failed to convert index manifest to JSON: %w", err)
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".json" {
+		jsonData, err := validateRawJSONSyntax(data, "index manifest")
+		if err != nil {
+			return nil, err
+		}
+		if err := validateIndexManifestRaw(jsonData); err != nil {
+			return nil, err
+		}
+		var m IndexManifest
+		if err := yamlcore.UnmarshalStrictJSON(jsonData, path, &m, false); err != nil {
+			return nil, fmt.Errorf("invalid JSON in index manifest: %w", err)
+		}
+		m.ApplyDefaults()
+		return &m, nil
+	}
+	if ext != ".yaml" && ext != ".yml" {
+		if hasUTF8BOM(data) && looksLikeJSONDocument(data[3:]) {
+			_, err := validateRawJSONSyntax(data, "index manifest")
+			return nil, err
+		}
+		if looksLikeJSONDocument(data) {
+			if jsonData, jsonErr := yamlcore.NormalizeStrictIJSON(data, false); jsonErr == nil {
+				if err := validateIndexManifestRaw(jsonData); err != nil {
+					return nil, err
+				}
+				var m IndexManifest
+				if err := yamlcore.UnmarshalStrictJSON(jsonData, path, &m, false); err != nil {
+					return nil, fmt.Errorf("invalid JSON in index manifest: %w", err)
+				}
+				m.ApplyDefaults()
+				return &m, nil
+			}
+		}
 	}
 
-	if err := validateIndexManifestRaw(jsonData); err != nil {
+	manifest, err := loadIndexManifestYAML(data, path, warnOut)
+	if err != nil {
 		return nil, err
 	}
+	manifest.ApplyDefaults()
+	return manifest, nil
+}
 
+func loadIndexManifestYAML(data []byte, path string, warnOut io.Writer) (*IndexManifest, error) {
+	jsonData, warnings, err := yamlcore.LoadIJSON(data, path)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert index manifest to JSON: invalid YAML in index manifest: %w", err)
+	}
+	if err := validateIndexManifestRaw(jsonData); err != nil {
+		return nil, yamlcore.EnrichDecodeError(err, path, warnings, validationErrorPointers(err)...)
+	}
 	var manifest IndexManifest
-	if err := yaml.Unmarshal(data, &manifest); err != nil {
+	if err := yamlcore.UnmarshalAfterIJSON(data, path, &manifest, warnings, warnOut); err != nil {
 		return nil, fmt.Errorf("invalid YAML in index manifest: %w", err)
 	}
-
-	manifest.ApplyDefaults()
 	return &manifest, nil
 }
 
@@ -320,19 +367,4 @@ func validateIndexManifestRaw(jsonData []byte) error {
 	}
 
 	return errs
-}
-
-// indexYamlToJSON converts YAML data to JSON.
-func indexYamlToJSON(data []byte) ([]byte, error) {
-	var raw any
-	if err := yaml.Unmarshal(data, &raw); err != nil {
-		return nil, fmt.Errorf("invalid YAML in index manifest: %w", err)
-	}
-
-	jsonData, err := json.Marshal(raw)
-	if err != nil {
-		return nil, fmt.Errorf("failed to convert index manifest to JSON: %w", err)
-	}
-
-	return jsonData, nil
 }

@@ -32,6 +32,8 @@
     "github.com/go-chi/chi",
     "github.com/go-viper/mapstructure",
     "github.com/spf13/viper",
+    "gopkg.in/yaml.v3",
+    "go.yaml.in/yaml/v3",
     "modernc.org/sqlite"
   ],
   "denied_env_calls": [

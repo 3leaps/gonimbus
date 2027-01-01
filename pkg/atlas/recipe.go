@@ -5,12 +5,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"github.com/3leaps/yamlprims/yaml"
 
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 	"github.com/3leaps/gonimbus/pkg/probe"
 )
 
@@ -39,17 +42,43 @@ type FieldPolicy struct {
 var dimensionNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func LoadRecipeFile(path string) (*Recipe, error) {
-	data, err := os.ReadFile(path) // #nosec G304 -- recipe path is an explicit operator CLI input.
+	data, err := yamlcore.ReadFileBounded(path)
 	if err != nil {
 		return nil, fmt.Errorf("read atlas recipe: %w", err)
 	}
+	return LoadRecipeFromBytes(data, path)
+}
+
+func LoadRecipeFromBytes(data []byte, path string) (*Recipe, error) {
+	return loadRecipeFromBytesWithWarnings(data, path, os.Stderr)
+}
+
+func loadRecipeFromBytesWithWarnings(data []byte, path string, warnOut io.Writer) (*Recipe, error) {
+	ext := strings.ToLower(filepath.Ext(path))
 	var recipe Recipe
-	if err := yaml.Unmarshal(data, &recipe); err != nil {
+	var warnings []yaml.LintDiagnostic
+	var err error
+	switch ext {
+	case ".json":
+		err = yamlcore.UnmarshalStrictJSON(data, path, &recipe, true)
+	case ".yaml", ".yml":
+		warnings, err = yamlcore.UnmarshalStrictDeferredWarnings(data, path, &recipe, true)
+	default:
+		if yamlcore.LooksLikeJSONDocument(data) {
+			if _, jerr := yamlcore.NormalizeStrictRFC8259JSON(data, true); jerr == nil {
+				err = yamlcore.UnmarshalStrictJSON(data, path, &recipe, true)
+				break
+			}
+		}
+		warnings, err = yamlcore.UnmarshalStrictDeferredWarnings(data, path, &recipe, true)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("parse atlas recipe: %w", err)
 	}
 	if err := recipe.Validate(); err != nil {
 		return nil, err
 	}
+	yamlcore.EmitWarnings(warnOut, path, warnings)
 	return &recipe, nil
 }
 
@@ -111,6 +140,9 @@ func (r *Recipe) Validate() error {
 		}
 		if !validClassification(d.Classification) {
 			return fmt.Errorf("dimensions[%d].classification %q is not supported", i, d.Classification)
+		}
+		if len(d.Extractor.XPathPriority) > 0 {
+			return fmt.Errorf("dimensions[%d].extractor.xpath_priority is not supported by gonimbus.atlas.v1", i)
 		}
 		d.Extractor.Name = d.Name
 		d.Extractor.Required = true

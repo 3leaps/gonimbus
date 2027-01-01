@@ -2,10 +2,14 @@ package probe
 
 import (
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"strings"
 
+	"github.com/3leaps/yamlprims/yaml"
+
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 	"github.com/3leaps/gonimbus/pkg/match"
 )
 
@@ -38,10 +42,15 @@ const (
 // The intent is to support generic extraction without embedding dataset-specific logic.
 // Extractors are applied to the provided byte window (usually a header read).
 type Config struct {
+	Schema           string             `json:"$schema,omitempty" yaml:"$schema,omitempty"`
 	ReadStrategy     ReadStrategyConfig `json:"read_strategy,omitempty" yaml:"read_strategy,omitempty"`
 	QuarantinePrefix string             `json:"quarantine_prefix,omitempty" yaml:"quarantine_prefix,omitempty"`
 	Extract          []ExtractorConfig  `json:"extract" yaml:"extract"`
 	Derived          []DerivedConfig    `json:"derived,omitempty" yaml:"derived,omitempty"`
+
+	pendingWarnOut  io.Writer
+	pendingWarnPath string
+	pendingWarnings []yaml.LintDiagnostic
 }
 
 type ReadStrategyConfig struct {
@@ -372,6 +381,10 @@ func (c *Config) ValidateWithRewriteCaptures(rewriteCaptures []string) error {
 		if u, err := url.Parse(c.QuarantinePrefix); err == nil && u.Scheme != "" {
 			return fmt.Errorf("quarantine_prefix must be a relative destination prefix")
 		}
+	}
+	if len(c.pendingWarnings) > 0 {
+		yamlcore.EmitWarnings(c.pendingWarnOut, c.pendingWarnPath, c.pendingWarnings)
+		c.pendingWarnings = nil
 	}
 	return nil
 }

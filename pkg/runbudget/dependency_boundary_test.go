@@ -35,6 +35,8 @@ func TestDependencyBoundary(t *testing.T) {
 		"github.com/spf13/cobra",
 		"github.com/spf13/viper",
 		"github.com/fulmenhq/gofulmen",
+		"gopkg.in/yaml.v3",
+		"go.yaml.in/yaml/v3",
 	}
 
 	deps := strings.Fields(string(out))

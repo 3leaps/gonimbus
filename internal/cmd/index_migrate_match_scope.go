@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/3leaps/gonimbus/internal/yamlcore"
 	"github.com/3leaps/gonimbus/pkg/indexstore"
 	"github.com/3leaps/gonimbus/pkg/manifest"
 	"github.com/3leaps/gonimbus/pkg/scope"
@@ -78,8 +79,8 @@ func runIndexMigrateMatchScope(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("--job is required")
 	}
 
-	// Operator-supplied path; path is not derived from untrusted network input.
-	raw, err := os.ReadFile(jobPath) // #nosec G304 -- CLI --job path
+	// Operator-supplied path; read within MaxInputBytes before parsing.
+	raw, err := yamlcore.ReadFileBounded(jobPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("manifest not found: %s", jobPath)

@@ -23,8 +23,12 @@ cloud.google.com/go/storage v1.71.1 h1:VV+UWTHX07FLnwNi2cGL9ECRHEnA9UzIMC6D88DrQ
 cloud.google.com/go/storage v1.71.1/go.mod h1:S4Fb7xUi2nm0TSlnl8V3Cc+Q0+g6AOBpzt57j5/jY8U=
 cloud.google.com/go/trace v1.17.0 h1:7+RAkTVGq3rmO2G74BdhpP1Bvbk3rFWzGt1MfMfHBt8=
 cloud.google.com/go/trace v1.17.0/go.mod h1:GTuZUt8sliPaEYVumjlXAjc4ClYld/nxWBALepV7Mx4=
+github.com/3leaps/canonprims v0.2.1 h1:3Pv9gHivjkYLMkEdrsnBKspKghuUzZTRi4iGHJjw8jw=
+github.com/3leaps/canonprims v0.2.1/go.mod h1:sSaMwIuol+fkeWFWBaQh/OZH550t81yIlNJLEr8Pzu0=
 github.com/3leaps/sysprims v0.7.0 h1:va+YZjDKdudmlyawjCCgvNrwz7/O06TNRfDB80NrPJc=
 github.com/3leaps/sysprims v0.7.0/go.mod h1:LJBzCvNtYvFjJBDX263vYYMyp3I4Vt2tZZxdDeOJzdo=
+github.com/3leaps/yamlprims v0.5.2 h1:65NMzbnpQQ9c4crH5MG6wRwpUDDBasNm92pB8MIVEw0=
+github.com/3leaps/yamlprims v0.5.2/go.mod h1:pmG5H0KnQzAQNNr7oDVncZq8uw0pihOLH+nH+nlxOuE=
 github.com/BurntSushi/toml v0.3.1/go.mod h1:xHWCNGjB5oqiDr8zfno3MHue2Ht5sIBksp03qcyfWMU=
 github.com/DATA-DOG/go-sqlmock v1.5.2 h1:OcvFkGmslmlZibjAjaHm3L//6LiuBgolP7OputlJIzU=
 github.com/DATA-DOG/go-sqlmock v1.5.2/go.mod h1:88MAG/4G7SMwSE3CeA0ZKzrT5CiOU3OJ+JlNzwDqpNU=

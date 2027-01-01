@@ -111,6 +111,14 @@ type PathDateExtraction struct {
 }
 
 // ComputeIndexSetID computes canonical identity details for an IndexSet.
+//
+// FROZEN ON-DISK CONTRACT — DO NOT REPLACE WITH RFC 8785 JCS:
+// IndexSetIdentityPayload is serialized with stdlib encoding/json.Marshal in Go
+// struct field-declaration order (base_uri, provider, ..., build, path_date),
+// which differs from RFC 8785 JCS lexicographical UTF-16 key ordering
+// (base_uri, build, ...). Changing key ordering or HTML-escaping behavior here
+// would change every existing index_set_id directory name and invalidate
+// published identity.json custody checks.
 func ComputeIndexSetID(params IndexSetParams) (*IndexSetIdentityResult, error) {
 	payload := buildIndexSetIdentityPayload(params)
 	canonicalJSON, err := json.Marshal(payload)
