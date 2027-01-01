@@ -465,9 +465,17 @@ func MarshalCanonical(v any) ([]byte, error) {
 // UTF-8 / paired-surrogate integrity without U+FFFD replacement) and decodes
 // into target via yamlprims's exact-case struct unmarshaler.
 func UnmarshalStrictJSON(data []byte, path string, target any, disallowNull bool) error {
+	_, err := UnmarshalStrictJSONWithBytes(data, path, target, disallowNull)
+	return err
+}
+
+// UnmarshalStrictJSONWithBytes behaves identically to UnmarshalStrictJSON and
+// returns the normalized JSON byte slice parsed by yamlprims so callers with
+// yaml.Node spans can slice exact scalar source tokens without re-normalizing.
+func UnmarshalStrictJSONWithBytes(data []byte, path string, target any, disallowNull bool) ([]byte, error) {
 	normalized, err := NormalizeStrictRFC8259JSON(data, disallowNull)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	opts := StrictOptions()
 	if len(normalized) > opts.Limits.MaxInputBytes {
@@ -475,18 +483,18 @@ func UnmarshalStrictJSON(data []byte, path string, target any, disallowNull bool
 	}
 	doc, lerr := yaml.LoadBytes(normalized, opts)
 	if lerr != nil {
-		return lerr
+		return nil, lerr
 	}
 	root := doc.IntoRoot()
 	if disallowNull {
 		if nerr := RejectNullNodes(root, path); nerr != nil {
-			return nerr
+			return nil, nerr
 		}
 	}
 	if uerr := yaml.UnmarshalNodeWith(root, target, opts); uerr != nil {
-		return uerr
+		return nil, uerr
 	}
-	return nil
+	return normalized, nil
 }
 
 // HasUTF8BOMJSONPrefix reports whether data begins with a UTF-8 BOM followed by
