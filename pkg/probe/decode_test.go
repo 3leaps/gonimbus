@@ -2,6 +2,8 @@ package probe_test
 
 import (
 	"bytes"
+	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -9,12 +11,13 @@ import (
 	"testing"
 
 	"github.com/fulmenhq/gofulmen/schema"
+	"github.com/santhosh-tekuri/jsonschema/v5"
 	"github.com/stretchr/testify/require"
 
 	"github.com/3leaps/gonimbus/pkg/probe"
 )
 
-func loadProbeConfigSchemaValidator(t *testing.T) *schema.Validator {
+func loadProbeConfigSchemaValidators(t *testing.T) (*schema.Validator, *jsonschema.Schema) {
 	t.Helper()
 	_, thisFile, _, ok := runtime.Caller(0)
 	require.True(t, ok)
@@ -23,7 +26,21 @@ func loadProbeConfigSchemaValidator(t *testing.T) *schema.Validator {
 	require.NoError(t, err)
 	v, err := schema.NewValidator(raw)
 	require.NoError(t, err)
-	return v
+
+	c := jsonschema.NewCompiler()
+	require.NoError(t, c.AddResource(schemaPath, bytes.NewReader(raw)))
+	exactSchema, err := c.Compile(schemaPath)
+	require.NoError(t, err)
+	return v, exactSchema
+}
+
+func validateExactProbeSchemaJSON(t *testing.T, s *jsonschema.Schema, raw []byte) error {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc any
+	require.NoError(t, dec.Decode(&doc))
+	return s.Validate(doc)
 }
 
 func TestDecodeConfigBytes_StrictYAML12AndRFC8259Parity(t *testing.T) {
@@ -83,46 +100,124 @@ extract:
 	})
 
 	t.Run("positive_numeric_and_string_byte_counts_aligned_with_schema", func(t *testing.T) {
-		validator := loadProbeConfigSchemaValidator(t)
-		for _, jsonSample := range []string{
-			`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":64,"chunk_bytes":16},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`,
-			`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":"64KiB","chunk_bytes":"16KiB"},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`,
+		validator, exactSchema := loadProbeConfigSchemaValidators(t)
+		for _, jsonSample := range []struct {
+			raw          string
+			wantMax      string
+			wantChunk    string
+			exactFloat64 bool
+		}{
+			{`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":64,"chunk_bytes":16},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`, "64", "16", true},
+			{`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":64.0,"chunk_bytes":16.0},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`, "64", "16", true},
+			{`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":1e3,"chunk_bytes":6.4e1},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`, "1000", "64", true},
+			{`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":9007199254740993.0,"chunk_bytes":64},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`, "9007199254740993", "64", true},
+			{`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":9223372036854775807,"chunk_bytes":9223372036854775807.0},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`, "9223372036854775807", "9223372036854775807", false},
+			{`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":"64KiB","chunk_bytes":"16KiB"},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`, "64KiB", "16KiB", true},
 		} {
-			diags, err := validator.ValidateJSON([]byte(jsonSample))
-			require.NoError(t, err)
-			require.Empty(t, diags, "schema must accept both integer and string byte counts: %s", jsonSample)
+			require.NoError(t, validateExactProbeSchemaJSON(t, exactSchema, []byte(jsonSample.raw)), jsonSample.raw)
+			if jsonSample.exactFloat64 {
+				diags, err := validator.ValidateJSON([]byte(jsonSample.raw))
+				require.NoError(t, err)
+				require.Empty(t, diags, "schema must accept positive integer-valued and string byte counts: %s", jsonSample.raw)
+			}
 
-			cfg, err := probe.DecodeConfigBytes([]byte(jsonSample), "probe.json", &bytes.Buffer{})
+			cfg, err := probe.DecodeConfigBytes([]byte(jsonSample.raw), "probe.json", &bytes.Buffer{})
 			require.NoError(t, err)
+			require.Equal(t, jsonSample.wantMax, cfg.ReadStrategy.MaxBytes)
+			require.Equal(t, jsonSample.wantChunk, cfg.ReadStrategy.ChunkBytes)
 			require.NoError(t, cfg.Validate())
 		}
 
-		yamlInt := []byte("read_strategy:\n  mode: until_resolved\n  max_bytes: 64\n  chunk_bytes: 16\nextract:\n  - name: a\n    type: regex\n    pattern: '(x)'\n    group: 1\n")
-		cfg, err := probe.DecodeConfigBytes(yamlInt, "probe.yaml", &bytes.Buffer{})
-		require.NoError(t, err)
-		require.Equal(t, "64", cfg.ReadStrategy.MaxBytes)
-		require.Equal(t, "16", cfg.ReadStrategy.ChunkBytes)
-		require.NoError(t, cfg.Validate())
-		require.EqualValues(t, 64, cfg.ReadStrategy.MaxBytesValue)
-		require.EqualValues(t, 16, cfg.ReadStrategy.ChunkBytesValue)
+		// Schema and decoder both reject integer/float byte counts above MaxInt64 (9223372036854775807).
+		for _, overMaxJSON := range []string{
+			`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":9223372036854775808},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`,
+			`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":64,"chunk_bytes":9223372036854775808},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`,
+			`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":99999999999999999999999},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`,
+			`{"$schema":"gonimbus/v1.0.0/probe-config","read_strategy":{"mode":"until_resolved","max_bytes":1e30},"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}]}`,
+		} {
+			require.Error(t, validateExactProbeSchemaJSON(t, exactSchema, []byte(overMaxJSON)), overMaxJSON)
+			diags, err := validator.ValidateJSON([]byte(overMaxJSON))
+			require.NoError(t, err)
+			require.NotEmpty(t, diags, "schema must reject byte counts above MaxInt64: %s", overMaxJSON)
+			_, err = probe.DecodeConfigBytes([]byte(overMaxJSON), "probe.json", &bytes.Buffer{})
+			require.Error(t, err, overMaxJSON)
+		}
 
-		// Zero, negative, non-integer, null, and overflow counts fail closed at decode time
-		// even when read_strategy.mode is fixed_window.
+		for _, yamlSample := range []struct {
+			raw       string
+			wantMax   string
+			wantChunk string
+		}{
+			{
+				raw:       "read_strategy:\n  mode: until_resolved\n  max_bytes: 64\n  chunk_bytes: 16\nextract:\n  - name: a\n    type: regex\n    pattern: '(x)'\n    group: 1\n",
+				wantMax:   "64",
+				wantChunk: "16",
+			},
+			{
+				raw:       "read_strategy:\n  mode: until_resolved\n  max_bytes: 64.0\n  chunk_bytes: 1.6e1\nextract:\n  - name: a\n    type: regex\n    pattern: '(x)'\n    group: 1\n",
+				wantMax:   "64",
+				wantChunk: "16",
+			},
+			{
+				raw:       "read_strategy:\n  mode: until_resolved\n  max_bytes: &mb 9007199254740993.0\n  chunk_bytes: *mb\nextract:\n  - name: a\n    type: regex\n    pattern: '(x)'\n    group: 1\n",
+				wantMax:   "9007199254740993",
+				wantChunk: "9007199254740993",
+			},
+			{
+				raw:       "read_strategy:\n  mode: until_resolved\n  max_bytes: !!float \"9007199254740993.0\"\n  chunk_bytes: !!float '6400e-2'\nextract:\n  - name: a\n    type: regex\n    pattern: '(x)'\n    group: 1\n",
+				wantMax:   "9007199254740993",
+				wantChunk: "64",
+			},
+			{
+				raw:       "read_strategy:\n  mode: until_resolved\n  max_bytes: !!float \"64\\x2e0\"\n  chunk_bytes: !!float |- # block float\n    16.0\nextract:\n  - name: a\n    type: regex\n    pattern: '(x)'\n    group: 1\n",
+				wantMax:   "64",
+				wantChunk: "16",
+			},
+			{
+				raw:       "read_strategy:\n  mode: until_resolved\n  max_bytes: !!float \"64\\\n    \\u002e0\"\n  chunk_bytes: !!float |2-\n    16.0\nextract:\n  - name: a\n    type: regex\n    pattern: '(x)'\n    group: 1\n",
+				wantMax:   "64",
+				wantChunk: "16",
+			},
+		} {
+			cfg, err := probe.DecodeConfigBytes([]byte(yamlSample.raw), "probe.yaml", &bytes.Buffer{})
+			require.NoError(t, err)
+			require.Equal(t, yamlSample.wantMax, cfg.ReadStrategy.MaxBytes)
+			require.Equal(t, yamlSample.wantChunk, cfg.ReadStrategy.ChunkBytes)
+			require.NoError(t, cfg.Validate())
+		}
+
+		// Zero, negative, fractional, imprecise, huge-exponent, non-numeric, null, and overflow
+		// counts fail closed at decode time even when read_strategy.mode is fixed_window.
 		for _, bad := range []struct {
 			path string
 			raw  string
 		}{
 			{"probe.yaml", "read_strategy:\n  mode: fixed_window\n  max_bytes: 0\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.yaml", "read_strategy:\n  mode: fixed_window\n  max_bytes: 0.0\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
 			{"probe.yaml", "read_strategy:\n  mode: fixed_window\n  max_bytes: -1\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.yaml", "read_strategy:\n  mode: fixed_window\n  max_bytes: -1.0\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
 			{"probe.yaml", "read_strategy:\n  mode: fixed_window\n  chunk_bytes: 0\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
 			{"probe.json", `{"read_strategy":{"mode":"fixed_window","max_bytes":0},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
+			{"probe.json", `{"read_strategy":{"mode":"fixed_window","max_bytes":0.0},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
 			{"probe.json", `{"read_strategy":{"mode":"fixed_window","max_bytes":-16},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
+			{"probe.json", `{"read_strategy":{"mode":"fixed_window","max_bytes":-16.0},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
 			{"probe.json", `{"read_strategy":{"mode":"fixed_window","chunk_bytes":0},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
 			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: 1.5\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: 64.00000000000000001\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: !!float \"64.00000000000000001\"\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: &bad !!float \"64.00000000000000001\"\n  chunk_bytes: *bad\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: !!float \"64\\x2e00000000000000001\"\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: 1e500000\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: .inf\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: .nan\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
+			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: 1e30\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
 			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: true\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
 			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes:\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
 			{"probe.yaml", "read_strategy:\n  mode: until_resolved\n  max_bytes: 99999999999999999999999\nextract:\n  - name: a\n    type: regex\n    pattern: x\n"},
 			{"probe.json", `{"read_strategy":{"mode":"until_resolved","max_bytes":1.5},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
+			{"probe.json", `{"read_strategy":{"mode":"until_resolved","max_bytes":64.00000000000000001},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
+			{"probe.json", `{"read_strategy":{"mode":"until_resolved","max_bytes":1e500000},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
+			{"probe.json", `{"read_strategy":{"mode":"until_resolved","max_bytes":1e30},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
 			{"probe.json", `{"read_strategy":{"mode":"until_resolved","max_bytes":null},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
 			{"probe.json", `{"read_strategy":{"mode":"until_resolved","max_bytes":99999999999999999999999},"extract":[{"name":"a","type":"regex","pattern":"x"}]}`},
 		} {
@@ -166,7 +261,8 @@ derived:
 		require.NoError(t, cfg.Validate())
 		require.Empty(t, warn.String())
 
-		// Whole-number float literals (e.g. 0.0 / 4.0) into integer derived args fail closed in YAML & JSON.
+		// Whole-number float literals (e.g. 0.0 / 4.0) into integer derived args fail closed
+		// at the file-decoding boundary in both YAML & JSON.
 		for _, floatArg := range []struct {
 			path string
 			raw  string
@@ -179,10 +275,71 @@ derived:
 				path: "probe.json",
 				raw:  `{"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}],"derived":[{"name":"d","from":"a","transform":"pad","args":{"width":4.0}}]}`,
 			},
+			{
+				path: "probe.yaml",
+				raw:  "extract:\n  - name: a\n    type: regex\n    pattern: (x)\n    group: 1\nderived:\n  - name: d\n    from: a\n    transform: substring\n    args:\n      start: 0.0\n      end: 4\n",
+			},
+			{
+				path: "probe.json",
+				raw:  `{"extract":[{"name":"a","type":"regex","pattern":"(x)","group":1}],"derived":[{"name":"d","from":"a","transform":"regex_capture","args":{"pattern":"(x)","group":1.0}}]}`,
+			},
 		} {
-			decoded, err := probe.DecodeConfigBytes([]byte(floatArg.raw), floatArg.path, &bytes.Buffer{})
-			require.NoError(t, err)
-			require.ErrorContains(t, decoded.Validate(), "must be an integer")
+			_, err := probe.DecodeConfigBytes([]byte(floatArg.raw), floatArg.path, &bytes.Buffer{})
+			require.ErrorContains(t, err, "must be an integer")
+		}
+	})
+
+	t.Run("public_go_api_preserves_json_unmarshal_float64_derived_int_args", func(t *testing.T) {
+		rawJSON := []byte(`{
+			"extract": [
+				{"name": "code", "type": "regex", "pattern": "^([A-Z0-9-]+)$", "group": 1}
+			],
+			"derived": [
+				{"name": "prefix", "from": "code", "transform": "substring", "args": {"start": 0, "end": 3}},
+				{"name": "digits", "from": "code", "transform": "regex_capture", "args": {"pattern": "-([0-9]+)$", "group": 1}},
+				{"name": "padded", "from": "code", "transform": "pad", "args": {"width": 10, "char": "0", "side": "left"}}
+			]
+		}`)
+		var cfg probe.Config
+		require.NoError(t, json.Unmarshal(rawJSON, &cfg))
+		// Confirm json.Unmarshal populated float64 values in Derived[].Args.
+		require.IsType(t, float64(0), cfg.Derived[0].Args["start"])
+		require.IsType(t, float64(0), cfg.Derived[1].Args["group"])
+		require.IsType(t, float64(0), cfg.Derived[2].Args["width"])
+
+		p, err := probe.New(cfg)
+		require.NoError(t, err)
+		res, err := p.Probe([]byte("ABC-42"))
+		require.NoError(t, err)
+		require.Equal(t, "ABC", res["prefix"])
+		require.Equal(t, "42", res["digits"])
+		require.Equal(t, "0000ABC-42", res["padded"])
+
+		// Also support json.Number, float32, and uint in programmatic Go callers, while
+		// rejecting fractional, non-finite, and out-of-range float64 values.
+		progCfg := probe.Config{
+			Extract: []probe.ExtractorConfig{{Name: "a", Type: "regex", Pattern: "^(.+)$", Group: 1}},
+			Derived: []probe.DerivedConfig{
+				{Name: "s", From: "a", Transform: probe.TransformSubstring, Args: map[string]any{"start": json.Number("0"), "end": float32(2)}},
+				{Name: "p", From: "a", Transform: probe.TransformPad, Args: map[string]any{"width": uint(4)}},
+			},
+		}
+		pProg, err := probe.New(progCfg)
+		require.NoError(t, err)
+		progRes, err := pProg.Probe([]byte("xy"))
+		require.NoError(t, err)
+		require.Equal(t, "xy", progRes["s"])
+		require.Equal(t, "00xy", progRes["p"])
+
+		for _, badVal := range []any{float64(1.5), math.NaN(), math.Inf(1), math.Inf(-1), math.Ldexp(1, 63)} {
+			badCfg := probe.Config{
+				Extract: []probe.ExtractorConfig{{Name: "a", Type: "regex", Pattern: "^(.+)$", Group: 1}},
+				Derived: []probe.DerivedConfig{
+					{Name: "p", From: "a", Transform: probe.TransformPad, Args: map[string]any{"width": badVal}},
+				},
+			}
+			_, err := probe.New(badCfg)
+			require.Error(t, err)
 		}
 	})
 

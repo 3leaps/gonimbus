@@ -1,9 +1,12 @@
 package probe
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -361,9 +364,45 @@ func requiredIntArg(args map[string]any, name string) (int, error) {
 		return int(x), nil
 	case int32:
 		return int(x), nil
+	case uint:
+		if x > uint(math.MaxInt) {
+			return 0, fmt.Errorf("integer out of range")
+		}
+		return int(x), nil
+	case uint64:
+		if x > uint64(math.MaxInt) {
+			return 0, fmt.Errorf("integer out of range")
+		}
+		return int(x), nil
+	case uint32:
+		if uint64(x) > uint64(math.MaxInt) {
+			return 0, fmt.Errorf("integer out of range")
+		}
+		return int(x), nil
+	case float64:
+		return wholeFloat64ToInt(x)
+	case float32:
+		return wholeFloat64ToInt(float64(x))
+	case json.Number:
+		n, err := strconv.ParseInt(x.String(), 10, strconv.IntSize)
+		if err != nil {
+			return 0, fmt.Errorf("must be an integer")
+		}
+		return int(n), nil
 	default:
 		return 0, fmt.Errorf("must be an integer")
 	}
+}
+
+func wholeFloat64ToInt(x float64) (int, error) {
+	if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x {
+		return 0, fmt.Errorf("must be an integer")
+	}
+	limit := math.Ldexp(1, strconv.IntSize-1)
+	if x < -limit || x >= limit {
+		return 0, fmt.Errorf("integer out of range")
+	}
+	return int(x), nil
 }
 
 func availableTransforms() []string {
